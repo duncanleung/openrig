@@ -19,10 +19,11 @@ export type CompactionStrategy =
 
 const DECIMAL_MEGABYTE = 1_000_000;
 const DEFAULT_DENSE_SESSION_TOKENS_PER_MB = 153_000;
-// Smart-zone-aware defaults: LLM quality degrades above ~200K tokens; prepare
-// well before that boundary so sessions spend minimal time in the dumb zone.
-const PREPARE_TARGET_TOKENS = 160_000;
-const CUTOVER_TARGET_TOKENS = 240_000;
+// Preparation nudge fires at ~60% of the enforcer's compaction threshold (75%)
+// to give the seat time to deposit continuity context before /compact arrives.
+// On a 1M window this is ~450K tokens; on a 200K window, ~90K tokens.
+const PREPARE_TARGET_TOKENS = 450_000;
+const CUTOVER_TARGET_TOKENS = 600_000;
 
 export const CONTINUITY_POLICY_DOC = [
   "Transcript bytes are a calibrated proxy, not tokens: measured density on this VM ranged 113K–153K tokens/MB and varies by session shape.",
