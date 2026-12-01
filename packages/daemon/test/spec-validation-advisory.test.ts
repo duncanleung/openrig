@@ -16,6 +16,14 @@ describe("aliasModelPinAdvisory — names the canonical id for an alias pin", ()
     expect(aliasModelPinAdvisory("  Fable ", "x")).toContain('"claude-fable-5-1"');
   });
 
+  it("returns a named advisory stating the canonical id for claude-haiku-4-5", () => {
+    const adv = aliasModelPinAdvisory("claude-haiku-4-5", "pods.dev.members.haiku-seat");
+    expect(adv).not.toBeNull();
+    expect(adv).toContain("pods.dev.members.haiku-seat");
+    expect(adv).toContain('"claude-haiku-4-5"');
+    expect(adv).toContain('"claude-haiku-4-5-20251001"');
+  });
+
   it("returns null for a canonical pin, an unknown pin, or a non-string", () => {
     expect(aliasModelPinAdvisory("claude-fable-5-1", "x")).toBeNull();
     expect(aliasModelPinAdvisory("gpt-5.6-codex", "x")).toBeNull();

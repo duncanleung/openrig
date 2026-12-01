@@ -347,6 +347,27 @@ describe("f7dfca0c — alias-pin false positives end AT THE DETECTOR via the one
     expect(fired[0]!.pinnedModel).toBe("fable"); // raw pin, never the canonicalized form
     expect(fired[0]!.effectiveModel).toBe("claude-opus-5");
   });
+
+  it("alias pin claude-haiku-4-5 matches claude-haiku-4-5-20251001 (Haiku 4.5 alias false-positive fix)", () => {
+    expect(modelsMatch("claude-haiku-4-5", "claude-haiku-4-5-20251001")).toBe(true);
+    expect(modelsMatch(" Claude-Haiku-4-5 ", " Claude-Haiku-4-5-20251001 ")).toBe(true);
+  });
+
+  it("claude-haiku-4-5 vs a DIFFERENT model still diverges", () => {
+    expect(modelsMatch("claude-haiku-4-5", "claude-opus-5-5")).toBe(false);
+    expect(modelsMatch("claude-haiku-4-5", "claude-haiku-4-5-20260101")).toBe(false);
+  });
+
+  it("RED-haiku: alias-pinned claude seat running claude-haiku-4-5-20251001 makes NO proclamation", async () => {
+    const seat: PinnedSeat = { ...SEAT, runtime: "claude", pinnedModel: "claude-haiku-4-5" };
+    const { monitor, sent, recorded } = makeMonitor({
+      listPinnedSeats: () => [seat],
+      readEffectiveModel: () => ({ ok: true as const, model: "claude-haiku-4-5-20251001" }),
+    });
+    expect(await monitor.checkOnce()).toEqual([]);
+    expect(recorded).toHaveLength(0);
+    expect(sent).toHaveLength(0);
+  });
 });
 
 
