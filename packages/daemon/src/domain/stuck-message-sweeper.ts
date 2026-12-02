@@ -24,6 +24,7 @@ import {
   COLLAPSED_PASTE,
   composerRegion,
 } from "./startup-submission-evidence.js";
+import { hashSentText } from "./capture-observer.js";
 import type { StuckSeatObserver, StuckFinding } from "./stuck-seat-observer.js";
 import type { SessionTransport } from "./session-transport.js";
 import type { SweepAttemptStore } from "./sweep-attempt-store.js";
@@ -52,6 +53,7 @@ export type SeatOutcome =
   | "skipped_no_finding"  // No delivery attempt to correlate
   | "skipped_dry_run"     // MF1: dry-run mode; no Enter pressed, no attempt record written
   | "skipped_no_delivery_id" // MF3: no correlated delivery ID; cannot attribute composer text
+  | "skipped_hash_mismatch"  // MF1: visible body hash does not match sentHash — sweeper does not own this text
   | "degraded"            // R7: timeout during capture or submit
   | "indeterminate";      // Crash context (attempt row stuck in attempting state)
 
@@ -301,6 +303,14 @@ export class StuckMessageSweeper {
       return done("skipped_no_text");
     }
 
+    // MF1 (cycle 6): prove ownership before submitting. The visible body must hash to the
+    // sentHash recorded when the delivery was sent. A mismatch means the composer holds text
+    // the sweeper did not put there — pressing Enter would submit unowned content.
+    // Skip the gate when sentHash is absent (uncorrelated or pre-MF1 data).
+    if (finding.deliveryAttempt?.sentHash && hashSentText(body) !== finding.deliveryAttempt.sentHash) {
+      return done("skipped_hash_mismatch");
+    }
+
     // Dry-run stops here — no attempt records written (T10).
     if (opts.dryRun) {
       return done("skipped_dry_run", { deliveryId });
@@ -355,7 +365,14 @@ export class StuckMessageSweeper {
       return done("confirmed", { deliveryId: synthDeliveryId, attemptId });
     }
 
-    // MF3: ok:false → "failed" (not "unverified").
+    // MF3: ok:false → "failed" (not "unverified") — but only for post-Enter failures.
+    // MF2 (cycle 6): a pre-Enter refusal (send.sent !== true) must not permanently block recovery.
+    // Staging mismatch, guard refusal, and any other failure before Enter never pressed Enter,
+    // so the message is still in the composer and the next sweep can retry.
+    if (send.sent !== true) {
+      this.deps.attemptStore.markTransientFailure(attemptId, now());
+      return done("degraded", { deliveryId: synthDeliveryId, attemptId, error: send.error });
+    }
     this.deps.attemptStore.markFailed(attemptId, now());
     return done("failed", {
       deliveryId: synthDeliveryId,

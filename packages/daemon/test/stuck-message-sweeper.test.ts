@@ -9,6 +9,7 @@ import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { StuckMessageSweeper, type SweepOpts, type StuckMessageSweeperDeps } from "../src/domain/stuck-message-sweeper.js";
 import { SweepAttemptStore } from "../src/domain/sweep-attempt-store.js";
 import type { StuckSeatObserver, StuckFinding, StuckSeatSnapshot } from "../src/domain/stuck-seat-observer.js";
+import { hashSentText } from "../src/domain/capture-observer.js";
 
 // ---- Test helpers ----
 
@@ -522,5 +523,57 @@ describe("StuckMessageSweeper (RIG-190)", () => {
 
     // hasAttemptForDelivery must NOT block future retries for failed_transient.
     expect(store.hasAttemptForDelivery("del-t19")).toBe(false);
+  });
+
+  // T20: MF1 (cycle 6) — sentHash gate: skipped_hash_mismatch when body hash ≠ sentHash.
+  // Regression for: sweeper submitting text it did not put there (another process's draft).
+  it("T20: skipped_hash_mismatch when visible body hash does not match sentHash in finding", async () => {
+    const pane = "prior output\n❯ my message\n──────────────────────\n? for shortcuts";
+    // Provide a sentHash for DIFFERENT text — simulates another process's draft in the composer.
+    const sentHash = hashSentText("some other text entirely");
+    const finding = makeFinding(SESSION, {
+      deliveryAttempt: { attemptId: "del-t20", completedAt: T0.toISOString(), sentHash },
+    });
+    const [obs] = makeObserver([finding]);
+    const [transport] = makeTransport({ content: pane, sendOk: true });
+    const sweeper = new StuckMessageSweeper({
+      stuckSeatObserver: obs,
+      sessionTransport: transport,
+      attemptStore: store,
+      seatActivity: makeSeatActivity("idle-at-prompt"),
+    });
+    const result = await sweeper.sweep();
+    expect(result.seats[0]!.outcome).toBe("skipped_hash_mismatch");
+    // No attempt record should be written — sweeper did not press Enter.
+    expect(store.attemptsForDelivery("del-t20")).toHaveLength(0);
+  });
+
+  // T21: MF2 (cycle 6) — pre-Enter refusal marks attempt failed_transient, not permanently failed.
+  // Regression for: a staged_mismatch or typing_guard refusal calling markFailed() and permanently
+  // blocking retries via hasAttemptForDelivery.
+  it("T21: pre-Enter refusal (send.sent !== true) marks attempt as failed_transient, not permanently failed", async () => {
+    const pane = "prior output\n❯ my message\n──────────────────────\n? for shortcuts";
+    // No sentHash — this test targets MF2 (send gate), not MF1 (hash gate).
+    const finding = makeFinding(SESSION, {
+      deliveryAttempt: { attemptId: "del-t21", completedAt: T0.toISOString() },
+    });
+    const [obs] = makeObserver([finding]);
+    // Simulate a pre-Enter refusal: send returns ok:false with no sent field (staged_mismatch).
+    const [transport] = makeTransport({ content: pane, sendOk: false, sendError: "staged_mismatch" });
+    const sweeper = new StuckMessageSweeper({
+      stuckSeatObserver: obs,
+      sessionTransport: transport,
+      attemptStore: store,
+      seatActivity: makeSeatActivity("idle-at-prompt"),
+    });
+    const result = await sweeper.sweep();
+    // Pre-Enter refusal → degraded outcome (not "failed").
+    expect(result.seats[0]!.outcome).toBe("degraded");
+    // The attempt must be failed_transient, not "failed".
+    const records = store.attemptsForDelivery("del-t21");
+    expect(records).toHaveLength(1);
+    expect(records[0]!.state).toBe("failed_transient");
+    // hasAttemptForDelivery must NOT block future retries.
+    expect(store.hasAttemptForDelivery("del-t21")).toBe(false);
   });
 });
