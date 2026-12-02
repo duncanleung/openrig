@@ -54,8 +54,10 @@ async function serve(socket: string): Promise<Request[]> {
 }
 
 async function fixture() {
-  // Keep socket names short and inside the runner's permitted IPC directory.
-  const root = fs.mkdtempSync(path.join(tmpdir(), "hs-")); roots.push(root); vi.stubEnv("HOME", root);
+  // Keep socket names short — socket paths must stay under 104 bytes on macOS.
+  // tmpdir() on macOS can be /var/folders/.../T/<session>/ which is very long;
+  // use /tmp directly to stay within the platform limit.
+  const root = fs.mkdtempSync(path.join("/tmp", "hs-")); roots.push(root); vi.stubEnv("HOME", root);
   const base = path.join(root, ".config", "herdr");
   const paths = { configured: path.join(root, "configured.sock"), default: path.join(base, "herdr.sock"),
     prod: path.join(base, "sessions", "prod", "herdr.sock"), stage: path.join(base, "sessions", "stage", "herdr.sock") };
