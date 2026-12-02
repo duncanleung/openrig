@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, rmSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, expect, vi, afterEach } from "vitest";
@@ -42,7 +42,7 @@ it.each([
 
 describe("the live predecessor record", () => {
   function fixture(options: { wrongThread?: boolean; stale?: boolean; incompleteLatest?: boolean; turnover?: boolean } = {}) {
-    const root = mkdtempSync(join(tmpdir(), "codex-rebuild-")); roots.push(root);
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "codex-rebuild-"))); roots.push(root);
     const path = join(root, "record.jsonl");
     writeFileSync(path, [
       { type: "session_meta", payload: { id: options.wrongThread ? "another" : "fixture-thread", base_instructions: "x".repeat(40_000) } },
