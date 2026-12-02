@@ -1,4 +1,5 @@
 import path from "node:path";
+import { homedir } from "node:os";
 import { HerdrAdapter } from "./herdr-adapter.js";
 import { createHerdrSocketRpc, createHerdrSocketTransport, resolveHerdrSocketPath } from "./herdr-transport.js";
 import type { ProviderStatus } from "./terminal-provider.js";
@@ -8,7 +9,7 @@ import type { ProviderStatus } from "./terminal-provider.js";
  */
 export function createHerdrProviders(env: NodeJS.ProcessEnv = process.env) {
   const defaultSocket = resolveHerdrSocketPath(env);
-  const base = path.dirname(resolveHerdrSocketPath({}));
+  const base = path.join(env["HOME"] ?? homedir(), ".config", "herdr");
   let launch = 0;
   const make = (endpoint: NonNullable<ProviderStatus["launch"]>) => new HerdrAdapter({
     transportFactory: createHerdrSocketTransport(createHerdrSocketRpc(endpoint.socketPath)),
