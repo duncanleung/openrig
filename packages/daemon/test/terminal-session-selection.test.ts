@@ -63,7 +63,7 @@ async function fixture() {
   const paths = { configured: path.join(root, "configured.sock"), default: path.join(base, "herdr.sock"),
     prod: path.join(base, "sessions", "prod", "herdr.sock"), stage: path.join(base, "sessions", "stage", "herdr.sock") };
   const hits = Object.fromEntries(await Promise.all(Object.entries(paths).map(async ([name, socket]) => [name, await serve(socket)]))) as Record<keyof typeof paths, Request[]>;
-  const env = { HERDR_SOCKET_PATH: paths.configured, HERDR_SESSION: "daemon-configured" };
+  const env = { HOME: root, HERDR_SOCKET_PATH: paths.configured, HERDR_SESSION: "daemon-configured" };
   const providers = createHerdrProviders(env);
   const cmux: TerminalProvider = {
     name: "cmux", status: async () => ({ provider: "cmux", available: true, capabilities: {} }), liveness: async () => ({ alive: true }),
