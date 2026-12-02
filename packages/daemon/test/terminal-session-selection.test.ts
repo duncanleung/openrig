@@ -4,9 +4,13 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 // Keep socket names short — socket paths must stay under 104 bytes on macOS.
-// os.tmpdir() inside a vitest worker can be a long per-worker path; resolve
-// the real /tmp to stay within the platform limit while remaining portable.
-const SHORT_TMPDIR = (() => { try { return fs.realpathSync("/tmp"); } catch { return tmpdir(); } })();
+// In CI the sandbox policy (sandbox-exec) only allows IPC under $suite_root,
+// which is what TMPDIR is set to. Use it when CI=true; otherwise resolve
+// /tmp (bypasses the vitest worker's long per-worker TMPDIR override).
+const SHORT_TMPDIR = (() => {
+  if (process.env.CI && process.env.TMPDIR) return process.env.TMPDIR;
+  try { return fs.realpathSync("/tmp"); } catch { return tmpdir(); }
+})();
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHerdrProviders } from "../src/domain/terminal/herdr-sessions.js";
 import { TerminalService } from "../src/domain/terminal/terminal-service.js";
