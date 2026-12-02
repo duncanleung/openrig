@@ -114,7 +114,7 @@ describe("StartupOrchestrator + decay filter", () => {
     return { result, paths: row ? (JSON.parse(row.payload).deliveredFiles as Array<{ path: string }>).map((d) => d.path) : [] };
   }
 
-  const decay = new AccessWeightedRetention({ ttlDaysBySurface: { wiki: 30 } });
+  const decay = new AccessWeightedRetention({ ttlDaysBySurface: { wiki: 30 }, now: () => NOW });
 
   it("is a no-op when no filter is set", async () => {
     const { paths } = await run([file("fresh.md", 1), file("old.md", 90)]);

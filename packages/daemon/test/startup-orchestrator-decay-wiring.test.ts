@@ -56,7 +56,7 @@ describe("StartupOrchestrator applies the decay filter (RIG-111)", () => {
   }
 
   // guidance_merge files classify as the "guidance" surface.
-  const decay = new AccessWeightedRetention({ ttlDaysBySurface: { guidance: 30 } });
+  const decay = new AccessWeightedRetention({ ttlDaysBySurface: { guidance: 30 }, now: () => NOW });
 
   it("is a no-op when no filter is set", async () => {
     const { paths } = await run([file("fresh.md", 1), file("old.md", 90)]);

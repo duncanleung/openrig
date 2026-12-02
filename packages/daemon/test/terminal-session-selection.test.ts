@@ -3,6 +3,10 @@ import fs from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
+// Keep socket names short — socket paths must stay under 104 bytes on macOS.
+// os.tmpdir() inside a vitest worker can be a long per-worker path; resolve
+// the real /tmp to stay within the platform limit while remaining portable.
+const SHORT_TMPDIR = (() => { try { return fs.realpathSync("/tmp"); } catch { return tmpdir(); } })();
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHerdrProviders } from "../src/domain/terminal/herdr-sessions.js";
 import { TerminalService } from "../src/domain/terminal/terminal-service.js";
@@ -54,10 +58,7 @@ async function serve(socket: string): Promise<Request[]> {
 }
 
 async function fixture() {
-  // Keep socket names short — socket paths must stay under 104 bytes on macOS.
-  // tmpdir() on macOS can be /var/folders/.../T/<session>/ which is very long;
-  // use /tmp directly to stay within the platform limit.
-  const root = fs.mkdtempSync(path.join("/tmp", "hs-")); roots.push(root); vi.stubEnv("HOME", root);
+  const root = fs.mkdtempSync(path.join(SHORT_TMPDIR, "hs-")); roots.push(root); vi.stubEnv("HOME", root);
   const base = path.join(root, ".config", "herdr");
   const paths = { configured: path.join(root, "configured.sock"), default: path.join(base, "herdr.sock"),
     prod: path.join(base, "sessions", "prod", "herdr.sock"), stage: path.join(base, "sessions", "stage", "herdr.sock") };
