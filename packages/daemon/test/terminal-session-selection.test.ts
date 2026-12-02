@@ -3,6 +3,14 @@ import fs from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
+// Keep socket names short — socket paths must stay under 104 bytes on macOS.
+// In CI the sandbox policy (sandbox-exec) only allows IPC under $suite_root,
+// which is what TMPDIR is set to. Use it when CI=true; otherwise resolve
+// /tmp (bypasses the vitest worker's long per-worker TMPDIR override).
+const SHORT_TMPDIR = (() => {
+  if (process.env.CI && process.env.TMPDIR) return process.env.TMPDIR;
+  try { return fs.realpathSync("/tmp"); } catch { return tmpdir(); }
+})();
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHerdrProviders } from "../src/domain/terminal/herdr-sessions.js";
 import { TerminalService } from "../src/domain/terminal/terminal-service.js";
@@ -54,13 +62,12 @@ async function serve(socket: string): Promise<Request[]> {
 }
 
 async function fixture() {
-  // Keep socket names short and inside the runner's permitted IPC directory.
-  const root = fs.mkdtempSync(path.join(tmpdir(), "hs-")); roots.push(root); vi.stubEnv("HOME", root);
+  const root = fs.mkdtempSync(path.join(SHORT_TMPDIR, "hs-")); roots.push(root); vi.stubEnv("HOME", root);
   const base = path.join(root, ".config", "herdr");
   const paths = { configured: path.join(root, "configured.sock"), default: path.join(base, "herdr.sock"),
     prod: path.join(base, "sessions", "prod", "herdr.sock"), stage: path.join(base, "sessions", "stage", "herdr.sock") };
   const hits = Object.fromEntries(await Promise.all(Object.entries(paths).map(async ([name, socket]) => [name, await serve(socket)]))) as Record<keyof typeof paths, Request[]>;
-  const env = { HERDR_SOCKET_PATH: paths.configured, HERDR_SESSION: "daemon-configured" };
+  const env = { HOME: root, HERDR_SOCKET_PATH: paths.configured, HERDR_SESSION: "daemon-configured" };
   const providers = createHerdrProviders(env);
   const cmux: TerminalProvider = {
     name: "cmux", status: async () => ({ provider: "cmux", available: true, capabilities: {} }), liveness: async () => ({ alive: true }),
