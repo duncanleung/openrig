@@ -1716,6 +1716,84 @@ export class RestoreOrchestrator {
                   error: `Original session unresumable: ${startupResult.errors.join("; ")}. The blank session was rolled back; no session is running. Restore the original session manually, or deliberately start only this seat fresh: ${this.freshSeatCommand(rigId, data, node.logicalId)}.`,
                 };
               }
+              // compact-checkpoint path: when the runtime says "try fresh again" (recovery: "retry_fresh"),
+              // look for a compact checkpoint matching the resume token and attempt a context-aware fresh relaunch.
+              if (startupResult.recovery === "retry_fresh" && node.runtime === "claude-code" && node.cwd) {
+                const checkpointFile = join(node.cwd, ".ai", `compact-checkpoint-${resumeToken}.md`);
+                const checkpointRaw = existsSync(checkpointFile) ? readFileSync(checkpointFile, "utf-8") : null;
+                const sessionIdMatch = checkpointRaw ? /^SESSION_ID:\s*(.+)$/m.exec(checkpointRaw) : null;
+                const sessionIdInFile = sessionIdMatch ? sessionIdMatch[1]!.trim() : null;
+
+                // Always rollback the failed first session before any further attempt
+                await this.rollbackToZeroSession(node.id, sessionName, launchResult?.session.id, priorState);
+
+                if (!checkpointRaw || sessionIdInFile !== resumeToken) {
+                  return {
+                    nodeId: node.id,
+                    logicalId: node.logicalId,
+                    status: "awaiting-decision",
+                    error: `Original session unresumable: resume attempted but the conversation is gone and no matching compact checkpoint was found. No session is running. Restore the original session manually, or deliberately start only this seat fresh: ${this.freshSeatCommand(rigId, data, node.logicalId)}.`,
+                  };
+                }
+
+                // Checkpoint matched — attempt a fresh relaunch to deliver the compact context
+                const freshLaunchResult = await this.nodeLauncher.launchNode(rigId, node.logicalId, {
+                  cwd: node.cwd,
+                });
+
+                if (!freshLaunchResult.ok) {
+                  warnings?.push(`Restore: ${node.logicalId}: re-launch for context restore failed: ${freshLaunchResult.message}`);
+                  return {
+                    nodeId: node.id,
+                    logicalId: node.logicalId,
+                    status: "awaiting-decision",
+                    error: `Original session unresumable: re-launch for context restore failed. No session is running. Restore the original session manually, or deliberately start only this seat fresh: ${this.freshSeatCommand(rigId, data, node.logicalId)}.`,
+                  };
+                }
+
+                const freshBinding: import("./runtime-adapter.js").NodeBinding = {
+                  ...(freshLaunchResult.binding as import("./runtime-adapter.js").NodeBinding),
+                  cwd: node.cwd ?? ".",
+                  model: node.model ?? undefined,
+                };
+                const freshPlan: import("./projection-planner.js").ProjectionPlan = {
+                  runtime: startupCtx.runtime,
+                  cwd: node.cwd ?? ".",
+                  entries: [],
+                  startup: { files: [], actions: [] },
+                  conflicts: [],
+                  noOps: [],
+                  diagnostics: [],
+                };
+                const freshStartupResult = await startupOrch.startNode({
+                  rigId,
+                  nodeId: node.id,
+                  sessionId: freshLaunchResult.session.id,
+                  binding: freshBinding,
+                  adapter,
+                  plan: freshPlan,
+                  resolvedStartupFiles: [],
+                  startupActions: [],
+                  isRestore: false,
+                  skipHarnessLaunch: false,
+                  allowFreshFallback: true,
+                  sessionName: freshLaunchResult.sessionName,
+                });
+                warnings?.push(...(freshStartupResult.warnings ?? []));
+
+                if (!freshStartupResult.ok) {
+                  return {
+                    nodeId: node.id,
+                    logicalId: node.logicalId,
+                    status: "failed",
+                    error: `Context restore startup failed: ${freshStartupResult.errors.join("; ")}`,
+                  };
+                }
+
+                // Deliver compact checkpoint content to the fresh session
+                await this.tmuxAdapter.sendText(freshLaunchResult.sessionName, checkpointRaw);
+                return { nodeId: node.id, logicalId: node.logicalId, status: "rebuilt" };
+              }
               return {
                 nodeId: node.id,
                 logicalId: node.logicalId,
