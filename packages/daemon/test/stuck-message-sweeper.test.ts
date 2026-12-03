@@ -10,6 +10,7 @@ import { StuckMessageSweeper, type SweepOpts, type StuckMessageSweeperDeps } fro
 import { SweepAttemptStore } from "../src/domain/sweep-attempt-store.js";
 import type { StuckSeatObserver, StuckFinding, StuckSeatSnapshot } from "../src/domain/stuck-seat-observer.js";
 import { hashSentText } from "../src/domain/capture-observer.js";
+import { normalizeComposerText } from "../src/domain/startup-submission-evidence.js";
 
 // ---- Test helpers ----
 
@@ -546,6 +547,33 @@ describe("StuckMessageSweeper (RIG-190)", () => {
     expect(result.seats[0]!.outcome).toBe("skipped_hash_mismatch");
     // No attempt record should be written — sweeper did not press Enter.
     expect(store.attemptsForDelivery("del-t20")).toHaveLength(0);
+  });
+
+  // T22: MF3 (cycle 7) — sentHash gate positive: same normalized text passes the gate.
+  // Regression for: normalization mismatch between session-transport.ts (records raw hash) and
+  // the sweeper gate (checks normalized hash), which caused the gate to always refuse.
+  it("T22: sentHash gate passes when hash matches after normalization (same text as composer body)", async () => {
+    const pane = "prior output\n❯ my message\n──────────────────────\n? for shortcuts";
+    // sentHash must be computed from the NORMALIZED form of the original text, as session-transport.ts
+    // now stores it via normalizeComposerText. "my message" normalizes to "mymessage".
+    const sentHash = hashSentText(normalizeComposerText("my message"));
+    const finding = makeFinding(SESSION, {
+      deliveryAttempt: { attemptId: "del-t22", completedAt: T0.toISOString(), sentHash },
+    });
+    const [obs] = makeObserver([finding]);
+    const [transport] = makeTransport({ content: pane, sendOk: true });
+    const sweeper = new StuckMessageSweeper({
+      stuckSeatObserver: obs,
+      sessionTransport: transport,
+      attemptStore: store,
+      seatActivity: makeSeatActivity("idle-at-prompt"),
+    });
+    const result = await sweeper.sweep();
+    // Gate must pass: hash matches → outcome is confirmed, not skipped_hash_mismatch.
+    expect(result.seats[0]!.outcome).toBe("confirmed");
+    const records = store.attemptsForDelivery("del-t22");
+    expect(records).toHaveLength(1);
+    expect(records[0]!.state).toBe("confirmed");
   });
 
   // T21: MF2 (cycle 6) — pre-Enter refusal marks attempt failed_transient, not permanently failed.

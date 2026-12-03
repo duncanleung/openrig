@@ -3,7 +3,7 @@ import { currentClaudeMcpMenu } from "./claude-mcp-menu.js";
 import stringWidth from "string-width";
 import { CODEX_TURN_STATUS_PATTERN } from "./codex-pane-patterns.js";
 import { randomUUID } from "node:crypto";
-import { COLLAPSED_PASTE, composerRegion, isComposerFooter, inspectStartupStagedText, QUEUED_PLACEHOLDER, startupSubmissionEvidence, type StartupSubmissionEvidence } from "./startup-submission-evidence.js";
+import { COLLAPSED_PASTE, composerRegion, isComposerFooter, inspectStartupStagedText, normalizeComposerText, QUEUED_PLACEHOLDER, startupSubmissionEvidence, type StartupSubmissionEvidence } from "./startup-submission-evidence.js";
 import {
   composerContainsOwnedText,
   composerNumberedChoicePattern,
@@ -2472,7 +2472,7 @@ export class SessionTransport {
             attemptId: randomUUID(),
             binding: { sessionName, nodeId: target.nodeId, occupant: target.occupant, pane: target.pane },
             runtime: null,
-            sentHash: hashSentText(text),
+            sentHash: hashSentText(normalizeComposerText(text)),
             pre: { state: "not_requested" },
             post: { state: "not_requested" },
             regexResult: { outcome: "retained", reason: "typing_guard_enabled" },
@@ -3131,7 +3131,7 @@ export class SessionTransport {
     if (copyModeFailure) return observe({ ...copyModeFailure, ...(waitMode ? waitEvidence : {}) });
 
     // 3. Deliver ordinary messages as paste, audited prompt answers as key input.
-    if (observed) observed.sentHash = hashSentText(text);
+    if (observed) observed.sentHash = hashSentText(normalizeComposerText(text));
     // The caller's cancellation is checked once more at the adapter's last step before the paste (after its buffer
     // setup). A refusal there is proven pre-input and returns caller_cancelled; Enter below never checks it.
     const cancel = callerSignal(opts);

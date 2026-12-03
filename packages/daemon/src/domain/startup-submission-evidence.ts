@@ -6,6 +6,7 @@ import {
 } from "./composer-prompts.js";
 
 const normalize = (text: string): string => text.replace(/\s+/g, "");
+export { normalize as normalizeComposerText };
 // Claude 2.1.289 briefly replaces its mode bar after a bracketed paste.
 // The hint is the bare line or carries an effort suffix, which depends on the seat's effort setting.
 // Vim mode puts `-- INSERT --` ahead of either footer, and a narrow pane truncates the mode bar's hint,
