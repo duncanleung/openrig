@@ -16,6 +16,7 @@ import {
   type Observation,
   type ObservationInput,
 } from "../src/domain/capture-observer.js";
+import { normalizeComposerText } from "../src/domain/startup-submission-evidence.js";
 import type { TmuxAdapter, TmuxResult } from "../src/adapters/tmux.js";
 
 /**
@@ -105,7 +106,7 @@ describe("S01/S02 P2 capture observer", () => {
         seam: "send_verify",
         binding: { sessionName: "dev-impl@obs-rig", nodeId: node.id, occupant, pane: "%7" },
         runtime: "codex",
-        sentHash: hashSentText(t.calls.sendText[0]!),
+        sentHash: hashSentText(normalizeComposerText(t.calls.sendText[0]!)),
         pre: { state: "captured", content: "before\n❯ " },
         post: { state: "captured", content: "before\nhello world\n❯ " },
         regexResult: { ok: true, outcome: "delivered", verified: true },
@@ -369,7 +370,7 @@ describe("S01/S02 P2 capture observer", () => {
       expect(obs).toMatchObject({
         seam: "retained_no_write",
         binding: { sessionName: "dev-impl@obs-rig", nodeId: node.id, occupant, pane: "%7" },
-        sentHash: hashSentText("held text"),
+        sentHash: hashSentText(normalizeComposerText("held text")),
         pre: { state: "not_requested" },
         post: { state: "not_requested" },
         regexResult: { outcome: "retained" },

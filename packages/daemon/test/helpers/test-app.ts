@@ -222,6 +222,7 @@ export const migrationsForFullTestDbExclusions: Record<string, string> = {
   "107_cron_jobs.sql": "cron job table; cron suites migrate the canonical list.",
   "108_session_digest_stall_patterns.sql": "stall_patterns column on session_digests (096, excluded); fleet and turn-anomaly suites migrate the canonical list.",
   "109_review_suppress_rules.sql": "fleet-store review suppress rules; fleet suites migrate the canonical list.",
+  "131_sweep_attempt.sql": "sweep_attempts subsystem table (RIG-190 stuck-message sweeper); sweeper tests use in-memory mocks and do not need the schema; suites that exercise the SQLite-backed SweepAttemptStore migrate it inline.",
 };
 
 export function createFullTestDb(): Database.Database {

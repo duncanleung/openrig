@@ -41,6 +41,8 @@ export interface StuckFinding {
   rig: string;
   logicalId: string;
   session: string;
+  /** Runtime observed at scan time (e.g. "claude-code", "codex", or null if unknown). */
+  runtime?: string | null;
   confidence: StuckConfidence;
   openedAt: string;
   lastObservedAt: string;
@@ -49,7 +51,7 @@ export interface StuckFinding {
   detail: string;
   /** persistent_composer_input only. */
   correlation?: "attempt-correlated" | "uncorrelated";
-  deliveryAttempt?: { attemptId: string; completedAt: string } | null;
+  deliveryAttempt?: { attemptId: string; completedAt: string; sentHash: string } | null;
   /** idle_with_expected_work only. */
   idleSince?: string;
   /** True when the idle start was not observed in this process (for example after a daemon restart). */
@@ -296,7 +298,7 @@ export class StuckSeatObserver {
             : `composer has held text since ${new Date(seen.sinceMs).toISOString()}; no delivery attempt correlates. It can be a draft, a suggestion or queued input.`,
           extra: {
             correlation: attempt ? "attempt-correlated" : "uncorrelated",
-            deliveryAttempt: attempt ? { attemptId: attempt.attemptId, completedAt: attempt.completedAt } : null,
+            deliveryAttempt: attempt ? { attemptId: attempt.attemptId, completedAt: attempt.completedAt, sentHash: attempt.sentHash } : null,
           },
         });
       }
@@ -385,6 +387,7 @@ export class StuckSeatObserver {
             finding: {
               episodeId: `${kind}:${seat.session}:${Date.parse(nowIso)}`,
               kind, rig: seat.rig, logicalId: seat.logicalId, session: seat.session,
+              runtime: seat.runtime,
               confidence: v.confidence, openedAt: nowIso, lastObservedAt: nowIso, stale: false, detail: v.detail, ...v.extra,
             },
           });
