@@ -1,11 +1,11 @@
-// RIG-111 — delivery-time decay filter (v1 infrastructure; NO decay is on by default).
+// RIG-111/RIG-187 — delivery-time decay filter.
 //
 // A per-file decision at startup delivery:
 //   resolve files -> classify by surface -> FILTER BY DECAY -> partition by phase -> deliver
 // This is not a watchdog Policy (policies/types.ts): it runs once per delivered file, not once
-// per session on a timer tick. Two candidate patterns plug in; none is selected. Selection waits
-// for a human-gated live eval run (ADR-0010). Actual surface decay (wiki, LEARNED.md, auto-memory)
-// belongs to openrig-memory; this only decides what the daemon delivers at startup.
+// per session on a timer tick. ADR-0011 selected AccessWeightedRetention; decay is off by default.
+// Enable via OPENRIG_DECAY_FILTER=access-weighted. Actual surface decay (wiki, LEARNED.md,
+// auto-memory) belongs to openrig-memory; this only decides what the daemon delivers at startup.
 //
 // v1 staleness signal is file mtime. Access count is not tracked yet, so callers pass 0.
 
@@ -85,4 +85,54 @@ export class DreamingPromotionGates implements DeliveryDecayFilter {
     return items.filter((i) => this.opts.ephemeralTtlDays[i.surface] !== undefined
       && i.accessCount >= min && this.shouldDeliver(i));
   }
+}
+
+// ── resolveDecayFilter ────────────────────────────────────────────────────────
+// ADR-0011: AccessWeightedRetention selected as the decay filter. Off by default.
+// Enable: OPENRIG_DECAY_FILTER=access-weighted  (or dreaming-gates for the other candidate).
+
+/** Conservative TTLs for AccessWeightedRetention. Unknown surfaces always deliver. */
+export const DEFAULT_ACCESS_WEIGHTED_TTL: Record<string, number> = {
+  feedback: 90,
+  user:     90,
+  project:  60,
+  wiki:     60,
+};
+
+/** Conservative durable TTLs for DreamingPromotionGates. */
+export const DEFAULT_DREAMING_DURABLE_TTL: Record<string, number> = {
+  feedback: 90,
+  user:     90,
+  project:  60,
+  wiki:     60,
+};
+
+/** Short-lived surfaces (days) for DreamingPromotionGates. */
+export const DEFAULT_DREAMING_EPHEMERAL_TTL: Record<string, number> = {
+  "restore-packet": 2,
+};
+
+/**
+ * Read OPENRIG_DECAY_FILTER and return the matching filter.
+ * - "access-weighted" → AccessWeightedRetention (ADR-0011 winner, conservative defaults)
+ * - "dreaming-gates"  → DreamingPromotionGates (conservative defaults)
+ * - anything else    → noDecayFilter (no behavior change)
+ */
+export function resolveDecayFilter(
+  env: Record<string, string | undefined> = process.env,
+): DeliveryDecayFilter {
+  const pattern = env["OPENRIG_DECAY_FILTER"] ?? "none";
+  if (pattern === "access-weighted") {
+    return new AccessWeightedRetention({
+      ttlDaysBySurface: DEFAULT_ACCESS_WEIGHTED_TTL,
+      accessBonus: 0.5,
+    });
+  }
+  if (pattern === "dreaming-gates") {
+    return new DreamingPromotionGates({
+      ephemeralTtlDays: DEFAULT_DREAMING_EPHEMERAL_TTL,
+      durableDemoteAfterDays: DEFAULT_DREAMING_DURABLE_TTL,
+    });
+  }
+  return noDecayFilter;
 }

@@ -12,7 +12,8 @@ import { StartupOrchestrator, type StartupInput } from "../src/domain/startup-or
 import type { ResolvedStartupFile } from "../src/domain/runtime-adapter.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import {
-  AccessWeightedRetention, DreamingPromotionGates, noDecayFilter, type DecayItem, type DeliveryDecayFilter,
+  AccessWeightedRetention, DreamingPromotionGates, noDecayFilter, resolveDecayFilter,
+  type DecayItem, type DeliveryDecayFilter,
 } from "../src/domain/delivery-decay-filter.js";
 import { deliveredPaths, lostCorrections, runMemoryComparison, type DecayScenario } from "./helpers/eval-memory-comparison.js";
 import { FakeProvider } from "./helpers/eval-provider.js";
@@ -77,6 +78,41 @@ describe("decay scenarios on the RIG-110 harness", () => {
     const r = await runMemoryComparison(scenarios, { withMemory: without, withoutMemory: withDecay });
     expect(r.improvementScore).toBe(0.5);
     expect(r.scenarios.map((s) => s.verdict)).toEqual(["both_pass", "improved"]);
+  });
+});
+
+describe("resolveDecayFilter", () => {
+  it("returns noDecayFilter by default (no env var)", () => {
+    const f = resolveDecayFilter({});
+    expect(f.name).toBe("none");
+    expect(f.shouldDeliver({ surface: "feedback", path: "x", lastAccess: new Date(0), accessCount: 0 })).toBe(true);
+  });
+
+  it("returns AccessWeightedRetention for OPENRIG_DECAY_FILTER=access-weighted", () => {
+    const f = resolveDecayFilter({ OPENRIG_DECAY_FILTER: "access-weighted" });
+    expect(f.name).toBe("access-weighted-retention");
+    expect(f instanceof AccessWeightedRetention).toBe(true);
+    // A feedback item accessed 1 day ago should be delivered (90-day TTL).
+    const fresh: DecayItem = { surface: "feedback", path: "feedback/x.md", lastAccess: new Date(Date.now() - 86_400_000), accessCount: 0 };
+    expect(f.shouldDeliver(fresh)).toBe(true);
+  });
+
+  it("returns DreamingPromotionGates for OPENRIG_DECAY_FILTER=dreaming-gates", () => {
+    const f = resolveDecayFilter({ OPENRIG_DECAY_FILTER: "dreaming-gates" });
+    expect(f.name).toBe("dreaming-promotion-gates");
+    expect(f instanceof DreamingPromotionGates).toBe(true);
+  });
+
+  it("returns noDecayFilter for unknown OPENRIG_DECAY_FILTER value", () => {
+    const f = resolveDecayFilter({ OPENRIG_DECAY_FILTER: "unknown-pattern" });
+    expect(f.name).toBe("none");
+  });
+
+  it("AccessWeightedRetention never decays an unlisted surface (fails open)", () => {
+    const f = resolveDecayFilter({ OPENRIG_DECAY_FILTER: "access-weighted" });
+    // A surface not in DEFAULT_ACCESS_WEIGHTED_TTL must always deliver.
+    const ancient: DecayItem = { surface: "unknown-surface", path: "x", lastAccess: new Date(0), accessCount: 0 };
+    expect(f.shouldDeliver(ancient)).toBe(true);
   });
 });
 
