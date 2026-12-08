@@ -8,7 +8,7 @@ import {
   type DecayScenario,
 } from "./helpers/eval-memory-comparison.js";
 import { FakeProvider } from "./helpers/eval-provider.js";
-import type { DeliveryDecayFilter } from "../src/domain/delivery-decay-filter.js";
+import { AccessWeightedRetention, DreamingPromotionGates, type DeliveryDecayFilter } from "../src/domain/delivery-decay-filter.js";
 
 /**
  * RIG-187 — 25-scenario behavioral correction suite.
@@ -533,6 +533,47 @@ describe("RIG-187 decay scenario fixtures — mechanics", () => {
     const first = scenario.items[0]!;
     const keepFirst: DeliveryDecayFilter = { name: "keep-first", shouldDeliver: (item) => item === first };
     expect(deliveredPaths(scenario.items, keepFirst)).toEqual([first.path]);
+  });
+});
+
+describe("RIG-187 decay candidate comparison — evaluation data for ADR-0011", () => {
+  // Conservative configs that mirror what resolveDecayFilter wires in startup.ts (ADR-0011).
+  const accessWeighted = new AccessWeightedRetention({
+    ttlDaysBySurface: { feedback: 90, user: 90, project: 60, wiki: 60 },
+    accessBonus: 0.5,
+  });
+  const dreamingGates = new DreamingPromotionGates({
+    ephemeralTtlDays: { "restore-packet": 2 },
+    durableDemoteAfterDays: { feedback: 90, user: 90, project: 60, wiki: 60 },
+  });
+
+  it("AccessWeightedRetention (conservative): 0 lost corrections on DECAY_SCENARIOS", () => {
+    const lost = lostCorrections(DECAY_SCENARIOS, accessWeighted);
+    // Conservative 90-day TTL means no live correction in DECAY_SCENARIOS should be dropped.
+    expect(lost).toHaveLength(0);
+  });
+
+  it("DreamingPromotionGates (conservative): 0 lost corrections on DECAY_SCENARIOS", () => {
+    const lost = lostCorrections(DECAY_SCENARIOS, dreamingGates);
+    expect(lost).toHaveLength(0);
+  });
+
+  it("both candidates are equivalent when TTLs are conservative — AccessWeightedRetention selected on simplicity (ADR-0011)", () => {
+    // Both produce 0 lost corrections. Selection proceeds on structural grounds:
+    // With v1 mtime-only signals (accessCount = 0), AccessWeightedRetention reduces to a plain
+    // age cutoff. DreamingPromotionGates requires ephemeral/durable classification — a
+    // misconfigured surface silently drops. When both lose 0 corrections, the pattern that fails
+    // open on unknown surfaces wins (ADR-0011: AccessWeightedRetention).
+    const aLost = lostCorrections(DECAY_SCENARIOS, accessWeighted);
+    const dLost = lostCorrections(DECAY_SCENARIOS, dreamingGates);
+    expect(aLost.length).toBeLessThanOrEqual(dLost.length);
+  });
+
+  it("AccessWeightedRetention delivers unknown surfaces regardless of age (fails open)", () => {
+    // A surface not in ttlDaysBySurface must always deliver — this is the key safety property.
+    const unknownSurface: DeliveryDecayFilter = accessWeighted;
+    const item = { surface: "unknown-surface-xyz", path: "x", lastAccess: new Date(0), accessCount: 0 };
+    expect(unknownSurface.shouldDeliver(item)).toBe(true);
   });
 });
 
