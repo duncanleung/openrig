@@ -246,6 +246,8 @@ interface DaemonResult {
   eventLoopMonitor: import("./domain/event-loop-monitor.js").EventLoopMonitor;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   injectWebSocket: (server: any) => void;
+  // RIG-195: called after HTTP is bound so wake-intent recovery does not block healthz.
+  postStart: () => Promise<void>;
 }
 
 const KNOWN_PROVIDER_AUTH_ENV = new Set([
@@ -2593,27 +2595,6 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       }
     }
 
-    // W1 (transactional closure) FR — the wake-intent RECOVERY SWEEP. Deliver
-    // any wake intents a crash left committed-but-undelivered (the terminal txn
-    // committed, so the intent is durable, but the process died before the
-    // post-commit deliver). Runs after transport is wired so the re-deliveries
-    // actually land. Non-fatal — a sweep failure must not bring the daemon down.
-    // No periodic timer (ruled out of scope): a transient failure lands the row
-    // in a VISIBLE state and is retried on the next start.
-    try {
-      // Prior-process claims were reconciled before current-process producers started.
-      const reconciled = reconciledWakeIntents;
-      const drained = await queueRepoInstance.drainPendingWakeIntents();
-      if (drained.delivered || drained.indeterminate || drained.failed || reconciled) {
-        console.log(
-          `wake-intent recovery sweep: delivered=${drained.delivered} indeterminate=${drained.indeterminate} failed=${drained.failed} reconciled=${reconciled}`,
-        );
-      }
-    } catch (err) {
-      console.warn(
-        `wake-intent recovery sweep: failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
   }
 
   // Context monitor — constructed before createApp so routes can access pollOnce for refresh.
@@ -2841,5 +2822,24 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   deps.selfNameDiscovery = () => discoverTailscaleSelfNames({ timeoutMs: 1500 });
   const { app, injectWebSocket } = createAppWithWebSocket(deps);
 
-  return { app, db, deps, contextMonitor, eventLoopMonitor, injectWebSocket };
+  // RIG-195: W1 (transactional closure) FR — wake-intent RECOVERY SWEEP deferred until
+  // after HTTP is bound (called by index.ts post-serve). Deliver any wake intents a crash
+  // left committed-but-undelivered. Non-fatal — a sweep failure must not bring the daemon down.
+  const postStart = async (): Promise<void> => {
+    try {
+      const reconciled = reconciledWakeIntents;
+      const drained = await queueRepoInstance.drainPendingWakeIntents();
+      if (drained.delivered || drained.indeterminate || drained.failed || reconciled) {
+        console.log(
+          `wake-intent recovery sweep: delivered=${drained.delivered} indeterminate=${drained.indeterminate} failed=${drained.failed} reconciled=${reconciled}`,
+        );
+      }
+    } catch (err) {
+      console.warn(
+        `wake-intent recovery sweep: failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  };
+
+  return { app, db, deps, contextMonitor, eventLoopMonitor, injectWebSocket, postStart };
 }

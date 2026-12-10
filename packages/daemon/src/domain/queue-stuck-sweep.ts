@@ -743,8 +743,13 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
           // OpenRig's own finding, whoever created the stuck row.
           wakeTrigger: "openrig" as const,
         };
-        const created = await deps.queueRepo.create(input);
-        findings.push({ kind: c.kind, qitemId: c.row.qitemId, findingQitemId: created.qitemId, action: "created" });
+        try {
+          const created = await deps.queueRepo.create(input);
+          findings.push({ kind: c.kind, qitemId: c.row.qitemId, findingQitemId: created.qitemId, action: "created" });
+        } catch (createErr) {
+          // Invalid destination (dangling seat ref, unknown rig) must not abort the entire sweep.
+          log(`[stuck-sweep] skipping finding for ${c.row.qitemId}: ${createErr instanceof Error ? createErr.message : String(createErr)}`);
+        }
       }
     }
 

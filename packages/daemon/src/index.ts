@@ -319,7 +319,7 @@ export async function startServer(port?: number) {
 
   // The fresh-DB Codex probe runs inside createDaemon, before the shutdown handlers below exist.
   const disarmStartupSignals = endProbeGroupsOnStartupSignal();
-  const { app, contextMonitor, deps, eventLoopMonitor, injectWebSocket } = await createDaemon({
+  const { app, contextMonitor, deps, eventLoopMonitor, injectWebSocket, postStart } = await createDaemon({
     dbPath,
     bearerToken,
     terminalBearerToken,
@@ -400,6 +400,8 @@ export async function startServer(port?: number) {
         // S01 — wake-or-escalate on batons: a failed baton wake retries on schedule,
         // then escalates through recorded rungs; never a silent park.
         wakeLadderScheduler = startWakeLadderScheduler(deps);
+        // RIG-195: fire wake-intent recovery AFTER HTTP is bound so healthz responds during the sweep.
+        void postStart();
         // P7 — lifecycle heartbeat (advances last-seen). A write failure logs and
         // continues (the render degrades to an older last-seen honestly); the
         // store guards not-stopped so a tick can never pass stopped_at.
