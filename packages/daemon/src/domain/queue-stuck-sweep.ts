@@ -747,8 +747,12 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
           const created = await deps.queueRepo.create(input);
           findings.push({ kind: c.kind, qitemId: c.row.qitemId, findingQitemId: created.qitemId, action: "created" });
         } catch (createErr) {
-          // Invalid destination (dangling seat ref, unknown rig) must not abort the entire sweep.
-          log(`[stuck-sweep] skipping finding for ${c.row.qitemId}: ${createErr instanceof Error ? createErr.message : String(createErr)}`);
+          if (
+            !(createErr instanceof QueueRepositoryError) ||
+            (createErr.code !== "unknown_destination_rig" && createErr.code !== "human_registry_unavailable")
+          ) throw createErr;
+          // Dangling seat ref or unavailable registry must not abort the entire sweep.
+          log(`[stuck-sweep] skipping finding for ${c.row.qitemId}: ${createErr.message}`);
         }
       }
     }
