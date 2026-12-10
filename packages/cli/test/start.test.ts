@@ -424,15 +424,15 @@ describe("rig start (OPR.0.3.4.1)", () => {
     expect(jsonResult(logs).keptDown).toEqual([]);
   });
 
-  it("--last: a rig whose rig-down failed to kill a seat reports already_running and exits clean (RIG-195)", async () => {
+  it("--last: a rig whose rig-down failed to kill a seat reports rig_not_stopped and exits 1 (live sessions block restore)", async () => {
     setupStoppedRigs([PARTIAL_LIVE]);
     const { logs, exitCode } = await runStart("--last", "--json");
     expect(appliedRigIds()).toEqual(["rig-partial-live"]);
-    expect(exitCode).toBeUndefined();
+    expect(exitCode).toBe(1);
     const parsed = jsonResult(logs);
-    expect(parsed.status).toBe("started");
+    expect(parsed.status).toBe("started_with_errors");
     expect(parsed.keptDown).toEqual([]);
-    expect(parsed.restoredRigs).toEqual([{ rigName: "partial-live", status: "already_running", nodes: [] }]);
+    expect(parsed.restoredRigs).toEqual([{ rigName: "partial-live", status: "rig_not_stopped", nodes: [] }]);
   });
 
   // T5 no-CLI-memory
@@ -656,7 +656,7 @@ describe("rig start (OPR.0.3.4.1)", () => {
     { flag: "--last", args: ["--last"] },
     { flag: "--rigs", args: ["--rigs", "on-demand"] },
   ])("intentional stop with $flag", ({ flag, args }) => {
-    it("rig_not_stopped: --last remaps to already_running (exit 0); --rigs reports error (exit 1) with status:started_with_errors (RIG-195)", async () => {
+    it("rig_not_stopped on a degraded rig reports error (exit 1) with status:started_with_errors for both --last and --rigs (RIG-195 1-A)", async () => {
       setupCandidateRig("on-demand");
       routes["/api/rigs/summary"] = () => [{
         id: "rig-1", name: "on-demand", nodeCount: 2,
@@ -673,17 +673,12 @@ describe("rig start (OPR.0.3.4.1)", () => {
       const result = JSON.parse(logs.find((line) => line.startsWith("{"))!);
       expect(result.candidates).toEqual([{ rigName: "on-demand", lifecycleState: "degraded" }]);
       expect(upBodies.map((body) => body.plan)).toEqual([true, false]);
-      if (flag === "--last") {
-        // RIG-195 1-B: --last treats a live rig as a no-op.
-        expect(exitCode).toBeUndefined();
-        expect(result.status).toBe("started");
-        expect(result.restoredRigs).toEqual([{ rigName: "on-demand", status: "already_running", nodes: [] }]);
-      } else {
-        // RIG-195 1-A: JSON status now reflects restore failures (was "started" with exit 1 before fix).
-        expect(exitCode).toBe(1);
-        expect(result.status).toBe("started_with_errors");
-        expect(result.restoredRigs).toEqual([{ rigName: "on-demand", status: "rig_not_stopped", nodes: [] }]);
-      }
+      // A degraded rig (some seats intentionally stopped) is not "already running" — report the error.
+      // Fully-running rigs are caught by the early-exit check before the API call, so rig_not_stopped
+      // from the API always means degraded.
+      expect(exitCode).toBe(1);
+      expect(result.status).toBe("started_with_errors");
+      expect(result.restoredRigs).toEqual([{ rigName: "on-demand", status: "rig_not_stopped", nodes: [] }]);
     });
 
     it("still skips a rig that becomes fully running after the preview", async () => {
@@ -923,7 +918,7 @@ describe("rig start (OPR.0.3.4.1)", () => {
 
   // ---- NON-2XX ERROR HANDLING (guard BLOCKING 25661f72) ----
 
-  it("non-2xx /api/up (rig_not_stopped) + --last -> already_running output, clean exit (not undefined success) (RIG-195)", async () => {
+  it("non-2xx /api/up (rig_not_stopped) + --last -> error output + exit 1, not silent undefined success (guard BLOCKING 25661f72)", async () => {
     routes["/api/rigs/summary"] = () => [{ id: "r1", name: "live-rig", nodeCount: 1, lifecycleState: "detached" }];
     routes["/api/rigs/:id"] = () => ({ sessions: [] });
     let planDone = false;
@@ -984,10 +979,9 @@ describe("rig start (OPR.0.3.4.1)", () => {
     });
     const output = logs.join("\n");
     expect(output).toContain("live-rig");
-    // RIG-195 1-B: --last remaps rig_not_stopped → "already running" (not undefined success, not silent).
-    expect(output).toContain("already running");
+    // Guard BLOCKING 25661f72: a 409 rig_not_stopped must not silently succeed.
     expect(output).not.toContain("undefined");
-    expect(exitCode).toBeUndefined();
+    expect(exitCode).toBe(1);
 
     // Restore the original server handler for subsequent tests.
     server.removeAllListeners("request");

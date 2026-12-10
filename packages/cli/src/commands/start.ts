@@ -536,8 +536,7 @@ status); a restore that returned without a ready kernel exits 1.
           if (res.status >= 400) {
             const code = res.data["code"] as string | undefined;
             const errorText = String(res.data["error"] ?? "restore failed");
-            // RIG-195: under --last, a live rig is a no-op, not an error.
-            const resolvedStatus = (lastOnly && code === "rig_not_stopped") ? "already_running" : (code ?? "error");
+            const resolvedStatus = code ?? "error";
             if (code === "pre_restore_validation_failed") {
               console.error(`  ${rigName}: restore blocked (pre-validation failed)`);
               const blockers = (res.data["blockers"] as Array<{ message: string; remediation: string }>) ?? [];
@@ -545,8 +544,6 @@ status); a restore that returned without a ready kernel exits 1.
                 console.error(`    ${b.message}`);
                 console.error(`      fix: ${b.remediation}`);
               }
-            } else if (resolvedStatus === "already_running") {
-              console.log(`  ${rigName}: already running`);
             } else {
               console.error(`  ${rigName}: ${errorText} (${code ?? `HTTP ${res.status}`})`);
             }
