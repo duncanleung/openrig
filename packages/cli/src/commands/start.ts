@@ -536,6 +536,7 @@ status); a restore that returned without a ready kernel exits 1.
           if (res.status >= 400) {
             const code = res.data["code"] as string | undefined;
             const errorText = String(res.data["error"] ?? "restore failed");
+            const resolvedStatus = code ?? "error";
             if (code === "pre_restore_validation_failed") {
               console.error(`  ${rigName}: restore blocked (pre-validation failed)`);
               const blockers = (res.data["blockers"] as Array<{ message: string; remediation: string }>) ?? [];
@@ -546,7 +547,7 @@ status); a restore that returned without a ready kernel exits 1.
             } else {
               console.error(`  ${rigName}: ${errorText} (${code ?? `HTTP ${res.status}`})`);
             }
-            results.push({ rigName, status: code ?? "error", nodes: [] });
+            results.push({ rigName, status: resolvedStatus, nodes: [] });
             continue;
           }
 
@@ -611,9 +612,18 @@ status); a restore that returned without a ready kernel exits 1.
         }
       }
 
+      // RIG-195: compute hasFailure BEFORE the JSON block so status:"started_with_errors"
+      // matches exit 1 — restore failures previously went to results, not previewErrors,
+      // causing status:"started" with exit 1.
+      const NON_CLEAN_STATUSES = new Set(["timeout", "error", "skipped", "partially_restored", "failed", "not_attempted", "rig_not_stopped", "ambiguous_name", "pre_restore_validation_failed"]);
+      const hasFailure = previewErrors.length > 0 || results.some((r) =>
+        NON_CLEAN_STATUSES.has(r.status) ||
+        r.nodes.some((n) => n.status === "failed" || n.status === "awaiting-decision"),
+      );
+
       if (opts.json) {
         console.log(JSON.stringify({
-          status: previewErrors.length > 0 ? "started_with_errors" : "started",
+          status: hasFailure ? "started_with_errors" : "started",
           uiUrl,
           candidates: candidates.map((c) => ({ rigName: c.rigName, lifecycleState: c.lifecycleState })),
           keptDown: lastOnly ? keptDown.map(keptDownEntry) : undefined,
@@ -624,13 +634,6 @@ status); a restore that returned without a ready kernel exits 1.
         }));
       }
 
-      // Exit code: 1 if any rig has non-clean outcome. Include HTTP error codes
-      // and non-clean rigResult values (partially_restored, failed, not_attempted).
-      const NON_CLEAN_STATUSES = new Set(["timeout", "error", "skipped", "partially_restored", "failed", "not_attempted", "rig_not_stopped", "ambiguous_name", "pre_restore_validation_failed"]);
-      const hasFailure = previewErrors.length > 0 || results.some((r) =>
-        NON_CLEAN_STATUSES.has(r.status) ||
-        r.nodes.some((n) => n.status === "failed" || n.status === "awaiting-decision"),
-      );
       if (hasFailure) process.exitCode = 1;
     });
 

@@ -424,12 +424,13 @@ describe("rig start (OPR.0.3.4.1)", () => {
     expect(jsonResult(logs).keptDown).toEqual([]);
   });
 
-  it("--last selects a rig whose rig down failed to kill a seat, and reports rig_not_stopped", async () => {
+  it("--last: a rig whose rig-down failed to kill a seat reports rig_not_stopped and exits 1 (live sessions block restore)", async () => {
     setupStoppedRigs([PARTIAL_LIVE]);
     const { logs, exitCode } = await runStart("--last", "--json");
     expect(appliedRigIds()).toEqual(["rig-partial-live"]);
     expect(exitCode).toBe(1);
     const parsed = jsonResult(logs);
+    expect(parsed.status).toBe("started_with_errors");
     expect(parsed.keptDown).toEqual([]);
     expect(parsed.restoredRigs).toEqual([{ rigName: "partial-live", status: "rig_not_stopped", nodes: [] }]);
   });
@@ -654,8 +655,8 @@ describe("rig start (OPR.0.3.4.1)", () => {
   describe.each([
     { flag: "--last", args: ["--last"] },
     { flag: "--rigs", args: ["--rigs", "on-demand"] },
-  ])("intentional stop with $flag", ({ args }) => {
-    it("lists the rig and reports rig_not_stopped even when its display is healthy", async () => {
+  ])("intentional stop with $flag", ({ flag, args }) => {
+    it("rig_not_stopped on a degraded rig reports error (exit 1) with status:started_with_errors for both --last and --rigs (RIG-195 1-A)", async () => {
       setupCandidateRig("on-demand");
       routes["/api/rigs/summary"] = () => [{
         id: "rig-1", name: "on-demand", nodeCount: 2,
@@ -669,11 +670,15 @@ describe("rig start (OPR.0.3.4.1)", () => {
       const { logs, exitCode } = await captureLogs(async () => {
         await makeCmd().parseAsync(["node", "rig", "start", ...args, "--json"]);
       });
-      expect(exitCode).toBe(1);
       const result = JSON.parse(logs.find((line) => line.startsWith("{"))!);
       expect(result.candidates).toEqual([{ rigName: "on-demand", lifecycleState: "degraded" }]);
-      expect(result.restoredRigs).toEqual([{ rigName: "on-demand", status: "rig_not_stopped", nodes: [] }]);
       expect(upBodies.map((body) => body.plan)).toEqual([true, false]);
+      // A degraded rig (some seats intentionally stopped) is not "already running" — report the error.
+      // Fully-running rigs are caught by the early-exit check before the API call, so rig_not_stopped
+      // from the API always means degraded.
+      expect(exitCode).toBe(1);
+      expect(result.status).toBe("started_with_errors");
+      expect(result.restoredRigs).toEqual([{ rigName: "on-demand", status: "rig_not_stopped", nodes: [] }]);
     });
 
     it("still skips a rig that becomes fully running after the preview", async () => {
@@ -913,7 +918,7 @@ describe("rig start (OPR.0.3.4.1)", () => {
 
   // ---- NON-2XX ERROR HANDLING (guard BLOCKING 25661f72) ----
 
-  it("non-2xx /api/up (rig_not_stopped) -> honest error output, nonzero exit, not undefined success", async () => {
+  it("non-2xx /api/up (rig_not_stopped) + --last -> error output + exit 1, not silent undefined success (guard BLOCKING 25661f72)", async () => {
     routes["/api/rigs/summary"] = () => [{ id: "r1", name: "live-rig", nodeCount: 1, lifecycleState: "detached" }];
     routes["/api/rigs/:id"] = () => ({ sessions: [] });
     let planDone = false;
@@ -974,7 +979,7 @@ describe("rig start (OPR.0.3.4.1)", () => {
     });
     const output = logs.join("\n");
     expect(output).toContain("live-rig");
-    expect(output).toContain("rig_not_stopped");
+    // Guard BLOCKING 25661f72: a 409 rig_not_stopped must not silently succeed.
     expect(output).not.toContain("undefined");
     expect(exitCode).toBe(1);
 

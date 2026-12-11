@@ -1105,6 +1105,30 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
       source: "default",
     });
   });
+
+  it("PER-FINDING ISOLATION (RIG-195): an invalid destinationSession on one finding does not abort remaining findings", async () => {
+    // Two unclaimed obligations: one routable, one whose destination will be rejected.
+    // Simulates quality-reviewer@tmpseat-test dangling ref aborting the whole sweep (pre-fix).
+    const valid = await repo.create({ sourceSession: "s@r", destinationSession: "worker@r", body: "work-a" });
+    const dangling = await repo.create({ sourceSession: "s@r", destinationSession: "dangling@dead-rig", body: "work-b" });
+    ageCreated(valid.qitemId, 90);
+    ageCreated(dangling.qitemId, 90);
+
+    // A repo that rejects dangling@dead-rig at the destination-validation step.
+    const strictRepo = new QueueRepository(db, bus, {
+      validateRig: (session) => !session.includes("dead-rig"),
+      loadHumanRegistry: () => ({ ok: true, entities: [] }),
+    });
+
+    const { result } = await runSweep({ queueRepo: strictRepo });
+
+    expect(result.outcome).not.toBe("failed");
+    const validFindings = await findingsFor(valid.qitemId);
+    expect(validFindings).toHaveLength(1);
+    // The dangling destination was skipped — no finding for it, sweep continued.
+    const danglingFindings = await findingsFor(dangling.qitemId);
+    expect(danglingFindings).toHaveLength(0);
+  });
 });
 
 // #318: a generic close to a seat address (e.g. state=done closure_reason=handed_off_to

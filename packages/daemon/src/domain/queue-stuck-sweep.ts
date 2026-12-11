@@ -743,8 +743,15 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
           // OpenRig's own finding, whoever created the stuck row.
           wakeTrigger: "openrig" as const,
         };
-        const created = await deps.queueRepo.create(input);
-        findings.push({ kind: c.kind, qitemId: c.row.qitemId, findingQitemId: created.qitemId, action: "created" });
+        try {
+          const created = await deps.queueRepo.create(input);
+          findings.push({ kind: c.kind, qitemId: c.row.qitemId, findingQitemId: created.qitemId, action: "created" });
+        } catch (createErr) {
+          if (!(createErr instanceof QueueRepositoryError) || createErr.code !== "unknown_destination_rig") throw createErr;
+          // A dangling seat ref (permanent) must not abort the entire sweep.
+          // human_registry_unavailable is transient — rethrow so the sweep retries later.
+          log(`[stuck-sweep] skipping finding for ${c.row.qitemId}: ${createErr.message}`);
+        }
       }
     }
 
