@@ -214,6 +214,20 @@ as `guidance/role.md` to `send_text`, so the test premise is outdated. It is not
 
 Pre-merge source for all of the above: `git show e02d09c64^1:packages/daemon/src/{startup,index}.ts`.
 
+### RIG-186 node context_lifecycle column
+
+- `packages/daemon/src/db/migrations/130_node_context_lifecycle.ts` (whole file): adds `context_lifecycle TEXT` to the `nodes` table.
+- `packages/daemon/src/domain/rig-repository.ts` ~L539: `addNode` writes `contextLifecycle` via `UPDATE nodes SET context_lifecycle`.
+- `packages/daemon/src/domain/node-inventory.ts` ~L627: reads the column; projected into `whoami peers` and `ps --nodes` responses.
+- Marker: `nodeContextLifecycleSchema` is in `ALL_MIGRATIONS` and imported; `addNode` writes the column in `rig-repository.ts`.
+
+### RIG-190 stuck-message sweeper (sweep_attempts table)
+
+- `packages/daemon/src/db/migrations/131_sweep_attempt.ts` (whole file): creates `sweep_attempts` table with state machine `attempting → confirmed | failed | indeterminate`.
+- `packages/daemon/src/domain/sweep-attempt-store.ts` (whole file): manages the state machine; `upgradeAttempingToIndeterminate` handles crash recovery.
+- `packages/daemon/src/startup.ts` ~L716-717: instantiates `SweepAttemptStore` and calls `upgradeAttempingToIndeterminate()` on startup — upgrades any `attempting` rows left by a crash to `indeterminate`.
+- Marker: `sweepAttemptSchema` is in `ALL_MIGRATIONS` and imported; `upgradeAttempingToIndeterminate` is called at startup.
+
 ## Maintenance obligations
 
 ### Upstream release tags (RIG-192 PR2)
@@ -364,4 +378,12 @@ CF-27-sections-entry | has | packages/tui/src/sections.ts | name: "mcp"
 CF-27-system-group   | has | packages/tui/src/sections.ts | SYSTEM_SECTIONS.*mcp
 CF-27-sidebar-row    | has | packages/tui/src/state.ts | MCP Servers
 CF-27-cmd-registry   | has | packages/tui/src/commands/registry.ts | name: "mcp"
+
+# RIG-186 node context_lifecycle column
+CF-28-node-ctx-mig  | array_has | packages/daemon/src/db/all-migrations.ts | ALL_MIGRATIONS | nodeContextLifecycleSchema
+CF-28-node-ctx-col  | has       | packages/daemon/src/domain/rig-repository.ts | UPDATE nodes SET context_lifecycle
+
+# RIG-190 sweep_attempts table and startup reconciliation
+CF-29-sweep-mig     | array_has | packages/daemon/src/db/all-migrations.ts | ALL_MIGRATIONS | sweepAttemptSchema
+CF-29-sweep-startup | callsite  | packages/daemon/src/domain/sweep-attempt-store.ts | upgradeAttempingToIndeterminate | packages/daemon/src/startup.ts
 ```
