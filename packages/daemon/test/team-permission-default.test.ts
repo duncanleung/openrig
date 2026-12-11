@@ -130,8 +130,9 @@ describe("team launch permission defaults", () => {
     expect(f.store.apply(f.binding, "codex")).toMatchObject({ teamPermissionDefault: false, launchPosture: "floor" });
   });
   it("explicit native mode and non-interruptive flags are preserved", () => {
-    expect(operationalLaunchArgs("claude-code", { teamPermissionDefault: true, permissionMode: "plan" } as any)).toEqual([]);
+    // RIG-198: --disallowedTools AskUserQuestion always appended for claude-code managed seats
+    expect(operationalLaunchArgs("claude-code", { teamPermissionDefault: true, permissionMode: "plan" } as any)).toEqual(["--disallowedTools", "AskUserQuestion"]);
     const choice = { teamPermissionDefault: true, launchPosture: "full_bypass", nonInterruptive: true } as any;
-    expect(operationalLaunchArgs("claude-code", choice)).toEqual(["--settings", '{"skipDangerousModePermissionPrompt":true}']);
+    expect(operationalLaunchArgs("claude-code", choice)).toEqual(["--settings", '{"skipDangerousModePermissionPrompt":true}', "--disallowedTools", "AskUserQuestion"]);
   });
 });
