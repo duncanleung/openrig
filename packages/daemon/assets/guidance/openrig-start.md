@@ -46,15 +46,7 @@ itself won't run, read `daemon/docs/reference/help.md` inside the installed `@op
 
 ## Human decisions
 
-**`AskUserQuestion` is blocked for OpenRig-launched seats.** The tool renders an interactive TUI
-menu that stalls your terminal until a human answers locally. Use the queue path instead.
-
-When you need a human decision, use the `/messaging-the-human` skill. It handles queue item
-creation, destination routing, and reply correlation. Do not hand-write `rig queue create`
-commands for human decisions — the API has several required fields and the skill encapsulates
-the correct invocation.
-
-If a decision is low-stakes, choose the safest option and note it; do not stall on it.
+**`AskUserQuestion` is blocked.** Use `/messaging-the-human`.
 
 ## What this file is not
 
@@ -62,5 +54,4 @@ It is not the manual, and these commands are a fraction of what is available.
 
 **If nobody has walked you through this system, say so rather than inferring it.** What your rig
 is for, how work moves here, and what you are allowed to do are not in this file and are not
-guessable from it — and guessing your way into a rig is how an agent builds the wrong thing
-correctly.
+guessable from it.
