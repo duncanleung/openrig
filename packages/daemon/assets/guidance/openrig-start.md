@@ -53,25 +53,25 @@ When you need a human decision:
 
 ```bash
 # Park the decision as a durable queue item
-rig queue create --human-questions-file questions.json \
-  --kind human_questions \
-  --title "Decision: <what you need>" \
-  --owner <your-session>
-# Then block: rig queue block <id> --reason "external:human-decision"
+rig queue create \
+  --human-intent decision \
+  --summary "Decision: <what you need>" \
+  --destination <your-session>
+# Then block: rig queue block --on <id> --note "external:human-decision"
 ```
 
 The queue item lands in the operator's attention feed. When they answer, the item moves to
-`human_answered` and you can read the response:
+`done` and you can read the response:
 
 ```bash
-rig queue show <id> --full --json  # check human_answers field
+rig queue show <id> --full --json  # check humanAnswers field
 ```
 
 **Durable continuation contract:**
 1. Before parking, write your decision context (skill stage, collected answers, what you will
    do with each option) to a file in your work tree.
 2. Park the queue item and block on `external:human-decision`.
-3. On resume, read the queue item's `human_answers` field and pick up from the saved context.
+3. On resume, read the queue item's `humanAnswers` field and pick up from the saved context.
 
 If a decision is low-stakes, choose the safest option and note it; do not stall on it.
 
