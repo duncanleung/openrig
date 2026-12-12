@@ -277,8 +277,8 @@ function claudeSessionToken(args: string[]): string | null {
       if (args[index + 1] && !args[index + 1]!.startsWith("-")) index += 1;
       continue;
     }
-    if (["--permission-mode", "--model", "--name", "--effort"].includes(arg)) { index += 1; continue; }
-    if (/^--(?:permission-mode|model|name|settings|effort)=/.test(arg)
+    if (["--permission-mode", "--model", "--name", "--effort", "--disallowedTools", "--disallowed-tools"].includes(arg)) { index += 1; continue; }
+    if (/^--(?:permission-mode|model|name|settings|effort|disallowedTools|disallowed-tools)=/.test(arg)
       || arg.startsWith("--remote-control=") || arg === "--dangerously-skip-permissions") continue;
     const additionEnd = claudeAdditionValueEnd(args, index);
     if (additionEnd === null) return null;
@@ -304,7 +304,7 @@ function claudeSessionIdentity(args: string[]): string | null | { unparsed: true
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
     if (index === 0 && /^\(\d+\.\d+\.\d+[^)]*\)$/.test(arg)) continue;
-    if (["--permission-mode", "--model", "--name", "--settings", "--effort", "--advisor"].includes(arg)) {
+    if (["--permission-mode", "--model", "--name", "--settings", "--effort", "--advisor", "--disallowedTools", "--disallowed-tools"].includes(arg)) {
       const value = args[++index];
       if (!value || value.startsWith("-")) return unparsed;
       continue;
@@ -318,7 +318,7 @@ function claudeSessionIdentity(args: string[]): string | null | { unparsed: true
       if (args[index + 1] && !args[index + 1]!.startsWith("-")) index += 1;
       continue;
     }
-    if (/^--(?:permission-mode|model|name|settings|effort)=/.test(arg)
+    if (/^--(?:permission-mode|model|name|settings|effort|disallowedTools|disallowed-tools)=/.test(arg)
       || arg.startsWith("--remote-control=") || arg === "--dangerously-skip-permissions") continue;
     const additionEnd = claudeAdditionValueEnd(args, index);
     if (additionEnd === null) return unparsed;
