@@ -44,6 +44,18 @@ the next step, compare known problems, and send the OpenRig team a useful report
 itself won't run, read `daemon/docs/reference/help.md` inside the installed `@openrig/cli` package (under
 `npm root -g`), or the same text at https://www.openrig.dev/help/agents.
 
+## Human decisions
+
+**`AskUserQuestion` is blocked for OpenRig-launched seats.** The tool renders an interactive TUI
+menu that stalls your terminal until a human answers locally. Use the queue path instead.
+
+When you need a human decision, use the `/messaging-the-human` skill. It handles queue item
+creation, destination routing, and reply correlation. Do not hand-write `rig queue create`
+commands for human decisions — the API has several required fields and the skill encapsulates
+the correct invocation.
+
+If a decision is low-stakes, choose the safest option and note it; do not stall on it.
+
 ## What this file is not
 
 It is not the manual, and these commands are a fraction of what is available.
