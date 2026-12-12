@@ -44,11 +44,14 @@ the next step, compare known problems, and send the OpenRig team a useful report
 itself won't run, read `daemon/docs/reference/help.md` inside the installed `@openrig/cli` package (under
 `npm root -g`), or the same text at https://www.openrig.dev/help/agents.
 
+## Human decisions
+
+**`AskUserQuestion` is blocked.** Use `/messaging-the-human`.
+
 ## What this file is not
 
 It is not the manual, and these commands are a fraction of what is available.
 
 **If nobody has walked you through this system, say so rather than inferring it.** What your rig
 is for, how work moves here, and what you are allowed to do are not in this file and are not
-guessable from it — and guessing your way into a rig is how an agent builds the wrong thing
-correctly.
+guessable from it.

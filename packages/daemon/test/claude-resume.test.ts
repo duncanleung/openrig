@@ -72,7 +72,8 @@ describe("ClaudeResumeAdapter", () => {
       expect(sendText).toHaveBeenCalledOnce();
       expect(sendText.mock.calls[0]![0]).toBe("r99-demo1-lead");
       // OPR.0.4.8.2: restore now carries the launch-posture floor (acceptEdits), same as fresh.
-      expect(sendText.mock.calls[0]![1]).toBe("OPENRIG_RESUME_LAUNCH='my-session' CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude --permission-mode acceptEdits --resume 'my-session'");
+      // RIG-198: --disallowedTools AskUserQuestion injected by operationalLaunchArg for all managed seats
+      expect(sendText.mock.calls[0]![1]).toBe("OPENRIG_RESUME_LAUNCH='my-session' CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude --permission-mode acceptEdits '--disallowedTools' 'AskUserQuestion' --resume 'my-session'");
       expect(sendKeys).toHaveBeenCalledOnce();
       expect(sendKeys.mock.calls[0]![0]).toBe("r99-demo1-lead");
       expect(sendKeys.mock.calls[0]![1]).toEqual(["Enter"]);
@@ -88,7 +89,7 @@ describe("ClaudeResumeAdapter", () => {
       await adapter.resume("r99-demo1-lead", "claude_name", "my-session", "/repo", undefined, "gpt-5.4-cheap");
 
       expect(sendText.mock.calls[0]![1]).toBe(
-        "OPENRIG_RESUME_LAUNCH='my-session' CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude --permission-mode acceptEdits --model 'gpt-5.4-cheap' --resume 'my-session'"
+        "OPENRIG_RESUME_LAUNCH='my-session' CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude --permission-mode acceptEdits '--disallowedTools' 'AskUserQuestion' --model 'gpt-5.4-cheap' --resume 'my-session'"
       );
     });
 
@@ -100,7 +101,7 @@ describe("ClaudeResumeAdapter", () => {
       await adapter.resume("r99-demo1-lead", "claude_name", "my-session", "/repo", undefined, "gpt-5.4-cheap", undefined, undefined, "high");
 
       expect(sendText.mock.calls[0]![1]).toBe(
-        "OPENRIG_RESUME_LAUNCH='my-session' CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude --permission-mode acceptEdits --model 'gpt-5.4-cheap' --effort 'high' --resume 'my-session'"
+        "OPENRIG_RESUME_LAUNCH='my-session' CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude --permission-mode acceptEdits '--disallowedTools' 'AskUserQuestion' --model 'gpt-5.4-cheap' --effort 'high' --resume 'my-session'"
       );
     });
     it("OPR.0.7.0.9: a seat's launch additions reach the restore resume command after its Advisor, before --resume", async () => {
@@ -112,7 +113,7 @@ describe("ClaudeResumeAdapter", () => {
         undefined, undefined, undefined, "opus", { agent: "openrig:reviewer", appendSystemPromptFile: "/seat root/additions/system-prompt.md", pluginDirs: [] });
 
       expect(sendText.mock.calls[0]![1]).toBe(
-        "OPENRIG_RESUME_LAUNCH='my-session' CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude --permission-mode acceptEdits --advisor 'opus' --agent 'openrig:reviewer' --append-system-prompt-file '/seat root/additions/system-prompt.md' --resume 'my-session'"
+        "OPENRIG_RESUME_LAUNCH='my-session' CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude --permission-mode acceptEdits '--disallowedTools' 'AskUserQuestion' --advisor 'opus' --agent 'openrig:reviewer' --append-system-prompt-file '/seat root/additions/system-prompt.md' --resume 'my-session'"
       );
     });
 
@@ -151,7 +152,7 @@ describe("ClaudeResumeAdapter", () => {
 
       await adapter.resume("r99-demo1-lead", "claude_name", "tok; rm -rf /", "/repo");
 
-      expect(sendText.mock.calls[0]![1]).toBe("OPENRIG_RESUME_LAUNCH='tok; rm -rf /' CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude --permission-mode acceptEdits --resume 'tok; rm -rf /'");
+      expect(sendText.mock.calls[0]![1]).toBe("OPENRIG_RESUME_LAUNCH='tok; rm -rf /' CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude --permission-mode acceptEdits '--disallowedTools' 'AskUserQuestion' --resume 'tok; rm -rf /'");
     });
 
     it("sendKeys(Enter) fails after sendText -> C-c sent to clear buffer", async () => {
@@ -329,7 +330,9 @@ describe("ClaudeResumeAdapter", () => {
       }
       // Explicitly: only the launch command + Enter were sent.
       expect(sendText).toHaveBeenCalledTimes(1);
-      expect(sendText.mock.calls[0]![1]).toContain("claude --permission-mode acceptEdits --resume");
+      // RIG-198: --disallowedTools now sits between permission-mode and --resume
+      expect(sendText.mock.calls[0]![1]).toContain("--permission-mode acceptEdits");
+      expect(sendText.mock.calls[0]![1]).toContain("--resume");
       expect(sendKeys).toHaveBeenCalledTimes(1);
       expect(sendKeys.mock.calls[0]![1]).toEqual(["Enter"]);
     });
