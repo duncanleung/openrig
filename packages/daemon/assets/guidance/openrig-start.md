@@ -49,29 +49,10 @@ itself won't run, read `daemon/docs/reference/help.md` inside the installed `@op
 **`AskUserQuestion` is blocked for OpenRig-launched seats.** The tool renders an interactive TUI
 menu that stalls your terminal until a human answers locally. Use the queue path instead.
 
-When you need a human decision:
-
-```bash
-# Park the decision as a durable queue item
-rig queue create \
-  --human-intent decision \
-  --summary "Decision: <what you need>" \
-  --destination <your-session>
-# Then block: rig queue block --on <id> --note "external:human-decision"
-```
-
-The queue item lands in the operator's attention feed. When they answer, the item moves to
-`done` and you can read the response:
-
-```bash
-rig queue show <id> --full --json  # check humanAnswers field
-```
-
-**Durable continuation contract:**
-1. Before parking, write your decision context (skill stage, collected answers, what you will
-   do with each option) to a file in your work tree.
-2. Park the queue item and block on `external:human-decision`.
-3. On resume, read the queue item's `humanAnswers` field and pick up from the saved context.
+When you need a human decision, use the `/messaging-the-human` skill. It handles queue item
+creation, destination routing, and reply correlation. Do not hand-write `rig queue create`
+commands for human decisions — the API has several required fields and the skill encapsulates
+the correct invocation.
 
 If a decision is low-stakes, choose the safest option and note it; do not stall on it.
 
