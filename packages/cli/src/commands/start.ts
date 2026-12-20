@@ -506,13 +506,10 @@ ever run). Left-out rigs don't change the exit code.
       if (opts.all) {
         selectedCandidates = [...candidates];
       } else if (opts.last) {
-        // RIG-83: only rigs running when the daemon last stopped (the shutdown manifest), after the
-        // stopped-on-purpose rigs above are removed. Without a usable manifest every remaining rig is
-        // restored and the reason is printed.
-        const picked = selectLastRunning(candidates.filter((c) => c.lastStop !== "down"), readShutdownManifest());
-        if (picked.warning && !opts.json) console.error(picked.warning);
-        selectedCandidates = picked.selected;
-        for (const c of selectedCandidates.filter((x) => x.lastStop === "unknown")) {
+        const { selected: picked, warning: manifestWarning } = selectLastRunning(candidates.filter((c) => c.lastStop !== "down"), readShutdownManifest());
+        selectedCandidates = picked;
+        if (manifestWarning) warnings.push({ rigId: "", rigName: "", code: "shutdown_manifest_unreadable", message: manifestWarning });
+        for (const c of candidates.filter((x) => x.lastStop === "unknown")) {
           const message = "selected for restore because its seat statuses could not be read";
           warnings.push({ rigId: c.rigId, rigName: c.rigName, code: "seat_status_unreadable", message });
           if (!opts.json) console.error(`  ${c.rigName}: ${message}`);
@@ -693,9 +690,6 @@ ever run). Left-out rigs don't change the exit code.
           if (res.status >= 400) {
             const code = res.data["code"] as string | undefined;
             const errorText = String(res.data["error"] ?? "restore failed");
-            const resolvedStatus = code ?? "error";
-            if (code === "pre_restore_validation_failed") {
-              console.error(`  ${rigName}: restore blocked (pre-validation failed)`);
             const requested = freshByRig.get(rigId) ?? [];
             const preLaunchRefusal = code === "pre_restore_validation_failed" || code === "rig_not_stopped";
             const restoreWarnings = (res.data["warnings"] as string[] | undefined) ?? [];
@@ -709,8 +703,6 @@ ever run). Left-out rigs don't change the exit code.
             } else {
               console.error(`  ${rigLabel}: ${errorText} (${code ?? `HTTP ${res.status}`})`);
             }
-            results.push({ rigName, status: resolvedStatus, nodes: [] });
-            continue;
             if (!opts.json) {
               for (const id of requested) console.log(preLaunchRefusal
                 ? `    ${id}: fresh requested, not applied.` : `    ${id}: fresh outcome unknown; inspect the rig before retrying.`);
@@ -817,7 +809,7 @@ ever run). Left-out rigs don't change the exit code.
       // causing status:"started" with exit 1.
       const NON_CLEAN_STATUSES = new Set(["timeout", "error", "skipped", "partially_restored", "failed", "not_attempted", "rig_not_stopped", "ambiguous_name", "pre_restore_validation_failed"]);
       const hasFailure = previewErrors.length > 0 || results.some((r) =>
-        NON_CLEAN_STATUSES.has(r.status) ||
+        NON_CLEAN_STATUSES.has(r.status) || !!r.error || !!r.followUpFailures?.length ||
         r.nodes.some((n) => n.status === "failed" || n.status === "awaiting-decision"),
       );
 
@@ -836,13 +828,6 @@ ever run). Left-out rigs don't change the exit code.
         }));
       }
 
-      // Exit code: 1 if any rig has non-clean outcome. Include HTTP error codes
-      // and non-clean rigResult values (partially_restored, failed, not_attempted).
-      const NON_CLEAN_STATUSES = new Set(["timeout", "error", "skipped", "partially_restored", "failed", "not_attempted", "rig_not_stopped", "ambiguous_name", "pre_restore_validation_failed"]);
-      const hasFailure = previewErrors.length > 0 || results.some((r) =>
-        NON_CLEAN_STATUSES.has(r.status) || !!r.error || !!r.followUpFailures?.length ||
-        r.nodes.some((n) => n.status === "failed" || n.status === "awaiting-decision"),
-      );
       if (hasFailure) process.exitCode = 1;
     });
 

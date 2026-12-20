@@ -794,6 +794,8 @@ function withFallback(n: NodeEntry, cell: string): string {
   const mark = formatRuntimeFallback(n);
   if (!mark) return cell;
   return cell === "—" ? mark : `${mark}; ${cell}`;
+}
+
 /** #2456: the attention reason for an occupant started without a required startup file. */
 function startedWithoutLine(files: string[]): string {
   return `missing required ${files.map((file) => file.split("/").pop()).join(", ")}`;
@@ -1681,7 +1683,6 @@ async function handleNodes(
         formatActivity(n),
         formatHasWork(n.hasAssignedWork, n.assignedWorkCount ?? n.pendingWorkCount),
         withFallback(n, reason),
-        reason,
         n.needsAttention === undefined ? "?" : n.needsAttention ? "yes" : "no",
       ));
     }
@@ -1710,10 +1711,8 @@ async function handleNodes(
         formatContextUsage(n.contextUsage),
         n.restoreOutcome,
         withFallback(n, missingSessionGuidance(n) ?? (n.latestError ? truncate(n.latestError, 30) : n.heldReason ? `held: ${truncate(n.heldReason, 25)}`
-          : livenessUnconfirmed(n) ? "liveness unconfirmed" : "—")),
-        missingSessionGuidance(n) ?? (n.latestError ? truncate(n.latestError, 30) : n.heldReason ? `held: ${truncate(n.heldReason, 25)}`
           : n.startedWithoutRequired?.length ? truncate(startedWithoutLine(n.startedWithoutRequired), 30)
-          : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? "agent not verified" : n.conversationUnverified ? "conversation unverified" : "—"),
+          : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? "agent not verified" : n.conversationUnverified ? "conversation unverified" : "—")),
         n.runtime === "claude-code" ? n.configuredAccount ?? "unknown" : "—",
       ));
     }
