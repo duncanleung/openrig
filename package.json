@@ -1,6 +1,6 @@
 {
   "name": "openrig",
-  "version": "0.7.1",
+  "version": "0.7.0",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
@@ -30,7 +30,7 @@
     "generate-context-packs:check": "node scripts/generate-context-packs.mjs --check",
     "gate:substance": "node scripts/check-substance-gate.mjs",
     "gate": "node scripts/gate-lane.mjs",
-    "knip": "knip"
+    "knip": "knip",
     "test:mcp-package": "node scripts/test-mcp-package.mjs"
   },
   "engines": {
@@ -39,6 +39,7 @@
   },
   "devDependencies": {
     "knip": "^6.44.0"
+  },
   "allowScripts": {
     "esbuild@0.27.4": true,
     "esbuild@0.25.12": true
