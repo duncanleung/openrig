@@ -1867,11 +1867,11 @@ export class SeatHandoverService {
     effectiveRuntime?: string | null;
   }): boolean {
     // Only what `--recover` can adopt is recorded (and offered): a Claude successor whose launch named its session id.
-    // RIG-43: a cross-runtime swap's node.runtime is the pre-swap runtime; recover() checks node.runtime === "claude-code",
-    // so recording with effectiveRuntime would create an attempt recover() rejects as recover_runtime_unsupported.
-    // Skip recording for cross-runtime swaps — they cannot be recovered.
-    if (!input.occupantGeneration || input.node.runtime !== "claude-code" || !input.launchToken?.token) return false;
-    const runtime = input.node.runtime;
+    const runtime = input.effectiveRuntime ?? input.node.runtime;
+    // RIG-43: skip both directions of cross-runtime swap — they cannot be recovered.
+    // Claude→Codex: runtime ("codex") !== "claude-code" → skip.
+    // Codex→Claude: runtime ("claude-code") !== node.runtime ("codex") → skip.
+    if (!input.occupantGeneration || runtime !== "claude-code" || runtime !== input.node.runtime || !input.launchToken?.token) return false;
     try {
       recordFailedHandoverAttempt(this.db, {
         nodeId: input.node.id, canonicalSession: input.latestSession.session_name, pane: input.pane, runtime,
