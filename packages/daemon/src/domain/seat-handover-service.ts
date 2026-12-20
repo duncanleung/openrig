@@ -757,8 +757,9 @@ export class SeatHandoverService {
     let launchWrapper: string[] | undefined;
     try {
       permissionOverride = new NativePermissionStore(this.db).launchOverride(node.id, effectiveRuntime ?? "", { ignoreForeignRuntimeSelection: crossRuntime });
-      claudeMcp = node.runtime === "claude-code" ? readSeatClaudeMcp(this.db, node.id) : undefined;
-      launchWrapper = isLaunchWrapperRuntime(node.runtime) ? readSeatLaunchWrapper(this.db, node.id) : undefined;
+      // RIG-43: use effectiveRuntime (the target after swap) to select runtime-specific launch config.
+      claudeMcp = effectiveRuntime === "claude-code" ? readSeatClaudeMcp(this.db, node.id) : undefined;
+      launchWrapper = isLaunchWrapperRuntime(effectiveRuntime ?? "") ? readSeatLaunchWrapper(this.db, node.id) : undefined;
     } catch (error) { return { ok: false, code: "successor_create_failed", message: `Permission selection: ${(error as Error).message}`,
       guidance: "No successor was created. Inspect the seat permission selection before a separately authorized retry." }; }
     const effectivePosture = permissionOverride.launchPosture ?? successorPosture;
@@ -932,7 +933,7 @@ export class SeatHandoverService {
           predecessorGeneration, sourceRaw: parsed.source.raw, reason, operator, pane: launch.tmuxPane, launchToken: failedToken,
           contextDelivery: firstInput ? "unconfirmed" : "not_sent", departingProcess: launch.retireeExit === "forced" ? "ended-forced" : "ended-graceful",
           launchAdditionNotes, startedWithoutRequired, appliedLaunch: launch.appliedLaunch ?? null, launchedExecutable: launch.launchedExecutable ?? null,
-          failedStep: launch.step, failureCode: launch.code }) : false;
+          failedStep: launch.step, failureCode: launch.code, effectiveRuntime }) : false;
         // The conversation start a committed handover records before its commit, recorded for the successor that may run.
         if (recorded && failedToken) recordPrompt(failedToken.token);
         // With the attempt recorded, the guidance gains the --recover line in front.
@@ -988,7 +989,7 @@ export class SeatHandoverService {
           sourceRaw: parsed.source.raw, reason, operator, pane: launch.tmuxPane, launchToken: failedToken,
           contextDelivery: "unconfirmed", departingProcess: launch.retireeExit === "forced" ? "ended-forced" : "ended-graceful",
           launchAdditionNotes, startedWithoutRequired, appliedLaunch: launch.appliedLaunch ?? null,
-          launchedExecutable: launch.launchedExecutable ?? null, failedStep: "deliver-restore-packet", failureCode: "context_delivery_failed" });
+          launchedExecutable: launch.launchedExecutable ?? null, failedStep: "deliver-restore-packet", failureCode: "context_delivery_failed", effectiveRuntime });
         if (recorded && failedToken) recordPrompt(failedToken.token);
         return {
           ok: false,
@@ -1074,7 +1075,7 @@ export class SeatHandoverService {
           sourceRaw: parsed.source.raw, reason, operator, pane: launch.tmuxPane, launchToken,
           contextDelivery: "unconfirmed", departingProcess: launch.retireeExit === "forced" ? "ended-forced" : "ended-graceful",
           launchAdditionNotes, startedWithoutRequired, appliedLaunch: launch.appliedLaunch ?? null,
-          launchedExecutable: launch.launchedExecutable ?? null, sourceOutcome, failedStep: "deliver-rebuild-priming", failureCode: "context_delivery_failed" });
+          launchedExecutable: launch.launchedExecutable ?? null, sourceOutcome, failedStep: "deliver-rebuild-priming", failureCode: "context_delivery_failed", effectiveRuntime });
         return {
           ok: false,
           code: "context_delivery_failed",
@@ -1129,7 +1130,7 @@ export class SeatHandoverService {
         contextDelivery: contextDelivered ? "delivered" : restorePacket?.status === "unconfirmed" ? "unconfirmed" : "not_sent",
         departingProcess: launch.retireeExit === "forced" ? "ended-forced" : "ended-graceful",
         launchAdditionNotes, startedWithoutRequired, appliedLaunch: launch.appliedLaunch ?? null,
-        launchedExecutable: launch.launchedExecutable ?? null, sourceOutcome, failedStep: "finalize", failureCode }),
+        launchedExecutable: launch.launchedExecutable ?? null, sourceOutcome, failedStep: "finalize", failureCode, effectiveRuntime }),
       // RIG-43: thread fallback bypass so the runtime mismatch gate is skipped and
       // node.runtime + fallback_state are updated atomically with provenance at commit.
       ...(input.fallback ? {
@@ -1862,12 +1863,15 @@ export class SeatHandoverService {
     departingProcess: "ended-graceful" | "ended-forced"; launchAdditionNotes: string[]; startedWithoutRequired: string[];
     appliedLaunch: AppliedLaunchObservation | null; launchedExecutable: { path: string; isScript: boolean } | null;
     sourceOutcome?: SeatHandoverMutationResult["sourceOutcome"]; failedStep: string; failureCode: string;
+    // RIG-43: target runtime after a cross-runtime swap; falls back to node.runtime when absent.
+    effectiveRuntime?: string | null;
   }): boolean {
+    const runtime = input.effectiveRuntime ?? input.node.runtime;
     // Only what `--recover` can adopt is recorded (and offered): a Claude successor whose launch named its session id.
-    if (!input.occupantGeneration || input.node.runtime !== "claude-code" || !input.launchToken?.token) return false;
+    if (!input.occupantGeneration || runtime !== "claude-code" || !input.launchToken?.token) return false;
     try {
       recordFailedHandoverAttempt(this.db, {
-        nodeId: input.node.id, canonicalSession: input.latestSession.session_name, pane: input.pane, runtime: input.node.runtime,
+        nodeId: input.node.id, canonicalSession: input.latestSession.session_name, pane: input.pane, runtime,
         successorGeneration: input.occupantGeneration, predecessorGeneration: input.predecessorGeneration ?? null,
         predecessorSessionId: input.latestSession.id, sourceRaw: input.sourceRaw, reason: input.reason, operator: input.operator,
         resumeType: input.launchToken.resumeType ?? null, resumeToken: input.launchToken.token,
@@ -1965,6 +1969,27 @@ export class SeatHandoverService {
     copySeatFolderEnvFrom?: string;
     /** #2985: this finalization adopts the running successor of a failed handover (`--recover`). */
     recovered?: { attempt: SeatHandoverAttempt; continuity?: "resumed"; conversationUnconfirmed?: string };
+    /** RIG-43: bypass runtime mismatch check for a fallback-authorized cross-runtime swap. */
+    fallbackAuthorized?: boolean;
+    /** RIG-43: if set, atomically update node.runtime to this value at commit. */
+    targetRuntime?: string;
+    /** RIG-43: fallback state columns written atomically with provenance at commit. */
+    fallbackStateOpts?: {
+      fallbackState: "on_fallback" | null;
+      fallbackPoolKey: string | null;
+      fallbackEnteredAt: string | null;
+      fallbackSwapBack: "at_expiry" | "manual" | null;
+      fallbackExpiresAt?: string | null;
+    };
+    /** RIG-43: when present, clears all fallback columns and emits seat.runtime_fallback_exited. */
+    reverseSwapEvent?: {
+      poolKey: string;
+      trigger: "at_expiry" | "manual_operator";
+      logicalId: string;
+      rigId: string;
+      fromRuntime: string | null;
+      toRuntime: string | null;
+    };
   }): Promise<SeatHandoverResult> {
     const fail = async (refused: SeatHandoverResult): Promise<SeatHandoverResult> => {
       if (input.cleanup) await input.cleanup();
@@ -2020,7 +2045,8 @@ export class SeatHandoverService {
       });
     }
 
-    const runtimeMismatch = this.checkRuntimeMismatch(input.node.runtime, discovered.runtimeHint);
+    // RIG-43: pass fallbackAuthorized so a cross-runtime swap bypasses the mismatch gate.
+    const runtimeMismatch = this.checkRuntimeMismatch(input.node.runtime, discovered.runtimeHint, input.fallbackAuthorized);
     if (runtimeMismatch) return fail(runtimeMismatch);
 
     // #141: a composer-launched successor reuses the seat's own session name, which an archived earlier
@@ -2095,6 +2121,10 @@ export class SeatHandoverService {
       startedWithoutRequired: input.startedWithoutRequired,
       recovered: input.recovered,
       expectedPredecessor: input.expectedPredecessor,
+      // RIG-43: propagate fallback/reverse-swap fields so commit updates runtime columns atomically.
+      targetRuntime: input.targetRuntime,
+      fallbackState: input.fallbackStateOpts,
+      reverseSwapEvent: input.reverseSwapEvent,
     });
     if (!committed.ok) return fail(committed);
     input.afterCommit?.();
@@ -2135,7 +2165,8 @@ export class SeatHandoverService {
         nodeId: input.node.id,
         sessionId: committed.result.newSessionId,
         sessionName: discovered.tmuxSession,
-        runtime: input.node.runtime,
+        // RIG-43: after a fallback swap the node.runtime has been updated to targetRuntime at commit.
+        runtime: input.targetRuntime ?? input.node.runtime,
         cwd: input.node.cwd,
       });
     }
@@ -2465,10 +2496,12 @@ export class SeatHandoverService {
     return { state: "unverified", reason: noInputLine ? "unobservable" : "unclear", settling: collapsedPaste || noInputLine };
   }
 
-  private checkRuntimeMismatch(nodeRuntime: string | null, discoveredRuntime: string): SeatHandoverResult | null {
+  private checkRuntimeMismatch(nodeRuntime: string | null, discoveredRuntime: string, fallbackAuthorized?: boolean): SeatHandoverResult | null {
     if (!nodeRuntime || discoveredRuntime === "unknown" || nodeRuntime === discoveredRuntime) {
       return null;
     }
+    // RIG-43: a fallback-authorized swap intentionally crosses runtimes — bypass the guard.
+    if (fallbackAuthorized) return null;
     return {
       ok: false,
       code: "runtime_mismatch",
@@ -2572,6 +2605,25 @@ export class SeatHandoverService {
       /** #2985: the commit adopts the running successor of this failed attempt (`--recover`). */
       recovered?: { attempt: SeatHandoverAttempt; continuity?: "resumed"; conversationUnconfirmed?: string };
       expectedPredecessor?: { pane: string; generation: string | undefined };
+      /** RIG-43: if set, atomically write node.runtime in the same UPDATE as provenance. */
+      targetRuntime?: string;
+      /** RIG-43: fallback state columns written atomically with provenance. */
+      fallbackState?: {
+        fallbackState: "on_fallback" | null;
+        fallbackPoolKey: string | null;
+        fallbackEnteredAt: string | null;
+        fallbackSwapBack: "at_expiry" | "manual" | null;
+        fallbackExpiresAt?: string | null;
+      };
+      /** RIG-43: when present, clears all fallback columns and emits seat.runtime_fallback_exited. */
+      reverseSwapEvent?: {
+        poolKey: string;
+        trigger: "at_expiry" | "manual_operator";
+        logicalId: string;
+        rigId: string;
+        fromRuntime: string | null;
+        toRuntime: string | null;
+      };
   }): SeatHandoverResult {
     const handoverAt = this.now().toISOString();
     const tx = this.db.transaction(() => {
@@ -2676,7 +2728,8 @@ export class SeatHandoverService {
           else this.sessionRegistry.updateResumeToken(newSession.id, resumeType, token, "scrape");
         }
       } else if (input.launchToken) {
-        const validated = validateResumeToken(input.node.runtime, input.launchToken.token);
+        // RIG-43: validate against effectiveRuntime — the target after a swap — not the pre-swap node.runtime.
+        const validated = validateResumeToken(input.targetRuntime ?? input.node.runtime, input.launchToken.token);
         if (validated.ok) {
           this.sessionRegistry.updateResumeToken(newSession.id, validated.resumeType, validated.token, "scrape");
         }
@@ -2701,15 +2754,57 @@ export class SeatHandoverService {
         : input.reportedSource.mode === "fork" ? "forked"
         : input.reportedSource.mode === "rebuild" ? (input.recovered?.attempt.contextDelivery === "not_sent" ? "fresh" : "rebuilt")
         : null);
-      this.db.prepare(`
-        UPDATE nodes SET
-          occupant_lifecycle = 'active',
-          continuity_outcome = ?,
-          handover_result = 'complete',
-          previous_occupant = ?,
-          handover_at = ?
-        WHERE id = ?
-      `).run(continuityOutcome, input.latestSession.session_name, handoverAt, input.node.id);
+      // RIG-43: atomic runtime change — runtime mutation commits in the SAME transaction as provenance,
+      // defeating the "Seat runtime changed since permission selection" guards.
+      if (input.targetRuntime) {
+        const fb = input.fallbackState;
+        if (fb) {
+          // Forward fallback swap: capture pre-swap runtime in fallback_original_runtime so reverse-swap can restore it.
+          const originalRuntime = input.node.runtime ?? null;
+          const fallbackUpdate = this.db.prepare(`
+            UPDATE nodes SET
+              runtime = ?,
+              occupant_lifecycle = 'active',
+              continuity_outcome = ?,
+              handover_result = 'complete',
+              previous_occupant = ?,
+              handover_at = ?,
+              fallback_state = ?,
+              fallback_pool_key = ?,
+              fallback_entered_at = ?,
+              fallback_swap_back = ?,
+              fallback_original_runtime = ?,
+              fallback_expires_at = ?
+            WHERE id = ? AND fallback_state IS NULL
+          `).run(input.targetRuntime, continuityOutcome, input.latestSession.session_name, handoverAt,
+            fb.fallbackState, fb.fallbackPoolKey, fb.fallbackEnteredAt, fb.fallbackSwapBack,
+            originalRuntime, fb.fallbackExpiresAt ?? null, input.node.id);
+          if (fallbackUpdate.changes === 0) {
+            throw new Error(`[seat-handover] fallback entry lost the race for node ${input.node.id}: fallback_state already set`);
+          }
+        } else {
+          this.db.prepare(`
+            UPDATE nodes SET
+              runtime = ?,
+              occupant_lifecycle = 'active',
+              continuity_outcome = ?,
+              handover_result = 'complete',
+              previous_occupant = ?,
+              handover_at = ?
+            WHERE id = ?
+          `).run(input.targetRuntime, continuityOutcome, input.latestSession.session_name, handoverAt, input.node.id);
+        }
+      } else {
+        this.db.prepare(`
+          UPDATE nodes SET
+            occupant_lifecycle = 'active',
+            continuity_outcome = ?,
+            handover_result = 'complete',
+            previous_occupant = ?,
+            handover_at = ?
+          WHERE id = ?
+        `).run(continuityOutcome, input.latestSession.session_name, handoverAt, input.node.id);
+      }
       // The successor's own row says how it started (migration 210); a discovered successor stays unknown. A fork or a
       // rebuild carries no predecessor recap; a fresh successor's is recorded from what its packet's send showed.
       if (continuityOutcome) {
@@ -2755,12 +2850,48 @@ export class SeatHandoverService {
         // #3218 item 6: the seat's history says when the recorded conversation was not confirmed (its session file unread).
         ...(input.recovered?.conversationUnconfirmed ? { conversationUnconfirmed: input.recovered.conversationUnconfirmed } : {}),
       });
+      // RIG-43: audit event for runtime fallback entry OR exit (same transaction = atomic with the commit).
+      let fallbackEvent: PersistedEvent | undefined;
+      if (input.reverseSwapEvent) {
+        // Reverse swap: clear ALL fallback columns now that the original runtime is restored.
+        this.db.prepare(`
+          UPDATE nodes SET
+            fallback_state = NULL,
+            fallback_pool_key = NULL,
+            fallback_entered_at = NULL,
+            fallback_original_runtime = NULL,
+            fallback_expires_at = NULL
+          WHERE id = ?
+        `).run(input.node.id);
+        fallbackEvent = this.eventBus.persistWithinTransaction({
+          type: "seat.runtime_fallback_exited",
+          rigId: input.reverseSwapEvent.rigId,
+          nodeId: input.node.id,
+          logicalId: input.reverseSwapEvent.logicalId,
+          fromRuntime: input.reverseSwapEvent.fromRuntime,
+          toRuntime: input.reverseSwapEvent.toRuntime,
+          poolKey: input.reverseSwapEvent.poolKey,
+          trigger: input.reverseSwapEvent.trigger,
+        });
+      } else if (input.fallbackState?.fallbackState === "on_fallback") {
+        fallbackEvent = this.eventBus.persistWithinTransaction({
+          type: "seat.runtime_fallback_entered",
+          rigId: input.status.rig_id,
+          nodeId: input.node.id,
+          logicalId: input.status.logical_id,
+          fromRuntime: input.node.runtime,
+          toRuntime: input.targetRuntime!,
+          poolKey: input.fallbackState.fallbackPoolKey,
+          expiresAt: input.fallbackState.fallbackExpiresAt ?? null,
+          swapBack: input.fallbackState.fallbackSwapBack,
+        });
+      }
       // A later handover took the seat: a successor an earlier failed one left is no longer adoptable.
       if (!input.recovered) abandonOpenHandoverAttempt(this.db, input.node.id, "a later handover took the seat");
-      return { newSessionId: newSession.id, previousSessionIdsSuperseded, event, provenanceRecordWritten };
+      return { newSessionId: newSession.id, previousSessionIdsSuperseded, event, fallbackEvent, provenanceRecordWritten };
     });
 
-    let committed: { newSessionId: string; previousSessionIdsSuperseded: string[]; event: PersistedEvent; provenanceRecordWritten: boolean };
+    let committed: { newSessionId: string; previousSessionIdsSuperseded: string[]; event: PersistedEvent; fallbackEvent?: PersistedEvent; provenanceRecordWritten: boolean };
     try {
       const outcome = tx();
       if (outcome === null) {
@@ -2798,6 +2929,7 @@ export class SeatHandoverService {
     }
 
     this.eventBus.notifySubscribers(committed.event);
+    if (committed.fallbackEvent) this.eventBus.notifySubscribers(committed.fallbackEvent);
     // Read back the node this handover selected, by its id: a rebuilt name can find another seat (a dotted logical-id spelling
     // matches a seat whose tmux session holds that exact name, as delivery does).
     const postStatus = this.statusService.getStatusByNodeId(input.node.id);
