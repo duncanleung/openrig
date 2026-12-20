@@ -664,6 +664,9 @@ export const VALID_KEYS = [
   "retention.batch_size",
   // S04 — pickup-receipt stall threshold; lockstep with the daemon settings-store twin.
   "queue.pickup_stall_threshold_minutes",
+  // Hard-stale threshold: a row that hasn't moved in this many minutes is reclassified;
+  // lockstep with the daemon settings-store twin.
+  "queue.hard_stale_minutes",
   // S02 — standing-stuck-sweep cadence + unclaimed-obligation age; same lockstep.
   "queue.stuck_sweep_interval_seconds",
   "queue.stuck_sweep_unclaimed_age_minutes",

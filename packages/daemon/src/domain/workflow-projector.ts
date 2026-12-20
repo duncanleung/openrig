@@ -1573,62 +1573,6 @@ export class WorkflowProjector {
         }
       }
 
-      for (const plan of ownerPlans) {
-        const created = this.queueRepo.createWithinTransaction({
-          qitemId: plan.packetId,
-          sourceSession: input.actorSession,
-          identityProvenance: input.identityProvenance ?? null,
-          destinationSession: plan.owner,
-          body: workflowHandoffBody({
-            library: this.guidanceLibrary,
-            spec,
-            instance,
-            currentStep,
-            nextStep: plan.step,
-            actorSession: input.actorSession,
-            resultNote: effectiveResultNote,
-            gate: plan.gate,
-            packetId: plan.packetId,
-            ownerSession: plan.owner,
-          }),
-          priority: "routine",
-          tier: plan.gate?.tier ?? "mode2",
-          tags: ["workflow", plan.gate ? "gate" : "handoff", `workflow:${spec.id}`, `instance:${instance.instanceId}`, `step:${plan.step.id}`, ...packetScopeTags(instance, plan.step.id)],
-          summary: plan.gate?.summary ?? undefined,
-          evidenceRef: plan.gate?.evidenceRef ?? undefined,
-          chainOfRecord: [input.currentPacketId],
-        });
-        addEvent(created.persistedEvent);
-        this.queueRepo.stageWakeIntent(created.qitemId, input.actorSession, created.destinationSession, input.identityProvenance ?? null, created.nudge);
-        if (plan.gate?.parkOn) {
-          const parked = this.queueRepo.updateWithinTransaction({
-            qitemId: created.qitemId,
-            actorSession: input.actorSession,
-            identityProvenance: input.identityProvenance ?? null,
-            state: "blocked",
-            closureReason: "blocked_on",
-            closureTarget: plan.gate.parkOn,
-            blockedOn: plan.gate.parkOn,
-            transitionNote: `workflow gate: parked on ${plan.gate.parkOn} pending sign-off`,
-            ...gateParkWake({
-              spec,
-              instance,
-              step: plan.step,
-              packetId: created.qitemId,
-              ownerSession: created.destinationSession,
-            }),
-          });
-          addEvent(parked.persistedEvent);
-        }
-        this.instanceStore.bindFrontierPacket({
-          instanceId: instance.instanceId,
-          packetId: created.qitemId,
-          stepId: plan.step.id,
-          branchDrive: packetBinding.branchDrive + (ownerPlans.length > 1 ? 1 : 0),
-          hopCount: packetBinding.hopCount + 1,
-          hopsBaseline: packetBinding.hopsBaseline,
-        });
-      }
       createdPackets.push(...this.createSuccessors({
         instance, spec, plans: ownerPlans, actorSession: input.actorSession,
         identityProvenance: input.identityProvenance ?? null, writerRuntime: input.writerRuntime, chainOfRecord: [input.currentPacketId], addEvent,
