@@ -375,13 +375,6 @@ export type RigEvent =
        *  record (not just the command response) carries what primed the successor:
        *  fork provenance, or rebuild's exact primed set / gaps / empty-chain reason. */
       sourceOutcome?:
-        | { mode: "fork"; forkedFrom: string; forkId?: "captured" | "pending"; limit?: string }
-        | { mode: "rebuild"; primedArtifacts: Array<{ address: string; label: string }>; gaps: string[]; emptyChainReason?: string } }
-  // RIG-43: runtime fallback audit events (seat-level; one per swap direction)
-  | { type: "seat.runtime_fallback_entered"; rigId: string; nodeId: string; logicalId: string; fromRuntime: string | null; toRuntime: string; poolKey: string | null; expiresAt: string | null; swapBack: FallbackSwapBack | null }
-  | { type: "seat.runtime_fallback_exited"; rigId: string; nodeId: string; logicalId: string; fromRuntime: string | null; toRuntime: string | null; poolKey: string; trigger: "at_expiry" | "manual_operator" }
-  | { type: "seat.runtime_fallback_swap_back_pending"; rigId: string; nodeId: string; logicalId: string; poolKey: string; originalRuntime: string | null }
-  | { type: "seat.runtime_fallback_return_failed"; rigId: string; nodeId: string; logicalId: string; poolKey: string; trigger: "at_expiry" | "manual_operator" }
         | { mode: "fork"; forkedFrom: string; forkId?: "captured" | "pending" | "none"; limit?: string }
         | { mode: "rebuild"; primedArtifacts: Array<{ address: string; label: string; optional?: true }>; gaps: string[]; emptyChainReason?: string };
       /** #2456: the required startup files the successor started without (a start would have failed), and that successor's
@@ -392,6 +385,11 @@ export type RigEvent =
       /** #3218 item 6: the recovery recorded the conversation its launch named because the successor's current one could
        *  not be read (Claude's session file for its process); the warning the command printed, kept in the history. */
       conversationUnconfirmed?: string }
+  // RIG-43: runtime fallback audit events (seat-level; one per swap direction)
+  | { type: "seat.runtime_fallback_entered"; rigId: string; nodeId: string; logicalId: string; fromRuntime: string | null; toRuntime: string; poolKey: string | null; expiresAt: string | null; swapBack: FallbackSwapBack | null }
+  | { type: "seat.runtime_fallback_exited"; rigId: string; nodeId: string; logicalId: string; fromRuntime: string | null; toRuntime: string | null; poolKey: string; trigger: "at_expiry" | "manual_operator" }
+  | { type: "seat.runtime_fallback_swap_back_pending"; rigId: string; nodeId: string; logicalId: string; poolKey: string; originalRuntime: string | null }
+  | { type: "seat.runtime_fallback_return_failed"; rigId: string; nodeId: string; logicalId: string; poolKey: string; trigger: "at_expiry" | "manual_operator" }
   // Bundle events (cross-rig)
   | { type: "bundle.created"; bundleName: string; bundleVersion: string; archiveHash: string }
   // Teardown events

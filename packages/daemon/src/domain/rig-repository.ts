@@ -952,6 +952,7 @@ export class RigRepository {
           opts.fallback.swapBack,
           id,
         );
+    }
     if (opts?.launchRecipe && this.hasNodeColumn("launch_recipe_json")) {
       this.db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?")
         .run(JSON.stringify(opts.launchRecipe), id);
