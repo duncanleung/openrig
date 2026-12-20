@@ -880,6 +880,20 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
     expect(findings[0]!.body).toContain("threshold 60");
   });
 
+  it("RIG-199 — compaction-lifecycle advisory aged 125min IS found when ageMinutes=150 (SQL pre-filter cap)", async () => {
+    // Regression for the case where ageMinutes > COMPACTION_LIFECYCLE_UNCLAIMED_AGE_MINUTES:
+    // the SQL cutoff must be capped at 120min so rows aged 120–150min are included in the
+    // result set and reach the per-row threshold check.
+    const advisory = await repo.create({ sourceSession: "daemon@kernel", destinationSession: "operator@r", body: "advisory" });
+    db.prepare("UPDATE queue_items SET tags = ? WHERE qitem_id = ?").run(JSON.stringify(["compaction-lifecycle"]), advisory.qitemId);
+    ageCreated(advisory.qitemId, 125);
+    const { result } = await runSweep({ unclaimedAgeMinutes: 150, resolveOrchestrator: () => null });
+    expect(result.outcome).toBe("findings");
+    const advisoryFindings = await findingsFor(advisory.qitemId);
+    expect(advisoryFindings).toHaveLength(1);
+    expect(advisoryFindings[0]!.body).toContain("threshold 120");
+  });
+
   it("NO CASCADE: finding rows never themselves produce findings — a re-sweep after routing mints zero new rows", async () => {
     const row = await mkRow();
     repo.claim({ qitemId: row.qitemId, destinationSession: "worker@r" });

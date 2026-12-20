@@ -541,9 +541,10 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     // The A1 net — created-with-destination rows carrying real obligations, unclaimed past
     // the config-keyed age. Parks (state=blocked) legitimately wait and never appear here;
     // failed-nudge rows already surfaced in half 2; laddered rows are S01's.
-    // RIG-199: SQL pre-filter uses the base threshold; compaction-lifecycle rows get a wider
-    // per-row check below so ordinary rows still use the configured ageMinutes.
-    const cutoff = new Date(now.getTime() - ageMinutes * 60_000).toISOString();
+    // RIG-199: SQL pre-filter caps at COMPACTION_LIFECYCLE_UNCLAIMED_AGE_MINUTES so that when
+    // ageMinutes > 120 the filter still includes compaction-lifecycle rows aged 120–ageMinutes min;
+    // the per-row check below then skips them until they exceed their own threshold.
+    const cutoff = new Date(now.getTime() - Math.min(ageMinutes, COMPACTION_LIFECYCLE_UNCLAIMED_AGE_MINUTES) * 60_000).toISOString();
     const unclaimedRows = deps.db
       .prepare(
         `SELECT qitem_id FROM queue_items
