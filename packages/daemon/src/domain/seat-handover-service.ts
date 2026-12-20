@@ -295,6 +295,10 @@ interface NodeRow {
   // The member's permission-policy reference (nodes.permission_policy): SEAT_FOLDER_ENV_NAMES
   // includes OPENRIG_PERMISSION_POLICY, so omitting it here would clear the override instead of carrying it over.
   permission_policy: string | null;
+  // RIG-43: fallback columns needed for forward swap runtime selection and reverse swap restoration.
+  fallback_original_runtime?: string | null;
+  fallback_runtime?: string | null;
+  fallback_state?: string | null;
 }
 
 interface SessionRow {
@@ -607,7 +611,9 @@ export class SeatHandoverService {
       };
     }
 
-    const parsed = parseHandoverSource(input.source);
+    // RIG-43: fallback and reverse-swap both force rebuild mode.
+    const effectiveSource = (input.fallback || input.reverseSwap) ? "rebuild" : input.source;
+    const parsed = parseHandoverSource(effectiveSource);
     if (!parsed.ok) {
       return parsed;
     }
@@ -731,6 +737,12 @@ export class SeatHandoverService {
     //    not a bare shell, before it can commit.
     // Seam B Guard-F1: an ORGANIC seat has no node provenance — the inherited rig
     // attachment still carries to the successor (continuity of the same seat).
+    // RIG-43: a fallback swap uses the declared fallback runtime; a reverse swap restores the original.
+    const effectiveRuntime = input.reverseSwap
+      ? (node.fallback_original_runtime ?? node.runtime)
+      : (input.fallback?.runtime ?? node.runtime);
+    // Runtime-specific launch config belongs to the source runtime; do not carry it across a runtime swap.
+    const crossRuntime = effectiveRuntime !== node.runtime;
     let observedCodexPermissions: CodexRebuildPermissions | undefined;
     if (parsed.source.mode === "rebuild" && node.runtime === "codex") {
       try { observedCodexPermissions = await this.codexPermissions?.currentCodexPermissions(node.id, latestSession.session_name, node.cwd ?? "")
@@ -744,13 +756,13 @@ export class SeatHandoverService {
     let claudeMcp: ClaudeMcp | undefined;
     let launchWrapper: string[] | undefined;
     try {
-      permissionOverride = new NativePermissionStore(this.db).launchOverride(node.id, node.runtime ?? "");
+      permissionOverride = new NativePermissionStore(this.db).launchOverride(node.id, effectiveRuntime ?? "", { ignoreForeignRuntimeSelection: crossRuntime });
       claudeMcp = node.runtime === "claude-code" ? readSeatClaudeMcp(this.db, node.id) : undefined;
       launchWrapper = isLaunchWrapperRuntime(node.runtime) ? readSeatLaunchWrapper(this.db, node.id) : undefined;
     } catch (error) { return { ok: false, code: "successor_create_failed", message: `Permission selection: ${(error as Error).message}`,
       guidance: "No successor was created. Inspect the seat permission selection before a separately authorized retry." }; }
     const effectivePosture = permissionOverride.launchPosture ?? successorPosture;
-    const effectivePermissionMode = permissionOverride.permissionMode ?? (effectivePosture === "auto" && node.runtime === "claude-code" ? "auto" : undefined);
+    const effectivePermissionMode = permissionOverride.permissionMode ?? (effectivePosture === "auto" && effectiveRuntime === "claude-code" ? "auto" : undefined);
     // The successor must carry its own generation from its first byte. This reservation writes no
     // ledger row; commit consumes it, while every failed pre-commit branch remains unregistered.
     let codexRebuildPermissions: CodexPermissionEnvelope | undefined;
@@ -790,13 +802,18 @@ export class SeatHandoverService {
         }
       } else permissionContinuity = { state: "unverified", detail: `${observed.reason} Existing launch behaviour was used; permissions were not verified or carried.` };
     }
+    // The forward swap leaves nodes.model and codex_config_profile untouched, so swap-back must relaunch with them.
+    const dropPinnedConfig = crossRuntime && !input.reverseSwap;
+    // The seat's pinned model may not exist on another runtime: let the target pick its own default.
+    const effectiveModel = input.fallback?.model ?? (dropPinnedConfig ? undefined : node.model);
+    const targetNode = { id: node.id, runtime: effectiveRuntime };
     const occupantGeneration = this.sessionRegistry.reserveOccupantGeneration();
-    const corePluginDir = seatCorePluginDir(node, this.db, undefined, this.pluginsDir);
+    const corePluginDir = seatCorePluginDir(targetNode, this.db, undefined, this.pluginsDir);
     // OPR.0.7.0.13 — the successor is the same seat, so it gets the same skill storage.
     const seatSkillDir = seatSkillPluginDirForNode(this.db, node.id);
     // OPR.0.7.0.9: the seat's own launch additions reach the successor as they do any launch; a missing or refused
     // copy is named on the result.
-    const seatAdditions = node.runtime === "claude-code" ? seatLaunchAdditionsForLaunch(this.db, node.id) : { missing: [] as string[], refused: [] as string[] };
+    const seatAdditions = effectiveRuntime === "claude-code" ? seatLaunchAdditionsForLaunch(this.db, node.id) : { missing: [] as string[], refused: [] as string[] };
     const additionPluginDirs = seatAdditions.additions?.pluginDirs ?? [];
     // #875, #2456: a successor's launch carries no guidance of its own, whatever the runtime, so the seat's missing blocks
     // go back first, as an exact resume puts them back: a Codex seat whose launch sent them as developer instructions,
@@ -818,7 +835,7 @@ export class SeatHandoverService {
       ...seatAdditions.refused.map((reason) => `seat_launch_addition_refused: ${reason}; the successor launched without it`),
       ...guidancePutBack.notes.map((note) => `guidance_put_back: ${note}`),
     ];
-    const codexCorePluginDir = seatCodexCorePluginDir(node, this.db, undefined, this.pluginsDir);
+    const codexCorePluginDir = seatCodexCorePluginDir(targetNode, this.db, undefined, this.pluginsDir);
     // #2426: in-place replacement drops OpenRig's earlier copies once the predecessor has exited and before respawn.
     // A staged Claude fork has no such gap, so it leaves both occupants' shared skill storage alone.
     const coreCopyNotes: string[] = [];
@@ -844,11 +861,11 @@ export class SeatHandoverService {
       }
       return authoredRecapInfo;
     };
-    const packetAtLaunch = parsed.source.mode === "fresh" && this.successorLauncher.usesFirstInput(node.runtime);
+    const packetAtLaunch = parsed.source.mode === "fresh" && this.successorLauncher.usesFirstInput(effectiveRuntime);
     let authoredRecapInfo = packetAtLaunch ? readAuthoredRecapInfo() : null;
     const resolvedRecap = "recap" in predecessorRecapResolution ? predecessorRecapResolution : null;
     const freshPacketInfo = {
-      runtime: node.runtime, seatRef: input.seatRef, reason, departingSession: latestSession.session_name, capturedContext,
+      runtime: effectiveRuntime, seatRef: input.seatRef, reason, departingSession: latestSession.session_name, capturedContext,
       recap: resolvedRecap?.recap, recordPath: resolvedRecap?.recordPath,
       recapUnavailableReason: resolvedRecap ? undefined : (predecessorRecapResolution as { unavailableReason: string }).unavailableReason,
       ...(guidanceNote ? { guidanceNote } : {}), startupFiles,
@@ -862,7 +879,7 @@ export class SeatHandoverService {
       // spec (else the running topology drifts from the founder-designed one at every handover).
       // A4-profile: likewise carry the codex config profile (adapter emits -p) — the restore path
       // already threads it; handover must too, or a profile-pinned codex seat reverts at handover.
-      node: { id: node.id, runtime: node.runtime, cwd: node.cwd, ...(codexGuidance.written ? { codexGuidance } : {}), ...(codexRebuildPermissions ? { codexRebuildPermissions } : {}), ...(seatAdditions.additions ? { launchAdditions: seatAdditions.additions } : {}), ...(launchWrapper?.length ? { launchWrapper } : {}), claudePermissions: permissionOverride.claudePermissions, claudeAutoMode: permissionOverride.claudeAutoMode, claudeMcp, codexPermissions: permissionOverride.codexPermissions, kernelAuthority: permissionOverride.kernelAuthority, teamPermissionDefault: permissionOverride.teamPermissionDefault, ...(permissionOverride.claudeNativeDefault ? { claudeNativeDefault: true } : {}), automaticPermissionFallback: permissionOverride.automaticPermissionFallback, nonInterruptive: this.rigRepo.getRigNonInterruptive(statusResult.status.rig_id), launchPosture: effectivePosture, ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}), model: node.model, effort: readSeatEffort(this.db, node.id)?.effective ?? undefined, advisor: node.advisor ?? undefined, codexConfigProfile: node.codex_config_profile ?? undefined, permissionPolicy: node.permission_policy ?? undefined, logicalId: statusResult.status.logical_id, seatEnv: withPluginDirs(this.rigRepo.getEffectiveSeatEnv(node.id), [corePluginDir, seatSkillDir, ...additionPluginDirs]), ...((corePluginDir || codexCorePluginDir) && node.cwd ? { seatProjectDir: node.cwd } : {}) },
+      node: { id: node.id, runtime: effectiveRuntime, cwd: node.cwd, ...(codexGuidance.written ? { codexGuidance } : {}), ...(codexRebuildPermissions && !crossRuntime ? { codexRebuildPermissions } : {}), ...(seatAdditions.additions ? { launchAdditions: seatAdditions.additions } : {}), ...(launchWrapper?.length ? { launchWrapper } : {}), claudePermissions: permissionOverride.claudePermissions, claudeAutoMode: permissionOverride.claudeAutoMode, claudeMcp, codexPermissions: permissionOverride.codexPermissions, kernelAuthority: permissionOverride.kernelAuthority, teamPermissionDefault: permissionOverride.teamPermissionDefault, ...(permissionOverride.claudeNativeDefault ? { claudeNativeDefault: true } : {}), automaticPermissionFallback: permissionOverride.automaticPermissionFallback, nonInterruptive: this.rigRepo.getRigNonInterruptive(statusResult.status.rig_id), launchPosture: effectivePosture, ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}), model: effectiveModel, effort: readSeatEffort(this.db, node.id)?.effective ?? undefined, advisor: node.advisor ?? undefined, codexConfigProfile: dropPinnedConfig ? undefined : node.codex_config_profile ?? undefined, permissionPolicy: node.permission_policy ?? undefined, logicalId: statusResult.status.logical_id, seatEnv: withPluginDirs(this.rigRepo.getEffectiveSeatEnv(node.id), [corePluginDir, seatSkillDir, ...additionPluginDirs]), ...((corePluginDir || codexCorePluginDir) && node.cwd ? { seatProjectDir: node.cwd } : {}) },
       departingSessionName: latestSession.session_name,
       occupantGeneration,
       // OPR.0.5.5.5: a fork-sourced successor launches as a NATIVE FORK of the
@@ -1113,6 +1130,34 @@ export class SeatHandoverService {
         departingProcess: launch.retireeExit === "forced" ? "ended-forced" : "ended-graceful",
         launchAdditionNotes, startedWithoutRequired, appliedLaunch: launch.appliedLaunch ?? null,
         launchedExecutable: launch.launchedExecutable ?? null, sourceOutcome, failedStep: "finalize", failureCode }),
+      // RIG-43: thread fallback bypass so the runtime mismatch gate is skipped and
+      // node.runtime + fallback_state are updated atomically with provenance at commit.
+      ...(input.fallback ? {
+        fallbackAuthorized: true,
+        targetRuntime: input.fallback.runtime,
+        fallbackStateOpts: {
+          fallbackState: "on_fallback" as const,
+          fallbackPoolKey: input.fallback.poolKey,
+          fallbackEnteredAt: this.now().toISOString(),
+          fallbackSwapBack: input.fallback.swapBack,
+          fallbackExpiresAt: input.fallback.expiresAt,
+        },
+      } : {}),
+      // RIG-43: reverse swap — restore original runtime + clear fallback columns atomically.
+      ...(input.reverseSwap ? {
+        fallbackAuthorized: true,
+        ...((node.fallback_original_runtime ?? node.runtime) != null
+          ? { targetRuntime: (node.fallback_original_runtime ?? node.runtime) as string }
+          : {}),
+        reverseSwapEvent: {
+          poolKey: input.reverseSwap.poolKey,
+          trigger: input.reverseSwap.trigger,
+          logicalId: statusResult.status.logical_id,
+          rigId: statusResult.status.rig_id,
+          fromRuntime: node.runtime,
+          toRuntime: node.fallback_original_runtime ?? null,
+        },
+      } : {}),
     });
   }
 
@@ -2465,7 +2510,7 @@ export class SeatHandoverService {
 
   private lookupNode(status: SeatStatus): NodeRow {
     return this.db.prepare(
-      "SELECT id, runtime, cwd, model, codex_config_profile, effort, advisor, permission_policy FROM nodes WHERE rig_id = ? AND logical_id = ?"
+      "SELECT id, runtime, cwd, model, codex_config_profile, effort, advisor, permission_policy, fallback_original_runtime, fallback_runtime, fallback_state FROM nodes WHERE rig_id = ? AND logical_id = ?"
     ).get(status.rig_id, status.logical_id) as NodeRow;
   }
 

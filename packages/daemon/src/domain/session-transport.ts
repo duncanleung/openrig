@@ -2543,9 +2543,26 @@ export interface BroadcastResult {
   results: SendResult[];
 }
 
+const DEFAULT_DELIVERY_GAP_MS = 500;
+const MAX_DELIVERY_GAP_MS = 10_000;
+
 export interface TransportReadinessChecker {
   checkReady?(binding: NodeBinding, options?: ReadinessOptions): Promise<ReadinessResult>;
   prepareInput?(sessionName: string, text: string): PreparedInput;
+}
+
+export function parseDeliveryGapMs(raw: string | number | undefined | null): number {
+  if (raw === undefined || raw === null || (typeof raw === "string" && raw.trim() === "")) return DEFAULT_DELIVERY_GAP_MS;
+  const value = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(value) || value < 0) return DEFAULT_DELIVERY_GAP_MS;
+  return Math.min(value, MAX_DELIVERY_GAP_MS);
+}
+
+/** True when the result shows Enter was actually pressed: text and Enter both succeeded.
+ * Excludes failures, refusals, retained (no-write) results and an unverified prompt
+ * answer (which sends no trailing Enter). */
+function enterWasPressed(result: SendResult): boolean {
+  return result.ok && result.outcome !== "retained" && result.promptInteraction !== "unverified";
 }
 
 interface SessionTransportDeps {
@@ -2577,6 +2594,9 @@ interface SessionTransportDeps {
    *  send (and on any send that meets a recognised draft). The daemon wires draftDeliveryAllows (deliver by default); a
    *  transport built without it keeps refusing. */
   deliverOverDraft?: () => boolean;
+  /** RIG-98: post-Enter gap (ms) held only while another send to the same target is queued.
+   * Default: OPENRIG_SEND_DELIVERY_GAP_MS, else 500. 0 disables. Invalid values use the default. */
+  deliveryGapMs?: number;
 }
 
 interface SessionRow { node_id: string; session_name: string; }
@@ -2639,6 +2659,10 @@ export class SessionTransport {
   private inFlightReconciliations = new Map<string, Promise<boolean>>();
   private verifyInputBox?: () => boolean;
   private deliverOverDraft?: () => boolean;
+  private deliveryGapMs: number;
+  /** RIG-98: per-session-name FIFO for sends with no delivery guard. `pending` counts the
+   * holder plus everyone queued behind it. Entries are removed when pending reaches zero. */
+  private unguardedChains = new Map<string, { tail: Promise<void>; pending: number }>();
   /** #14: OpenRig's own typed message left in a Claude seat's input box after its Enter and the guarded retries were
    *  lost, by node, so the next send to the same occupant can recognize it and submit it, not take it for a person's
    *  draft. Process memory only: after a daemon restart, such text is unattributed. */
@@ -2667,6 +2691,7 @@ export class SessionTransport {
     this.runtimeAdapters = deps.runtimeAdapters ?? {};
     this.verifyInputBox = deps.verifyInputBox;
     this.deliverOverDraft = deps.deliverOverDraft;
+    this.deliveryGapMs = parseDeliveryGapMs(deps.deliveryGapMs ?? process.env.OPENRIG_SEND_DELIVERY_GAP_MS);
     const guard = this.tmuxAdapter.deliveryGuard;
     if (guard && (this.db.prepare("PRAGMA table_info(outbox_entries)").all() as Array<{ name: string }>).some(c => c.name === "guard_delivery")) this.guardedDelivery = new DraftAwareDelivery(this.db, guard,
       (session, text, opts) => this.sendUnguarded(session, text, opts));
@@ -3571,8 +3596,8 @@ export class SessionTransport {
       if (callerSignal(opts)?.aborted) return callerCancelled(sessionName);
       const members = opts?.recheckMembers?.(() => false, false);
       if (members === false || opts?.notificationCurrent?.() === false) return superseded();
-      const result = await this.sendUnguarded(sessionName, members?.text ?? text,
-        members ? { ...opts, committedOutboxIds: members.outboxIds } : opts);
+      const result = await this.sendSerializedByName(sessionName, () => this.sendUnguarded(sessionName, members?.text ?? text,
+        members ? { ...opts, committedOutboxIds: members.outboxIds } : opts));
       if (result.ok && result.sent !== false) {
         await this.reconcileStartupReadiness(sessionName).catch(() => {});
       }
@@ -4966,6 +4991,31 @@ export class SessionTransport {
     const confirmed = reported ? { verified: true, outcome: "delivered" as const }
       : submission?.state === "unconfirmed" ? { verified: false, outcome: "rendered-unconfirmed" as const } : {};
     return observe({ ok: true, sessionName, ...interaction, ...submissionResult, ...confirmed, ...(sendAdvisory ? { warning: sendAdvisory } : {}), ...(waitMode ? { sent: true, ...waitEvidence } : {}) });
+  }
+
+  /** RIG-98: FIFO per session name for targets with no delivery guard. Releases in finally, so a
+   * thrown error or failed result never wedges later sends. No timeout: releasing while the holder
+   * may still be writing would re-create the interleave. A hung tmux call blocks only this name. */
+  private async sendSerializedByName(sessionName: string, run: () => Promise<SendResult>): Promise<SendResult> {
+    const chain = this.unguardedChains.get(sessionName) ?? { tail: Promise.resolve(), pending: 0 };
+    this.unguardedChains.set(sessionName, chain);
+    const queued = chain.pending > 0;
+    chain.pending++;
+    const before = chain.tail;
+    let release!: () => void;
+    const done = new Promise<void>((resolve) => { release = resolve; });
+    chain.tail = before.then(() => done);
+    try {
+      // A lone send starts synchronously, exactly as before; only a queued send waits its turn.
+      if (queued) await before;
+      const result = await run();
+      if (this.deliveryGapMs > 0 && enterWasPressed(result) && chain.pending > 1) await this.sleep(this.deliveryGapMs);
+      return result;
+    } finally {
+      chain.pending--;
+      if (chain.pending === 0 && this.unguardedChains.get(sessionName) === chain) this.unguardedChains.delete(sessionName);
+      release();
+    }
   }
 
   /** After a typed message's Enter to a Claude or Codex seat (#14). Claude's own report confirms it; a Codex seat, or one
