@@ -5,6 +5,9 @@ import { SettingsStore } from "./user-settings/settings-store.js";
 import type { ArbitratedSeatState } from "./activity-taxonomy.js";
 import { nextDueAt } from "./watchdog-due.js";
 import type { WatchdogJob } from "./watchdog-jobs-repository.js";
+// RIG-199: matches COMPACTION_LIFECYCLE_UNCLAIMED_AGE_MINUTES in queue-stuck-sweep.ts.
+// Not imported to avoid a circular dep (queue-stuck-sweep imports queue-waiting).
+const COMPACTION_LIFECYCLE_UNCLAIMED_AGE_MINUTES_WAITING = 120;
 
 export type WaitingActivityReader = (session: string) => Pick<ArbitratedSeatState, "activity" | "needsInput" | "decidedBy"> | null;
 
@@ -65,11 +68,13 @@ export interface WaitingView {
 }
 
 export function readWaitingView(db: Database.Database, id: string, readActivity?: WaitingActivityReader): WaitingView | null {
-  const row = db.prepare(`SELECT qitem_id, source_session, destination_session, state, blocked_on, closure_required_at
+  const row = db.prepare(`SELECT qitem_id, source_session, destination_session, state, blocked_on, closure_required_at, tags
     FROM queue_items WHERE qitem_id = ?`).get(id) as {
-    qitem_id: string; source_session: string; destination_session: string; state: string; blocked_on: string | null; closure_required_at: string | null;
+    qitem_id: string; source_session: string; destination_session: string; state: string; blocked_on: string | null; closure_required_at: string | null; tags: string | null;
   } | undefined;
   if (!row) return null;
+  let rowTags: string[] = [];
+  try { rowTags = row.tags ? (JSON.parse(row.tags) as string[]) : []; } catch { /* malformed tags — treat as empty */ }
   const blocker = row.blocked_on?.startsWith("qitem-") ? db.prepare(
     "SELECT destination_session, state FROM queue_items WHERE qitem_id = ?",
   ).get(row.blocked_on) as { destination_session: string; state: string } | undefined : undefined;
@@ -90,7 +95,13 @@ export function readWaitingView(db: Database.Database, id: string, readActivity?
   };
   if (row.state === "pending" || row.state === "in-progress") {
     const base = row.state === "pending" ? view.actionableSince : meaningful?.at;
-    const delay = row.state === "pending" ? unclaimedSeconds() : resolvePickupThresholdMinutes() * 60;
+    // RIG-199: compaction-lifecycle advisories project the wider unclaimed threshold so the
+    // backstop dueAt is consistent with what the sweep actually uses.
+    const isCompactionLifecycle = row.state === "pending" && rowTags.includes("compaction-lifecycle");
+    const unclaimedDelaySeconds = isCompactionLifecycle
+      ? COMPACTION_LIFECYCLE_UNCLAIMED_AGE_MINUTES_WAITING * 60
+      : unclaimedSeconds();
+    const delay = row.state === "pending" ? unclaimedDelaySeconds : resolvePickupThresholdMinutes() * 60;
     view.nextBackstop.owner = recoveryOwner ?? row.destination_session;
     view.nextBackstop.dueAt = base ? new Date(Date.parse(base) + delay * 1000).toISOString() : null;
     view.nextBackstop.mechanism = row.state === "pending" ? "queue-stuck-sweep:unclaimed" : "queue-stuck-sweep:pickup (activity checked at detection)";
