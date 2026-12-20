@@ -1322,7 +1322,6 @@ export class RestoreCheckService {
       const settingsPath = join(node.cwd, ".claude", "settings.local.json");
       const relayPath = claudeActivityRelayPath(this.deps.stateDir);
 
-      const events = this.deps.getClaudeActivityHookEvents?.() ?? [];
       const events = this.requiredClaudeActivityHookEvents();
       if (events.length === 0) {
         return {

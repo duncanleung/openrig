@@ -145,15 +145,13 @@ import { ResumeMetadataRefresher } from "./domain/resume-metadata-refresher.js";
 import { observeClaudePaneStartedAt, listNativeProcessesOrThrow, listNativeProcesses } from "./domain/native-process-lineage.js";
 import { TranscriptStore } from "./domain/transcript-store.js";
 import { resumeRunningTranscriptCaptures, wireTranscriptCaptureStops } from "./domain/transcript-capture.js";
-import { probeSessionActivity, readComposerOccupancy, SessionTransport } from "./domain/session-transport.js";
+import { probeSessionActivity, SessionTransport, inspectComposerInput, draftDeliveryAllows, readDraftDeliverySetting, readComposerOccupancy } from "./domain/session-transport.js";
 import { DeliveryAttemptLedger, teeObserverSinks } from "./domain/delivery-attempt-ledger.js";
 import { createValidationGatePredicate } from "./domain/validation-gate-enforcer.js";
 import { StuckSeatObserver, type ComposerReading, type SeatTarget } from "./domain/stuck-seat-observer.js";
 import { StuckMessageSweeper } from "./domain/stuck-message-sweeper.js";
 import { SweepAttemptStore } from "./domain/sweep-attempt-store.js";
 import { getNodeInventoryForRigs } from "./domain/node-inventory.js";
-import { AgentActivityStore } from "./domain/agent-activity-store.js";
-import { probeSessionActivity, SessionTransport, inspectComposerInput, draftDeliveryAllows, readDraftDeliverySetting } from "./domain/session-transport.js";
 import { AgentActivityStore, seatSignedOut } from "./domain/agent-activity-store.js";
 import { nodeExecutorConfirmedStopped, readCurrentSeatActivity, readSeatActivityAsRigPs } from "./domain/node-inventory.js";
 import { HistoryQuery } from "./domain/history-query.js";
@@ -203,7 +201,6 @@ import { makeIdleGateQitemPolicy } from "./domain/policies/idle-gate-qitem.js";
 import { makeTurnAnomalyPolicy } from "./domain/policies/turn-anomaly.js";
 import { TurnAnomalyDetector } from "./domain/turn-anomaly-detector.js";
 import { makeCompactionLifecyclePolicy, COMPACTION_LIFECYCLE_POLICY_NAME } from "./domain/policies/compaction-lifecycle.js";
-import { makeParkedOwnerConsumerPolicy, makeRigAnchor, PARKED_OWNER_POLICY_NAME } from "./domain/policies/parked-owner-consumer.js";
 import { makeParkedOwnerConsumerPolicy, makeRigAnchor, PARKED_OWNER_POLICY_NAME, parkedOwnerSpecYaml, rigFromAnchor } from "./domain/policies/parked-owner-consumer.js";
 import { makeSeatPoolPolicy } from "./domain/policies/seat-pool.js";
 import { SeatPoolSlotsRepository } from "./domain/seat-pool-slots.js";
@@ -509,6 +506,7 @@ function readTranscriptConfig() {
   const transcriptsEnabled = readOpenRigEnv("OPENRIG_TRANSCRIPTS_ENABLED", "RIGGED_TRANSCRIPTS_ENABLED") !== "false";
   const transcriptsPath = readOpenRigEnv("OPENRIG_TRANSCRIPTS_PATH", "RIGGED_TRANSCRIPTS_PATH") || undefined;
   return { transcriptsEnabled, transcriptsPath };
+}
 /** The credential names in a collected provider env, in KNOWN_PROVIDER_AUTH_ENV order. Base URLs and the OpenAI
  *  org/project ids aren't credentials; OMP-only extras never reach generic seats, so they aren't listed. */
 export function providerAuthCredentialNames(env: Record<string, string>): string[] {
@@ -928,7 +926,6 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // 5b82324b — the STRUCTURAL activity cache (sibling of SeatActivityService). Captures pane TEXT once
   // per running seat per tick + classifies motion STRUCTURALLY, so the `rig ps` ACTIVITY column reflects
   // real liveness for hook-less / stale-hook / turn-boundary seats WITHOUT a per-request capture storm.
-  const seatStructuralActivityService = new SeatStructuralActivityService(tmuxAdapter);
   // RIG-123 — stuck-seat observation. The ledger is an always-on delivery-attempt sink (metadata only: attempt id,
   // identity, sent hash; never text). The observer acquires on its own timer and caches; summaries only read it.
   const deliveryAttemptLedger = new DeliveryAttemptLedger();
@@ -1476,63 +1473,17 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const {
     packageRepo, installRepo, installEngine, installVerifier, bootstrapRepo, exec, runtimeVerifier, probeRegistry, externalInstallPlanner, externalInstallExecutor, packageInstallService, resolverFsOps, bundleSourceResolver,
   } = initPackageAndBootstrapServices({ db, tmuxExec: opts?.tmuxExec });
-  // Phase 4: Package install services
-  const packageRepo = new PackageRepository(db);
-  const installRepo = new InstallRepository(db);
-  const engineFsOps = {
-    readFile: (p: string) => fs.readFileSync(p, "utf-8"),
-    writeFile: (p: string, content: string) => fs.writeFileSync(p, content, "utf-8"),
-    exists: (p: string) => fs.existsSync(p),
-    mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }),
-    copyFile: (src: string, dest: string) => fs.copyFileSync(src, dest),
-    deleteFile: (p: string) => fs.unlinkSync(p),
-  };
-  const installEngine = new InstallEngine(installRepo, engineFsOps);
-  const verifierFsOps = {
-    readFile: (p: string) => fs.readFileSync(p, "utf-8"),
-    exists: (p: string) => fs.existsSync(p),
-  };
-  const installVerifier = new InstallVerifier(installRepo, packageRepo, verifierFsOps);
-
-  // Phase 5: Bootstrap services
-  const bootstrapRepo = new BootstrapRepository(db);
-  const exec = opts?.tmuxExec ?? execCommand;
-  // Runtime --version/--help probes are bounded and end their process group: startup awaits the Codex probe
-  // before it listens (fresh DB), so a hung binary must not hold it. An injected test exec keeps probing as given.
-  const runtimeVerifier = new RuntimeVerifier({ exec, db, ...(opts?.tmuxExec ? {} : { probeExec: boundedProbeExec() }) });
-  const probeRegistry = new RequirementsProbeRegistry(exec);
   if (process.platform === "win32" && !opts?.tmuxExec && !opts?.argvExec) {
     try {
       const detected = (await probeRegistry.probeCli("tmux")).detectedPath;
       if (detected && nodePath.win32.isAbsolute(detected)) setDaemonTmuxAttachCommand([detected]);
     } catch { /* unavailable discovery retains the normal executable lookup */ }
   }
-  const externalInstallPlanner = new ExternalInstallPlanner();
-  const externalInstallExecutor = new ExternalInstallExecutor({ exec, db });
-  const packageInstallService = new PackageInstallService({ packageRepo, installRepo, installEngine, installVerifier });
-  const resolverFsOps = {
-    readFile: (p: string) => fs.readFileSync(p, "utf-8"),
-    exists: (p: string) => fs.existsSync(p),
-    listFiles: (dirPath: string) => {
-      const results: string[] = [];
-      /** Walk installation files and collect their relative paths. */
-      function walk(dir: string, prefix: string) {
-        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-          if (entry.isDirectory()) walk(nodePath.join(dir, entry.name), nodePath.join(prefix, entry.name));
-          else results.push(prefix ? nodePath.join(prefix, entry.name) : entry.name);
-        }
-      }
-      walk(dirPath, "");
-      return results;
-    },
-  };
-  const bundleSourceResolver = new BundleSourceResolver({ fsOps: resolverFsOps });
   // Pod-aware instantiator (AgentSpec reboot)
   const { PodRigInstantiator } = await import("./domain/rigspec-instantiator.js");
   const { reconcileSkillLoadout } = await import("./domain/skill-catalog.js");
   const { StartupOrchestrator } = await import("./domain/startup-orchestrator.js");
   const { resolveDecayFilter } = await import("./domain/delivery-decay-filter.js");
-  const { ClaudeCodeAdapter } = await import("./adapters/claude-code-adapter.js");
   const { ClaudeCodeAdapter, replaceClaudeFragment } = await import("./adapters/claude-code-adapter.js");
   // P20 — the projection manifest: record-at-apply so the projector can later
   // discriminate a stale re-projection (safe overwrite) from an operator edit (protect).
@@ -1553,12 +1504,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const { PiRuntimeAdapter } = await import("./adapters/pi-runtime-adapter.js");
   const { OmpRuntimeAdapter } = await import("./adapters/omp-runtime-adapter.js");
 
-  const startupOrchestrator = new StartupOrchestrator({ db, sessionRegistry, eventBus, tmuxAdapter, readFile: (p: string) => fs.readFileSync(p, "utf-8"), decayFilter: resolveDecayFilter() });
-  const runtimeSettings = new ContextPackSettingsStore().resolveConfig();
-  const claudeAdapter = new ClaudeCodeAdapter({ tmux: tmuxAdapter, seatLaunchEnvironment, claudeManagedLaunch, fsOps: { readFile: (p: string) => fs.readFileSync(p, "utf-8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"), exists: (p: string) => fs.existsSync(p), mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }), copyFile: replaceFile, listFiles: (dir: string) => { const r: string[] = []; /** Collect relative file paths recursively. */ function w(d: string, pre: string) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { if (e.isDirectory()) w(nodePath.join(d, e.name), nodePath.join(pre, e.name)); else r.push(pre ? nodePath.join(pre, e.name) : e.name); } } w(dir, ""); return r; }, readdir: (dir: string) => fs.readdirSync(dir), statMode: (p: string) => fs.statSync(p).mode, chmod: (p: string, m: number) => fs.chmodSync(p, m), homedir: os.homedir() }, stateDir: OPENRIG_HOME, collectorAssetPath: nodePath.resolve(import.meta.dirname, "../assets/claude-statusline-context.cjs"), autoDriveProviderPrompts: runtimeSettings.recoveryAutoDriveProviderPrompts, activityRelayPath: nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs"), claudeHooksManifestPath: nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/claude.json"), compactionBridgePath: nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/compaction-restore-bridge.cjs"), recordProjection: (targetPath: string, content: string) => projectionManifestStore.record({ targetPath, lastHash: hashContent(content), writtenAt: new Date().toISOString() }) });
-  const codexAdapter = new CodexRuntimeAdapter({ prepareTeamWorkspace, tmux: tmuxAdapter, seatLaunchEnvironment, fsOps: { readFile: (p: string) => fs.readFileSync(p, "utf-8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"), exists: (p: string) => fs.existsSync(p), mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }), listFiles: (dir: string) => { const r: string[] = []; /** Collect relative file paths recursively. */ function w(d: string, pre: string) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { if (e.isDirectory()) w(nodePath.join(d, e.name), nodePath.join(pre, e.name)); else r.push(pre ? nodePath.join(pre, e.name) : e.name); } } w(dir, ""); return r; }, statMode: (p: string) => fs.statSync(p).mode, chmod: (p: string, m: number) => fs.chmodSync(p, m), homedir: daemonHome }, codexHome: configuredCodexHome, launchPath: process.env.PATH, detectDaemonSupport: codexDaemonSupportProbe(process.env.PATH, undefined, configuredCodexHome), readNetworkDefault: readCodexNetworkDefault, activityRelayPath: nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs"), resolveCorePluginDir: () => vendoredCorePluginDir(), resolveCorePluginSelected: (nodeId: string) => Boolean(seatCodexCorePluginDir({ id: nodeId, runtime: "codex" }, db)), resolveHooksEnabled: async () => {
-  const startupOrchestrator = new StartupOrchestrator({ db, sessionRegistry, eventBus, tmuxAdapter,
-    readFile: (p: string) => fs.readFileSync(p, "utf-8"), resolveClaudeFragments });
+  const startupOrchestrator = new StartupOrchestrator({ db, sessionRegistry, eventBus, tmuxAdapter, readFile: (p: string) => fs.readFileSync(p, "utf-8"), resolveClaudeFragments, decayFilter: resolveDecayFilter() });
   const runtimeSettings = new ContextPackSettingsStore().resolveConfig();
   // #2456: the adapters' guidance writes check and keep OpenRig's record of each managed block.
   const guidanceBlockRecords = managedBlockRecords(db);
@@ -1717,7 +1663,6 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // delivery-free /api/context-packs list/sync/compose/read/delete/preview/pieces
   // routes. Startup context-pack expansion is intentionally unsupported;
   // dedicated send/broadcast/walk/queue verbs own delivery.
-  const contextPackLibrary = initContextPackLibrary();
   const contextPackLibrary = (() => {
     // OPR.0.5.9.5 Wave B — config-resolved canonical context library. The
     // shared instance initializer normally creates both roots; the mkdirs keep
@@ -1997,20 +1942,6 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
 
   // Discovery services (RIG-113: initDiscoveryServices)
   const { discoveryRepo, discoveryCoordinator } = initDiscoveryServices({ db, tmuxAdapter, cmuxAdapter, sessionRegistry, eventBus });
-  // Discovery services
-  const tmuxScanner = new TmuxDiscoveryScanner({ tmuxAdapter });
-  const sessionFingerprinter = new SessionFingerprinter({
-    cmuxAdapter, tmuxAdapter, fsExists: (p: string) => fs.existsSync(p),
-  });
-  const sessionEnricher = new SessionEnricher({
-    fsExists: (p: string) => fs.existsSync(p),
-    fsReaddir: (p: string) => fs.readdirSync(p),
-  });
-  const discoveryRepo = new DiscoveryRepository(db);
-  const discoveryCoordinator = new DiscoveryCoordinator({
-    scanner: tmuxScanner, fingerprinter: sessionFingerprinter, enricher: sessionEnricher,
-    discoveryRepo, sessionRegistry, eventBus,
-  });
   // W2a-1 — producer wiring: the live occupant generation resolves synchronously from the shipped
   // occupant-tenure ledger. generation_uuid CHANGES for a new occupant and persists only within one
   // tenure (a same-session relaunch is a continuation with no new generation); node_id is the stable-
@@ -4105,7 +4036,6 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     }
   };
 
-  return { app, db, deps, contextMonitor, eventLoopMonitor, injectWebSocket, postStart };
   // The fleet inventory export: this daemon's own seats are read through its own routes, in process, so they're the
   // same records a registered daemon serves over http. Started with the connector once the listener is up.
   {
@@ -4139,7 +4069,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   }
 
   return { app, db, deps, contextMonitor, eventLoopMonitor, injectWebSocket, closeWebSocketConnections, closeTerminalSessions, wakeRecovery, walCheckpointer,
-    providerCredentialNames: providerAuthCredentialNames(providerAuthEnv) };
+    providerCredentialNames: providerAuthCredentialNames(providerAuthEnv), postStart };
 }
 
 /**

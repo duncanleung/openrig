@@ -3,7 +3,6 @@ import { cachedHookReviewCandidates, makeKernelHookReviewReader } from "./domain
 import { serve, type ServerType } from "@hono/node-server";
 import os from "node:os";
 import fs from "node:fs";
-import os from "node:os";
 import { createHash } from "node:crypto";
 import { localStudioIdentity, registerInstallingPerson, teamFolderRoots } from "./domain/studio-local-identity.js";
 import { ghConfigDir, vercelGlobalDir } from "./domain/studio-signin-folders.js";
@@ -176,9 +175,6 @@ export function startQueueRetentionScheduler(deps: {
       watchdogRetentionDays: num("retention.watchdog_days", RETENTION_DEFAULTS.watchdogRetentionDays),
       watchdogKeepPerJob: num("retention.watchdog_keep_per_job", RETENTION_DEFAULTS.watchdogKeepPerJob),
       usageSamplesRetentionDays,
-      batchSize: num("retention.batch_size", RETENTION_DEFAULTS.batchSize),
-    }, { fleetIngestion: deps.fleetIngestion, usageSamplesRetentionDays }).catch((err: unknown) => {
-      usageSamplesRetentionDays: num("retention.usage_samples_days", RETENTION_DEFAULTS.usageSamplesRetentionDays),
       streamRetentionDays: num("retention.stream_days", RETENTION_DEFAULTS.streamRetentionDays),
       streamMaxItems: num("retention.stream_max_items", RETENTION_DEFAULTS.streamMaxItems),
       batchSize: num("retention.batch_size", RETENTION_DEFAULTS.batchSize),
@@ -186,7 +182,7 @@ export function startQueueRetentionScheduler(deps: {
       closedContentDays: num("retention.closed_content_days", RETENTION_DEFAULTS.closedContentDays),
       closedMetadataDays: num("retention.closed_metadata_days", RETENTION_DEFAULTS.closedMetadataDays),
       ...(ledger() ? { erasureLedgerPath: ledger() } : {}),
-    }).catch((err: unknown) => {
+    }, { fleetIngestion: deps.fleetIngestion, usageSamplesRetentionDays }).catch((err: unknown) => {
       console.error(`[queue-retention] sweep error: ${err instanceof Error ? err.message : String(err)}`);
     });
   };
@@ -268,10 +264,7 @@ export function startWakeLadderScheduler(deps: {
   wakeLadderStatus?: import("./domain/queue-wake-ladder.js").WakeLadderStatus;
   providerService?: Pick<ProviderService, "getReadModel">;
   usageLimitJitterSeconds?: number;
-  seatActivityService?: Pick<import("./domain/seat-activity-service.js").SeatActivityService, "getSeatState">;
-  agentActivityStore?: Pick<import("./domain/agent-activity-store.js").AgentActivityStore, "getLatestForNode">;
   runtimeFallbackService?: { triggerForwardSwap(opts: { nodeId: string; poolKey: string; expiresAt: string }): void };
-  gatewaySubsystem?: { dispatch: (op: string, entityBindingRef: string, payload: unknown, opts?: { decisionId?: string }) => import("./domain/gateway/dispatcher.js").DispatchResult };
   seatActivityService?: Pick<import("./domain/seat-activity-service.js").SeatActivityService, "getSeatState">
     & Partial<Pick<import("./domain/seat-activity-service.js").SeatActivityService, "codexPermissionState">>;
   seatStructuralActivityService?: Pick<import("./domain/seat-structural-activity-service.js").SeatStructuralActivityService, "getStructuralActivity">;
@@ -470,8 +463,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
 
   // The fresh-DB Codex probe runs inside createDaemon, before the shutdown handlers below exist.
   const disarmStartupSignals = endProbeGroupsOnStartupSignal();
-  const { app, contextMonitor, deps, eventLoopMonitor, injectWebSocket, postStart } = await createDaemon({
-  const { app, contextMonitor, deps, eventLoopMonitor, injectWebSocket, closeWebSocketConnections, closeTerminalSessions, wakeRecovery, walCheckpointer, providerCredentialNames } = await createDaemon({
+  const { app, contextMonitor, deps, eventLoopMonitor, injectWebSocket, closeWebSocketConnections, closeTerminalSessions, wakeRecovery, walCheckpointer, providerCredentialNames, postStart } = await createDaemon({
     dbPath,
     guestActivityPort: guestPort,
     bearerToken: bearer.operatorToken,
@@ -768,9 +760,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   // recovery starts once both are up, whichever comes last.
   let windowsControlPublished = false;
   let retentionTimer: ReturnType<typeof setInterval> | null = null;
-  let stuckSweepTimer: ReturnType<typeof setInterval> | null = null;
-  let fleetIngestionTimer: ReturnType<typeof setInterval> | null = null;
   let stuckSweepTimer: { stop(): void } | null = null;
+  let fleetIngestionTimer: ReturnType<typeof setInterval> | null = null;
   let pollIntervals: { stop(): void } | null = null;
   let wakeLadderScheduler: WakeLadderScheduler | null = null;
   // P7 — lifecycle heartbeat: advance last-seen every tick while running.
@@ -919,7 +910,13 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       // First: record which rigs are running before any phase can change rig state,
       // so `rig start --last` restores only those (RIG-83).
       ["shutdown-manifest", () => { writeShutdownManifest(path.join(OPENRIG_HOME, SHUTDOWN_MANIFEST_FILE), deps.rigRepo.db); }],
-      ["timers", () => {
+      ["timers", async () => {
+        deps.resumeMetadataRefresher?.stop();
+        if (retentionTimer) clearInterval(retentionTimer);
+        if (stuckSweepTimer) stuckSweepTimer.stop();
+        pollIntervals?.stop();
+        await heartbeat?.stop();
+      }],
       // First, so no keep_alive relaunch starts while the daemon goes down; a tick in flight gets a short bounded wait.
       // Nothing is written to sessions: seats that survive stay as they are. Queue wake windows stop opening here, at the
       // start, before this phase waits: a request still admitted can't open one during shutdown (#4490).
@@ -949,7 +946,6 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["timers", async () => {
         deps.resumeMetadataRefresher?.stop();
         if (retentionTimer) clearInterval(retentionTimer);
-        if (stuckSweepTimer) clearInterval(stuckSweepTimer);
         if (fleetIngestionTimer) clearInterval(fleetIngestionTimer);
         deps.fleetIngestion?.unsubscribeLifecycleEvents();
         if (stuckSweepTimer) stuckSweepTimer.stop();

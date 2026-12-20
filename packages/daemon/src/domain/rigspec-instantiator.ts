@@ -3746,7 +3746,6 @@ export class PodRigInstantiator {
       appliesOn: ["fresh_start", "restore"],
     });
 
-    if (this.deps.onboardingEnabledResolver?.() ?? true) {
     if (rigLayers.defaultOnboardingPack ?? this.deps.onboardingEnabledResolver?.() ?? true) {
       const assetsRoot = nodePath.resolve(import.meta.dirname, "../../assets");
       files.push(

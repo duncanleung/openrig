@@ -27,12 +27,6 @@ import type { ClaudeFragmentEntry, ProjectionPlan, ProjectionEntry } from "../do
 import { assessNativeResumeProbe, CLAUDE_PROCESS_ONLY_RESUME, claudeForkRejection, claudeResumeSignInEvidence, claudeResumeSignInMessage, claudeTrustPromptDrawing, claudeTrustPromptFocus, hasClaudeDrawnInput, noConversationFoundOwner, outputAfterStagedLaunch } from "../domain/native-resume-probe.js";
 import { resumeProbeEvidence } from "../domain/native-resume-probe-evidence.js";
 import { resolveReadinessTimeoutMs } from "../domain/readiness-timeout.js";
-import { subtreeNamesClaudeExecutable, claudeCommandSessionToken, listNativeProcesses, observeClaudeDelivery, observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, verifyClaudePaneProcess, verifyCodexPaneProcess, verifyPaneIdleShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
-import { isPerSeatRoleGuidance, mergeManagedBlock, perSeatRoleSkipWarning, DEFAULT_CLAUDE_MANAGED_BLOCK_FILE, type ClaudeManagedBlockFile } from "../domain/managed-blocks.js";
-import { claudeResumeLaunchEnv, claudeResumeLaunchPrefix } from "./claude-resume-launch.js";
-import { shellQuote } from "./shell-quote.js";
-import { validateClaudeActivityHookDelivery, claudeActivityRelayPath, CLAUDE_ACTIVITY_RELAY_RELATIVE_PATH, parseManagedClaudeNodeCommand, claudeCompactionBridgePath, CLAUDE_COMPACTION_BRIDGE_RELATIVE_PATH, deriveBridgeEvents, type ActivityRelayEvent } from "../domain/claude-activity-hooks.js";
-import { isFilesystemRoot } from "../domain/cwd-resolution.js";
 import { subtreeNamesClaudeExecutable, claudeCommandSessionToken, listNativeProcesses, listNativeProcessesOrThrow, observeClaudeDelivery, observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, verifyClaudePaneProcess, verifyCodexPaneProcess, verifyPaneIdleShell, nativeProcessEvidence, mergeNativeProcessEvidence, type NativeProcessEvidence, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
 import { isPerSeatRoleGuidance, perSeatRoleSkipWarning, DEFAULT_CLAUDE_MANAGED_BLOCK_FILE } from "../domain/managed-blocks.js";
 import { writeManagedGuidanceBlock, type ManagedBlockRecords } from "../domain/managed-block-records.js";
@@ -40,9 +34,9 @@ import { claudeResumeLaunchEnv, claudeResumeLaunchPrefix, commandEnvPrefix } fro
 import { shellQuote, shellWord } from "./shell-quote.js";
 import { resourceDirectoryPath, resourceIdFromDirectoryName } from "../domain/resource-directory-name.js";
 import { isGitMetadataPath } from "../domain/resource-file-path.js";
-import { validateClaudeActivityHookDelivery, claudeActivityRelayPath, managedClaudeNodeCommand } from "../domain/claude-activity-hooks.js";
+import { validateClaudeActivityHookDelivery, claudeActivityRelayPath, managedClaudeNodeCommand, claudeCompactionBridgePath, CLAUDE_COMPACTION_BRIDGE_RELATIVE_PATH, deriveBridgeEvents, parseManagedClaudeNodeCommand, type ActivityRelayEvent } from "../domain/claude-activity-hooks.js";
 import { durableNodeExecutable } from "../domain/durable-node-executable.js";
-import { isOwnedCollectorCommand, removeOwnedClaudeSettings, removeRepointedLegacyCollector, stripOwnedRelayHooks } from "../domain/claude-owned-settings.js";
+import { isOwnedCollectorCommand, removeOwnedClaudeSettings, removeRepointedLegacyCollector, stripOwnedRelayHooks, isOwnedRelayCommand } from "../domain/claude-owned-settings.js";
 import { type ClaudeJsonFragmentType } from "../domain/types.js";
 import { insideMissingFolder, isFilesystemRoot } from "../domain/cwd-resolution.js";
 import { claudeStrictTrustRoot } from "../domain/claude-git-trust-root.js";
@@ -231,7 +225,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     /** DI source of the canonical claude.json hooks manifest — the event vocabulary
      *  is derived (filtered to relay events) from it, not a parallel constant. */
     claudeHooksManifestPath?: string;
-    /** DI source of the compaction-restore-bridge.cjs asset (RIG-116). */
+    /** DI source of the compaction restore bridge asset (RIG-116). */
     compactionBridgePath?: string;
     /** P20 — record-at-apply hook (startup wires it to the projection manifest store).
      *  Absent → no-op (the manifest stays empty → discrimination safe-degrades to P17). */
@@ -1049,11 +1043,6 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
 
   // -- Private helpers --
 
-  /** A fresh in-place launch keeps the retiree's scrollback. Qualify a history-based ready result
-   * with the current frame, only for the exact launch that requested it. Unavailable observations
-   * retain the old admission (including its ambiguity); visible gates and conflicting identity do not. */
-  private async assessFreshInPlaceProbe(
-    binding: NodeBinding, paneCommand: string | null,
   private launchRecords(binding: NodeBinding): Map<string, ClaudeLaunch> {
     return binding.stagedClaudeFork ? this.stagedForkLaunches : this.autoLaunches;
   }
@@ -1116,9 +1105,6 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     return current;
   }
 
-  private async assessManagedProbe(binding: NodeBinding, paneCommand: string | null, paneContent: string, options?: ReadinessOptions) {
-    const input = { runtime: "claude-code", paneCommand, paneContent };
-    const probe = assessNativeResumeProbe(input);
   private async assessManagedProbe(binding: NodeBinding, paneCommand: string | null, paneContent: string, options?: ReadinessOptions & { requireCurrentLaunch?: boolean }, listProcesses = this.listProcesses) {
     const input = { runtime: "claude-code", paneCommand, paneContent };
     let probe = assessNativeResumeProbe(input);
@@ -1296,7 +1282,6 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     for (let attempt = 0; attempt < attempts; attempt++) {
       const paneCommand = await this.tmux.getPaneCommand(tmuxSession);
       const paneContent = (await this.tmux.capturePaneContent(tmuxSession, 40)) ?? "";
-      const probe = await this.assessManagedProbe(binding, paneCommand, paneContent);
       let probe = await this.assessManagedProbe(binding, paneCommand, paneContent);
       const report = probe.code === "no_conversation_found" ? notFoundOwner(paneContent) : undefined;
 
@@ -1416,7 +1401,6 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
 
     const finalCommand = await this.tmux.getPaneCommand(tmuxSession);
     const finalContent = (await this.tmux.capturePaneContent(tmuxSession, 40)) ?? "";
-    const finalProbe = await this.assessManagedProbe(binding, finalCommand, finalContent);
     let finalProbe = await this.assessManagedProbe(binding, finalCommand, finalContent);
     // The last read places a missing-conversation report as the loop does.
     const finalReport = finalProbe.code === "no_conversation_found" ? notFoundOwner(finalContent) : undefined;
@@ -1875,15 +1859,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   }
 
   private readJsonObject(path: string): Record<string, unknown> {
-    try {
-      if (!this.fs.exists(path)) return {};
-      const parsed = JSON.parse(this.fs.readFile(path));
-      return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
-        ? parsed as Record<string, unknown>
-        : {};
-    } catch {
-      return {};
-    }
+    try { return this.readJsonObjectStrict(path); } catch { return {}; }
   }
 
   private readJsonObjectStrict(path: string): Record<string, unknown> {
@@ -2072,14 +2048,10 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       };
     }
 
-    // Check whether the global ~/.claude/settings.json already carries an
-    // owned relay hook for every derived event. Claude Code merges hooks from all
-    // settings tiers, so a global entry + a project entry = the relay fires TWICE.
-    // When the global covers all relay events, skip the project-level copy+upsert
-    // and strip any existing project-level owned entries so the global takes effect
-    // cleanly. Mirrors the statusLine dedup in provisionContextCollector — no
-    // cwd===home carve-out because settings.json and settings.local.json are
-    // distinct tiers regardless of sharing the same .claude/ directory.
+    // Check whether the global ~/.claude/settings.json already carries owned relay hooks for
+    // every derived event. When it does, skip adding project-level entries — the global fires
+    // for all projects and a duplicate doubles the POST. Strip any project-level entries so
+    // the global takes effect cleanly (mirrors the statusLine dedup in provisionContextCollector).
     const globalCoversRelay = deliverable && this.globalSettingsCoversRelayEvents(derivedEvents, cwd);
 
     const settingsExisted = this.fs.exists(settingsPath);
@@ -2100,16 +2072,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
 
     // 2. Deliverable enable: copy the relay asset + upsert the owned entry for each
     //    PREVALIDATED relay event (derived from the canonical manifest above).
-    //    SKIP when the global settings already cover every relay event — the global
-    //    hook fires for all projects and a project-level duplicate doubles the POST.
+    //    SKIP when the global settings already cover every relay event.
     if (deliverable && !globalCoversRelay) {
-      this.fs.mkdirp(nodePath.dirname(relayDest));
-      // Sibling seats share this relay. Do not truncate identical bytes while a hook reads it.
-      if (!this.fs.exists(relayDest) || this.fs.readFile(relayDest) !== this.fs.readFile(this.activityRelayPath!)) {
-        this.fs.copyFile(this.activityRelayPath!, relayDest);
-      }
-      this.preserveMode(this.activityRelayPath!, relayDest);
-    if (deliverable) {
       this.stageActivityRelay(relayDest);
       for (const { event, timeout } of derivedEvents) {
         const groups = Array.isArray(hooks[event]) ? (hooks[event] as unknown[]) : [];
@@ -2132,17 +2096,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   }
 
   /**
-   * Check whether the global ~/.claude/settings.json already carries an
-   * owned relay hook for every derived relay event. When it does, a project-level
-   * copy is redundant (Claude Code merges hooks from all tiers) and fragile
-   * (the project copy can be deleted while the global persists).
-   */
-  /**
    * The global Claude settings.json that Claude reads: `$CLAUDE_CONFIG_DIR/settings.json` when the
-   * daemon selects a config directory, else `~/.claude/settings.json`. The daemon's own
-   * CLAUDE_CONFIG_DIR is the selection ClaudeManagedLaunch uses (startup.ts), and a relative value
-   * resolves against the seat's cwd, as in ClaudeManagedLaunch.configPaths. Returns undefined when
-   * neither a config directory nor a home directory is known.
+   * daemon selects a config directory, else `~/.claude/settings.json`. Returns undefined when neither
+   * a config directory nor a home directory is known.
    */
   private globalClaudeSettingsPath(cwd?: string): string | undefined {
     const configDir = typeof process !== "undefined" ? process.env["CLAUDE_CONFIG_DIR"] : undefined;
@@ -2176,15 +2132,6 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
    *
    * Direct registration bypasses the plugin loader (shared:openrig-core not in
    * installed_plugins.json). Remove these entries when the plugin loader is fixed.
-   *
-   * PreCompact (the marker WRITER) is deliberately not registered here. It stays in the plugin
-   * manifest (pinned by openrig-core-plugin.test.ts) and in the operator's settings.json; if the
-   * plugin loader is fixed while settings.json still registers it, the writer fires twice. Drop
-   * one of the two at that point.
-   *
-   * Only the non-managed events are touched; managed compaction does not use this bridge.
-   * Enable only deletes nothing when the source or manifest is unavailable (existing entries
-   * are preserved). Ownership is the managed node command shape for the bridge path (see isOwnedBridgeCommand).
    */
   private reconcileClaudeCompactionBridgeHooks(cwd: string, enabled: boolean): void {
     const bridgeDest = claudeCompactionBridgePath(this.stateDir ?? undefined);
@@ -2256,47 +2203,12 @@ interface ActivityHookOutcome {
   folderMissing?: boolean;
 }
 
-// OpenRig-owned relay path suffix. Ownership is the generated Node command whose single
-// argument ends with this path — a changed prefix still matches (replace, not duplicate); a
-// user command that merely contains the path (echo, or node with extra args) does NOT.
-const LEGACY_OWNED_RELAY_SUFFIX = "/.openrig/hooks/scripts/activity-relay.cjs";
-
-function managedClaudeNodeCommand(executable: string, ...args: string[]): string {
-  const quotedArgs = args.map(shellQuote).join(" ");
-  const pinned = `${shellQuote(executable)} ${quotedArgs}`;
-  // Keep legacy PATH resolution if this runtime's name is outside our ownership grammar.
-  return parseManagedClaudeNodeCommand(pinned) ? pinned : `node ${quotedArgs}`;
+function hashContent(content: string | Buffer): string {
+  return createHash("sha256").update(content).digest("hex");
 }
 
 function hookCommand(hook: unknown): string | undefined {
   return isPlainObject(hook) && typeof hook["command"] === "string" ? (hook["command"] as string) : undefined;
-}
-
-// OpenRig-owned collectors use canonical POSIX-quoted paths. Recognise older unquoted
-// three/four-token commands too, but preserve commands composed with shell operators or
-// extra arguments. Old unquoted paths containing spaces cannot be identified unambiguously.
-const OWNED_COLLECTOR_SUFFIX = nodePath.sep + nodePath.join(".openrig", "context-collector.cjs");
-
-function isOwnedCollectorCommand(cmd: string): boolean {
-  if (/[\r\n]/.test(cmd)) return false;
-  const parsed = parseManagedClaudeNodeCommand(cmd);
-  if (parsed && (parsed.args.length === 2 || parsed.args.length === 3)) {
-    return parsed.args[0]!.endsWith(OWNED_COLLECTOR_SUFFIX);
-  }
-  const tokens = cmd.trim().split(/\s+/);
-  if ((tokens.length !== 3 && tokens.length !== 4) || tokens[0] !== "node") return false;
-  if (tokens.some((token) => /[;&|<>`$()'"\\]/.test(token))) return false;
-  return tokens[1]!.endsWith(OWNED_COLLECTOR_SUFFIX);
-}
-
-function isOwnedRelayCommand(cmd: string | undefined): boolean {
-  if (!cmd) return false;
-  const parsed = parseManagedClaudeNodeCommand(cmd);
-  if (!parsed || parsed.args.length !== 1) return false;
-  const relay = parsed.args[0]!;
-  return relay.endsWith("/plugins/openrig-core/hooks/scripts/activity-relay.cjs")
-    || relay.endsWith(LEGACY_OWNED_RELAY_SUFFIX)
-    || relay.endsWith(`/${CLAUDE_ACTIVITY_RELAY_RELATIVE_PATH}`);
 }
 
 function isOwnedBridgeCommand(cmd: string | undefined): boolean {
@@ -2304,11 +2216,6 @@ function isOwnedBridgeCommand(cmd: string | undefined): boolean {
   const parsed = parseManagedClaudeNodeCommand(cmd);
   if (!parsed || parsed.args.length !== 1) return false;
   return parsed.args[0]!.endsWith(`/${CLAUDE_COMPACTION_BRIDGE_RELATIVE_PATH}`);
-}
-
-function hashContent(content: string): string {
-function hashContent(content: string | Buffer): string {
-  return createHash("sha256").update(content).digest("hex");
 }
 
 function claudeFragmentTarget(cwd: string, type: ClaudeJsonFragmentType): string {

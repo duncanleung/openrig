@@ -56,6 +56,8 @@ export interface ResolvedNodeConfig {
   mechanic: string | undefined;
   /** #2940: the seat is relaunched when it falls (most-specific-wins; absent everywhere = false). */
   keepAlive: boolean;
+  /** Per-seat compaction prepare threshold override in tokens. Absent = daemon default. */
+  compactionThresholdTokens: number | undefined;
   lifecycle: LifecycleDefaults | undefined;
   selectedResources: ResolvedResources;
   startup: StartupBlock;
@@ -443,6 +445,7 @@ export function resolveNodeConfig(ctx: ResolutionContext): ResolutionResult {
       compactionStrategy: compactionResult.strategy,
       mechanic: mechanicResult.mechanic,
       keepAlive: resolveKeepAlive(spec, profile, member),
+      compactionThresholdTokens: member.compactionThresholdTokens,
       lifecycle,
       selectedResources: selectedResult!,
       startup,

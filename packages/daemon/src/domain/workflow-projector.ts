@@ -1514,17 +1514,6 @@ export class WorkflowProjector {
     const createdPackets: ProjectedSuccessor[] = [];
     this.eventBus.withNotifyEnvelope((register) => {
       const addEvent = (event: PersistedEvent): void => { emitted.push(event); register(event); };
-      const ownerPlans = nextSteps.map((step) => {
-        const gate = step.gate
-          ? compileGate(spec, step, (session) => this.nodeRuntimeOf(session), roleResolutionContext(this.db, instance.boundRig))
-          : null;
-        if (gate) checkGateEvidence(gate.evidenceRef, this.workspaceRoot?.(), { stepId: step.id });
-        const owner = gate?.destinationSession ?? resolveDefaultOwner(spec, step, (session) => this.nodeRuntimeOf(session), roleResolutionContext(this.db, instance.boundRig));
-        if (!owner) {
-          throw new WorkflowProjectorError("next_owner_unresolved", `cannot resolve next owner for dependency step "${step.id}"`, { instanceId: instance.instanceId, stepId: step.id });
-        }
-        return { step, gate, owner, packetId: newQitemId() };
-      });
       const ownerPlans = this.planSuccessors(instance, spec, nextSteps, input.nextOwnerSession);
 
       if (!alreadyClosed) {
@@ -1635,6 +1624,11 @@ export class WorkflowProjector {
           instanceId: instance.instanceId,
           packetId: created.qitemId,
           stepId: plan.step.id,
+          branchDrive: packetBinding.branchDrive + (ownerPlans.length > 1 ? 1 : 0),
+          hopCount: packetBinding.hopCount + 1,
+          hopsBaseline: packetBinding.hopsBaseline,
+        });
+      }
       createdPackets.push(...this.createSuccessors({
         instance, spec, plans: ownerPlans, actorSession: input.actorSession,
         identityProvenance: input.identityProvenance ?? null, writerRuntime: input.writerRuntime, chainOfRecord: [input.currentPacketId], addEvent,

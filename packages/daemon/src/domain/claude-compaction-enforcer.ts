@@ -2470,10 +2470,16 @@ export class ClaudeCompactionEnforcer {
     } catch (err) {
       console.warn(`[compaction-enforcer] onCompactSent failed for ${input.sessionName}: ${err instanceof Error ? err.message : err}`);
     }
-    this.lastAutoCompactAt.set(input.sessionName, this.now());
-    this.triggeredAboveThreshold.add(input.sessionName);
-    this.pendingPostCompactRestore.set(input.sessionName, "turn_boundary");
-    this.pendingStageGeneration.set(input.sessionName, attempt.occupantGeneration);
+    this.stampRestoreRequestSent(input.sessionName);
+    this.owePostCompactRestore(input.sessionName, attempt, carry);
+    this.persist(input.sessionName, attempt.attemptId, { phase: "turn_boundary", restoreCarry: carry, operatorInitiated });
+    // #3389: the write was accepted, which says nothing about the seat having compacted: Claude Code holds a /compact
+    // behind the turn it is running. The first step waits for the seat's own report of its compaction.
+    if (this.compactSignalSince && attempt.compactWriteAt !== undefined) {
+      this.lateCompactSignal.delete(input.sessionName);
+      this.awaitingCompactSignal.set(input.sessionName,
+        { attemptId: attempt.attemptId, writeAt: attempt.compactWriteAt, generation: attempt.occupantGeneration });
+    }
     return { ok: true };
   }
 
@@ -2492,21 +2498,6 @@ export class ClaudeCompactionEnforcer {
       fs.writeFileSync(tmp, `${JSON.stringify(marker, null, 2)}\n`, "utf8");
       fs.renameSync(tmp, file);
     } catch { /* marker absent or unreadable: nothing to stamp */ }
-  }
-
-  /** The map the restore request names. With --skip-map: a map the seat completed at the attempt path
-   *  anyway, or a plain statement that none was required. Nothing publishes the .tmp under --skip-map, so
-   *  the final path is checked first, then the .tmp, and whichever ends with the marker is named. */
-    this.owePostCompactRestore(input.sessionName, attempt, carry);
-    this.persist(input.sessionName, attempt.attemptId, { phase: "turn_boundary", restoreCarry: carry, operatorInitiated });
-    // #3389: the write was accepted, which says nothing about the seat having compacted: Claude Code holds a /compact
-    // behind the turn it is running. The first step waits for the seat's own report of its compaction.
-    if (this.compactSignalSince && attempt.compactWriteAt !== undefined) {
-      this.lateCompactSignal.delete(input.sessionName);
-      this.awaitingCompactSignal.set(input.sessionName,
-        { attemptId: attempt.attemptId, writeAt: attempt.compactWriteAt, generation: attempt.occupantGeneration });
-    }
-    return { ok: true };
   }
 
   /** #3389: does the first post-compaction step still wait for the seat's report of its compaction? Releases it when the

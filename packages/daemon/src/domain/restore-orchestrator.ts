@@ -3474,7 +3474,7 @@ export class RestoreOrchestrator {
                   model: node.model ?? undefined,
                 };
                 const freshPlan: import("./projection-planner.js").ProjectionPlan = {
-                  runtime: startupCtx.runtime,
+                  runtime: startupCtx?.runtime ?? node.runtime ?? "claude-code",
                   cwd: node.cwd ?? ".",
                   entries: [],
                   startup: { files: [], actions: [] },

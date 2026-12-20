@@ -6,7 +6,6 @@ import { applyStartupTextOverrides } from "./seat-startup-text.js";
 import { nonInterruptiveNotice } from "../adapters/non-interruptive.js";
 import { createHash, randomUUID } from "node:crypto";
 import { planModelAliasNotice } from "../adapters/yolo-mode.js";
-import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { SessionRegistry } from "./session-registry.js";
 import type { EventBus } from "./event-bus.js";
@@ -1307,19 +1306,15 @@ export class StartupOrchestrator {
     }
     let standaloneChallenge: typeof challenge = null;
     if (continuityOutcome === "fresh" && identityAction) {
-      const initialPrompt = await this.deliverInitialSessionPrompt(deliveryInput, identityAction, postLaunchFiles, deliveryHintOf, challenge?.promptBlock ?? null, input.includeDurableObligations);
       const initialPrompt = input.firstInputPassed && launchPrompt
         ? { ok: true as const, remainingFiles: launchPrompt.remainingFiles }
-        : await this.deliverInitialSessionPrompt(deliveryInput, identityAction, postLaunchFiles, challenge?.promptBlock ?? null, input.includeDurableObligations);
+        : await this.deliverInitialSessionPrompt(deliveryInput, identityAction, postLaunchFiles, deliveryHintOf, challenge?.promptBlock ?? null, input.includeDurableObligations);
       if (!initialPrompt.ok) {
         errors.push(initialPrompt.error);
         return this.fail(deliveryInput, "failed", errors, undefined, false, undefined, false, "initial_prompt", true);
       }
       postLaunchFiles = initialPrompt.remainingFiles;
-      if (initialPrompt.bundledFile) recordDelivered(initialPrompt.bundledFile, "post_launch");
-      if (challenge) await this.sendProofInstruction(deliveryInput);
-    } else if (challenge) {
-      challengeOnlyPrompt = challenge.promptBlock;
+      if ("bundledFile" in initialPrompt && initialPrompt.bundledFile) recordDelivered(initialPrompt.bundledFile, "post_launch");
       if (challenge) await this.sendProofInstruction(deliveryInput, challenge.challengeId);
     } else if (challenge && !guestInputPassed) {
       standaloneChallenge = challenge;
@@ -1915,7 +1910,6 @@ export class StartupOrchestrator {
       prompt = `${prompt}\n\n${challengeBlock}`;
     }
 
-    const { prompt, remainingFiles } = this.composeInitialSessionPrompt(input, identityAction, postLaunchFiles, challengeBlock, includeDurableObligations);
     const sendError = await this.sendInteractiveText(input, prompt, "initial_identity");
     if (sendError) {
       return { ok: false, error: `Initial session identity prompt failed: ${sendError.error}` };
@@ -2403,6 +2397,8 @@ function classifyDeliveredSurface(path: string, hint: string): string {
     if (pattern.test(path)) return surface;
   }
   return "other";
+}
+
 /** A classic launch's recorded `claude` lookup (seat-launch-environment's `claudeLookupFile`): a file's path, or the kind of
  *  shell-only command it found. Unreadable, empty or `none`: null, and the launch's record falls back to its own lookup. */
 export function readClassicLookup(file: string): { kind: "path"; path: string } | { kind: "alias" | "function" } | null {

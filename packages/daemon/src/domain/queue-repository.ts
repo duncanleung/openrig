@@ -126,8 +126,6 @@ import {
   type QueueGuardBlockerLookup,
   type QueueGuardVocab,
 } from "./queue-update-guards.js";
-import { parseReplyToChoice, formatReplyToChoice, describeReplyToFallback, REPLY_TO_CHOICE_ACTOR, type ReplyToChoice } from "./reply-to-choice.js";
-import { classifyDestination, type DestinationClass } from "./gateway/destination-resolver.js";
 import { isEpisodeRelay, isIssuedConversationAddress, RELAY_CLAIMED_PREFIX, RELAY_FOR_PREFIX, RELAY_KEY_PREFIX, RELAY_TAG, splitRoute } from "./return-route.js";
 import { isSelfRoutedAddress } from "./issued-conversation-address.js";
 import { nativeAskPastWindow, nativePermissionHook, nativeWindowEndedNote, plainYesOrNo, runnerPermissionOrigin, stagedSuccessorGeneration } from "./runner-permissions.js";
@@ -157,7 +155,6 @@ import {
   type ParkWakeStatus,
 } from "./queue-wake-repository.js";
 import type { AdvisorRequest, ValidationGateResult } from "./validation-gate-enforcer.js";
-import { WatchdogJobsRepository } from "./watchdog-jobs-repository.js";
 import { AUTO_REGISTERED_POLICIES, WatchdogJobsRepository, isGeneratedContinuityWatch, type WatchdogJob } from "./watchdog-jobs-repository.js";
 import { nextDueAt as nextJobDueAt } from "./watchdog-due.js";
 import { isNode, parse as parseYaml, parseDocument, visit, type Document, type Node as YamlNode, type YAMLMap } from "yaml";
@@ -4191,15 +4188,21 @@ export class QueueRepository {
     parkWarning?: { code: "qitem_park_not_confirmed"; message: string };
   }> {
     try {
-      return await this.createCore(input);
+      return await this.createCore(input, verifyBeforeCreate, onCreateOutcome);
     } finally {
       await this.flushGateRequests();
     }
   }
 
-  private async createCore(input: QueueCreateInput): Promise<QueueItem & {
+  private async createCore(
+    input: QueueCreateInput & QueueCreateParkInput,
+    verifyBeforeCreate?: () => void | "retry-scrubbed-local",
+    onCreateOutcome?: (created: boolean) => void,
+  ): Promise<QueueItem & {
     /** Response-only: the retry's changed body was not written. Never stored on the row. */
     createWarning?: { code: "qitem_body_not_saved"; message: string };
+    /** Response-only: an absorbed create cannot prove that the stored park matches this retry. */
+    parkWarning?: { code: "qitem_park_not_confirmed"; message: string };
   }> {
     // FOUNDER ROOT INVARIANT (2026-08-27, supersedes 51-09 incr 4 / ruling cb19867f Q2):
     // a LOCAL write stores the bare transport identity — no self-host suffix inside one
@@ -5043,7 +5046,6 @@ export class QueueRepository {
       : source.tags
         ? source.tags.filter((t) => t !== "work:mechanical")
         : null;
-    const tags = rawTags ? JSON.stringify(rawTags) : null;
     const handedTags = withHumanAlertTag(input.tags ?? source.tags, input.humanAlert);
     const tags = handedTags ? JSON.stringify(handedTags) : null;
     const chain = JSON.stringify([...(source.chainOfRecord ?? []), source.qitemId]);
@@ -5260,7 +5262,6 @@ export class QueueRepository {
       : source.tags
         ? source.tags.filter((t) => t !== "work:mechanical")
         : null;
-    const tags = rawTagsHAC ? JSON.stringify(rawTagsHAC) : null;
     const handedTags = withHumanAlertTag(input.tags ?? source.tags, input.humanAlert);
     const tags = handedTags ? JSON.stringify(handedTags) : null;
     const chain = JSON.stringify([...(source.chainOfRecord ?? []), source.qitemId]);
@@ -6293,40 +6294,12 @@ export class QueueRepository {
             closureReason: input.closureReason,
             closureTarget: input.closureTarget,
           });
-      if (input.state === undefined && !hasNote && !hasValidSummary && !hasReestimate) {
-        throw new QueueRepositoryError(
-          "state_or_note_required",
-          "queue update requires --state, a non-empty --note, or a non-empty --summary; nothing was written",
-        );
-      }
-      const disallowed = input.reopen === true
-        || input.closureReason != null
-        || input.closureTarget != null
-        || input.handedOffTo != null
-        || input.blockedOn != null
-        || input.wakeWatchdogId != null
-        || input.wakeAfterSeconds != null
-        || input.wakeMaxSeconds != null
-        || input.wakeProgressEvidence != null
-        || input.wakeMessage != null
-        || input.evidenceRef != null
-        || (input.state !== undefined && input.summary != null)
-        || (input.summary != null && !hasValidSummary);
-      if (disallowed) {
-        // Keep the terminal-park correction visible even when the row is already done.
-        if (input.state === "done" && input.closureReason === "blocked_on") {
-    const validation = validateClosure({
-      state: input.state,
-      closureReason: input.closureReason,
-      closureTarget: input.closureTarget,
-    });
           if (!validation.ok) {
             throw new QueueRepositoryError(validation.code, validation.message, {
-              validReasons: validation.validReasons,
+              validReasons: "validReasons" in validation ? validation.validReasons : undefined,
             });
           }
         }
-        throw new QueueRepositoryError(appendGuard.code, appendGuard.message, appendGuard.meta);
         // A second answer to a team's question in the person's conversation (the conversation's close after an answer in
         // Studio, or a repeat): say where and when the first was given, and write nothing.
         const answered = input.state === "done" ? this.alreadyAnsweredText(qitem) : null;
@@ -6336,10 +6309,7 @@ export class QueueRepository {
             `${answered} Nothing was written; ${qitem.sourceSession} already has that answer, so don't ask the person again.`,
             { answeredIn: first.place, answeredBy: first.by, answeredAt: first.at });
         }
-        throw new QueueRepositoryError(
-          "note_append_fields_not_admitted",
-          "a state-preserving note append accepts only --note (and an optional same --state); state-write fields were supplied, so nothing was written",
-        );
+        throw new QueueRepositoryError(appendGuard.code, appendGuard.message, appendGuard.meta);
       }
 
       if (hasValidSummary) {
@@ -6456,15 +6426,6 @@ export class QueueRepository {
     const infoParkGuard = guardInformationalPark(input, qitem, effectiveBlockedOn, (id) => this.getById(id));
     if (infoParkGuard) throw new QueueRepositoryError(infoParkGuard.code, infoParkGuard.message, infoParkGuard.meta);
 
-    const isHumanPark = input.state === "blocked" && isHumanSeatSession(effectiveBlockedOn);
-    // A done close can also store the artifact the work produced, so the finished row carries its link.
-    const isDoneClose = input.state === "done";
-
-    const fieldGuard = guardFieldAdmission(input, isHumanPark, isDoneClose);
-    if (fieldGuard) throw new QueueRepositoryError(fieldGuard.code, fieldGuard.message, fieldGuard.meta);
-
-    const blockerGuard = guardBlocker(input, isHumanPark, effectiveBlockedOn, (id) => this.getById(id), vocab);
-    if (blockerGuard) throw new QueueRepositoryError(blockerGuard.code, blockerGuard.message, blockerGuard.meta);
     if (input.state === "blocked" && effectiveBlockedOn && this.getById(effectiveBlockedOn)?.humanIntent === "update") {
       throw new QueueRepositoryError("invalid_human_notification", "An informational update is not an approval dependency. Create a separate decision request if a human decision is needed.");
     }
@@ -6475,6 +6436,14 @@ export class QueueRepository {
     // summary and evidence it names, or the row's own where it names a blank one. validateHumanPark still requires them
     // only for the legacy human-seat form.
     const isHumanPark = input.state === "blocked" && !!effectiveBlockedOn && this.isPersonAddress(effectiveBlockedOn);
+    // A done close can also store the artifact the work produced, so the finished row carries its link.
+    const isDoneClose = input.state === "done";
+
+    const fieldGuard = guardFieldAdmission(input, isHumanPark, isDoneClose);
+    if (fieldGuard) throw new QueueRepositoryError(fieldGuard.code, fieldGuard.message, fieldGuard.meta);
+
+    const blockerGuard = guardBlocker(input, isHumanPark, effectiveBlockedOn, (id) => this.getById(id), vocab);
+    if (blockerGuard) throw new QueueRepositoryError(blockerGuard.code, blockerGuard.message, blockerGuard.meta);
     // OPR.0.5.1 slice-51-06 D2 refused the whole transition when summary/evidence_ref came with a state it
     // didn't store them for, so finished work could stay pending over optional metadata. A state change now
     // stores them (below), except a blank value; the route reports what wasn't stored.
@@ -7370,6 +7339,7 @@ export class QueueRepository {
           this.runtimeFallbackSwapBackTrigger({ nodeId: id, poolKey });
         }
       }
+    }
     for (const event of events) {
       if (!this.eventBus.registerPersistedWithinActiveEnvelope(event)) this.eventBus.notifySubscribers(event);
     }

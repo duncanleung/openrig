@@ -1703,6 +1703,9 @@ export interface RigSpecPodMember {
    *  seat before each dispatch to shed previous-task context. "elephant" (default) =
    *  no pre-dispatch compaction; the seat retains cross-task continuity. */
   contextLifecycle?: "elephant" | "goldfish";
+  /** #2829 slice 1 — opt-in queue-driven cold start: queued work targeting this
+   * dormant seat of a running rig launches just this seat's runner. Default off. */
+  coldStart?: boolean;
 }
 
 /** RIG-43 — per-member fallback declaration in rig spec. */

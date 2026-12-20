@@ -607,7 +607,6 @@ export class WatchdogPolicyEngine {
     const parsed = this.parseSpec(job.specYaml);
     const isContextUsageThreshold = job.policy === "context-usage-threshold";
     const target = watchdogJobTarget(job, parsed.target);
-    const occupantGeneration = (isContextUsageThreshold || job.policy === "turn-anomaly")
     const targetDeferred = this.deferredJobResult(job, target.session);
     if (targetDeferred) return targetDeferred;
     const occupantGeneration = isContextUsageThreshold
