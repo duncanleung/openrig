@@ -1866,9 +1866,12 @@ export class SeatHandoverService {
     // RIG-43: target runtime after a cross-runtime swap; falls back to node.runtime when absent.
     effectiveRuntime?: string | null;
   }): boolean {
-    const runtime = input.effectiveRuntime ?? input.node.runtime;
     // Only what `--recover` can adopt is recorded (and offered): a Claude successor whose launch named its session id.
-    if (!input.occupantGeneration || runtime !== "claude-code" || !input.launchToken?.token) return false;
+    // RIG-43: a cross-runtime swap's node.runtime is the pre-swap runtime; recover() checks node.runtime === "claude-code",
+    // so recording with effectiveRuntime would create an attempt recover() rejects as recover_runtime_unsupported.
+    // Skip recording for cross-runtime swaps — they cannot be recovered.
+    if (!input.occupantGeneration || input.node.runtime !== "claude-code" || !input.launchToken?.token) return false;
+    const runtime = input.node.runtime;
     try {
       recordFailedHandoverAttempt(this.db, {
         nodeId: input.node.id, canonicalSession: input.latestSession.session_name, pane: input.pane, runtime,
@@ -2135,7 +2138,8 @@ export class SeatHandoverService {
     // Best-effort: the handover has committed, so a failed write is a warning.
     let sessionEnvWarning: string | undefined;
     if (input.occupantGeneration && input.node.runtime) {
-      const written = await this.tmuxAdapter.setRuntimeSwitchEnvironment?.(discovered.tmuxSession, input.node.runtime, input.occupantGeneration)
+      // RIG-43: use the post-swap runtime (targetRuntime when set) so the session env reflects the committed runtime.
+      const written = await this.tmuxAdapter.setRuntimeSwitchEnvironment?.(discovered.tmuxSession, input.targetRuntime ?? input.node.runtime, input.occupantGeneration)
         .catch((error: unknown) => ({ ok: false as const, message: error instanceof Error ? error.message : String(error) }));
       if (written && !written.ok) sessionEnvWarning = `The seat's session environment still names the previous occupant (${written.message}), so a later pane or relaunch in ${discovered.tmuxSession} may start as it.`;
     }
