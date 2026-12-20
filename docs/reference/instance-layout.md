@@ -58,6 +58,21 @@ The removed `context.packs_root`, `context.packsRoot`, and
 `context.root`; they are not compatibility aliases. Bundle installation and
 `rig context add` both resolve the same configured landing root.
 
+Since 0.7.28 the CLI reads `config.json` each time it sends the daemon a
+request, so a removed spelling in `config.json` or the environment, or a
+`config.json` that isn't valid JSON, makes a command fail at that request, even
+while the daemon is running:
+
+- `Config file contains removed key "context.packs_root" (context.packsRoot); replace it with "context.root" (context.root).`
+  In `config.json`, change the `packsRoot` key inside `context` to `root`. Edit
+  the file yourself: `rig config set` reads it first, so it refuses too.
+- `OPENRIG_CONTEXT_PACKS_ROOT was removed; use OPENRIG_CONTEXT_ROOT (config key context.root).`
+  Rename the variable to `OPENRIG_CONTEXT_ROOT` where it's set. `rig config reset`
+  deletes `config.json` but doesn't unset an environment variable.
+- `Config file at <path> is malformed. Fix the JSON or reset with: rig config reset`,
+  with the file's path. Fix the JSON by hand, or run `rig config reset`, which
+  deletes the file so every setting in it returns to its default.
+
 ## System World
 
 The System World is the instance-wide baseline selected before topology/role
@@ -109,6 +124,21 @@ runtime reads for compatibility. Treat the two-home state as an explicit
 limitation: use the live spec-library commands to determine where a spec is
 served from, and do not infer convergence merely because the canonical
 directory exists.
+
+The spec library scans the built-in specs, `$OPENRIG_HOME/specs` and, when
+present, that legacy library. At any depth below them it skips directories
+named `.git`, `.worktrees`, `node_modules`, `dist`, `build`, `.turbo` and
+`.next`, which usually hold build output or dependencies (`SKIP_DIRS` in
+`packages/daemon/src/domain/spec-library-service.ts`). A spec inside one of
+them, such as `specs/build/rig.yaml`, isn't listed, and nothing reports that it
+was skipped. To list it, rename its directory and run `rig specs sync`.
+`rig specs add <directory>` copies a directory under its own name, so adding a
+directory named `build` doesn't help. `rig up <path-to-rig.yaml>` still launches
+a spec by its path, without the library.
+`rig specs add` records the path it copied from in
+`$OPENRIG_HOME/specs/.openrig-spec-sources.json`. `rig specs refresh <name>`
+copies from that path again, or from `--from <path>`, and replaces the library
+copy. A spec added before this record existed needs `--from` once.
 
 Config updates publish a complete replacement file atomically where directory
 permissions and the filesystem allow it. On POSIX systems, replacement preserves

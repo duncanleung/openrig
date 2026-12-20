@@ -2,6 +2,7 @@ import nodePath from "node:path";
 
 export type AppliedLaunchAxis = "permission" | "sandbox" | "resource_trust" | "not_applicable";
 export type AppliedLaunchState = "observed" | "unknown";
+export type CodexObservedApprovalPolicy = "untrusted" | "on-request" | "never";
 
 export interface AppliedLaunchObservation {
   runtime: string;
@@ -10,9 +11,12 @@ export interface AppliedLaunchObservation {
   value: string | null;
   reason?: string;
   /** Emitted Codex approval argument; null/absent does not infer a native default. */
-  approvalPolicy?: "never" | null;
+  approvalPolicy?: CodexObservedApprovalPolicy | null;
   /** Codex: true when the launch added --no-daemon, false when the probe found no such option; absent when not probed. */
   daemonOptOut?: boolean;
+  /** Claude: the autoMode block this launch sent in --settings; null when it sent none, absent when not recorded. */
+  claudeAutoMode?: import("./claude-auto-mode.js").AppliedClaudeAutoMode;
+  statusLineDecision?: import("./types.js").StatusLineDecision;
 }
 
 export type TransportState = "healthy" | "connect" | "timeout" | "response";
@@ -61,13 +65,26 @@ export interface PermissionDriftFs {
 }
 
 export function parseClaudePermissionModes(help: string): string[] | null {
-  const start = help.indexOf("--permission-mode <mode>");
+  const lines = help.split(/\r?\n/);
+  const start = lines.findIndex(line => /^[ \t]*(?:-[A-Za-z0-9],[ \t]*)?--permission-mode[ \t]+<mode>(?=[ \t]|$)/.test(line));
   if (start < 0) return null;
-  const block = help.slice(start, start + 600);
-  const choices = block.match(/choices:\s*([^)]+)\)/)?.[1];
+  const option = lines[start]!;
+  const indent = option.search(/\S/);
+  const block = [option];
+  for (let i = start + 1; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (line.search(/\S/) <= indent || /^[ \t]*--?[A-Za-z0-9]/.test(line)) break;
+    block.push(line);
+  }
+  const choices = block.join("\n").match(/\bchoices:\s*([^)]+)\)/)?.[1];
   if (!choices) return null;
-  const values = [...choices.matchAll(/"([^"]+)"/g)].map((match) => match[1]!);
-  return values.length > 0 ? values : null;
+  const values: string[] = [];
+  for (const entry of choices.replace(/,\s*default:\s*"[^"\r\n]*"\s*$/, "").split(",")) {
+    const value = /^"([^"\r\n]+)"$/.exec(entry.trim())?.[1];
+    if (!value) return null;
+    values.push(value);
+  }
+  return values;
 }
 
 export function observeClaudePermission(flag: string): AppliedLaunchObservation {
@@ -79,6 +96,9 @@ export function observeClaudePermission(flag: string): AppliedLaunchObservation 
   if (flag.trim() === "--dangerously-skip-permissions") {
     return { runtime: "claude-code", axis: "permission", state: "observed", value: "bypassPermissions", reason: "emitted_launch_arguments" };
   }
+  // No flag is a seat on Claude's own mode (claudePostureFlag): the launch chose nothing, so the mode Claude started in
+  // is known only from the seat itself (its hooks' permission_mode).
+  if (flag.trim() === "") return { runtime: "claude-code", axis: "permission", state: "unknown", value: null, reason: "claude_own_mode" };
   return { runtime: "claude-code", axis: "permission", state: "unknown", value: null, reason: "unrecognized_launch_argument" };
 }
 
@@ -118,7 +138,7 @@ function runtimeCommand(runtime: string): string | null {
   if (runtime === "claude-code") return "claude";
   if (runtime === "codex") return "codex";
   if (runtime === "pi") return "pi";
-  if (runtime === "omp") return "omp";
+  if (runtime === "omp" || runtime === "omp-tui") return "omp";
   return null;
 }
 
@@ -240,7 +260,7 @@ function inspectLaunchBoundRuntime(
   runtime: string,
   applied: AppliedLaunchObservation | null,
 ): RuntimeEnforcementDiagnostic {
-  const axis: AppliedLaunchAxis = runtime === "codex" ? "sandbox" : runtime === "pi" ? "resource_trust" : runtime === "omp" ? "permission" : "not_applicable";
+  const axis: AppliedLaunchAxis = runtime === "codex" ? "sandbox" : runtime === "pi" ? "resource_trust" : runtime === "omp" || runtime === "omp-tui" ? "permission" : "not_applicable";
   if (!applied || applied.runtime !== runtime || applied.axis !== axis || applied.state !== "observed" || !applied.value) {
     return unknownEnforcement(axis, null, null, applied?.reason ?? "applied_launch_unknown");
   }
@@ -267,7 +287,8 @@ export function diagnoseRuntimePosture(input: {
   const launchArguments = applied?.state === "observed" && applied.runtime === input.runtime
     && (input.runtime === "claude-code" || input.runtime === "codex");
   const enforcement = launchArguments
-    ? unknownEnforcement(applied.axis, applied.value, null, "native_permission_effect_unverified")
+    ? unknownEnforcement(applied.axis, applied.value, null,
+      applied.runtime === "codex" && applied.reason?.startsWith("policy not verified:") ? applied.reason : "native_permission_effect_unverified")
     : input.runtime === "claude-code"
     ? inspectClaude(input.cwd, input.applied, input.fs)
     : inspectLaunchBoundRuntime(input.runtime, input.applied);

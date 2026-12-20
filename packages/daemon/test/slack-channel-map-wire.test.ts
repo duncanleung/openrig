@@ -6,8 +6,6 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { makeQueuePorts } from "../src/domain/gateway/slack/queue-access.js";
@@ -18,6 +16,7 @@ import { resolveSlackHandle } from "../src/domain/gateway/human-registry.js";
 import { ThreadSeatMap, parsePostedStamp } from "../src/domain/gateway/slack/thread-seat-map.js";
 import { SeenStore } from "../src/domain/gateway/slack/state-store.js";
 import type { ChannelMapEntry } from "../src/domain/gateway/slack/channel-map.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const human = "human-founder@external";
 const registry = { ok: true as const, entities: [{ entityId: "human-founder", class: "human" as const, displayName: "Founder", address: human, connectorBindings: [{ kind: "slack" as const, connectorRef: "primary", secretsRef: "env:SLACK_BOT_TOKEN", role: "primary" as const, handle: "UFOUNDER" }], prefs: { deliveryClass: "A" as const } }] };
@@ -47,7 +46,7 @@ describe("#192 channel map through the real Slack wire", () => {
 
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), "channel-map-wire-"));
-    db = createDb(); migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { loadHumanRegistry: () => registry });
     posts = []; historyChannels = []; sockets = []; landed = []; nextPost = "ok"; nextTs = undefined; holdNext = undefined;
   });
@@ -66,6 +65,12 @@ describe("#192 channel map through the real Slack wire", () => {
       fetchImpl: async (url, init) => {
         if (url.endsWith("apps.connections.open")) return reply({ ok: true, url: "wss://fake-slack/ws" });
         if (url.includes("conversations.history") || url.includes("conversations.replies")) {
+          // Exact-message settlement is separate from the delivery reconciliation scan counted below.
+          // This text-only fixture has no retained Block Kit payload; the settlement suite supplies that payload.
+          const query = new URL(url).searchParams;
+          if (query.get("limit") === "1" && query.get("inclusive") === "true" && (query.has("latest") || query.has("oldest"))) {
+            return reply({ ok: true, messages: [] });
+          }
           const raw = String(init?.body ?? "");
           const params = raw.startsWith("{") ? JSON.parse(raw) as Record<string, string> : Object.fromEntries(new URLSearchParams(raw));
           const channel = new URL(url).searchParams.get("channel") ?? params.channel ?? "";
@@ -109,7 +114,8 @@ describe("#192 channel map through the real Slack wire", () => {
     return posts.at(-1)!;
   }
   const ask = (sourceSession: string, extra: Record<string, unknown> = {}) =>
-    repo.create({ sourceSession, destinationSession: human, summary: "Merge it?", body: "Approve or hold?", nudge: false, ...extra });
+    repo.create({ sourceSession, destinationSession: human, summary: "Merge it?", body: "Approve or hold?", nudge: false,
+      ...(extra.humanIntent === "update" ? {} : { humanAlert: true }), ...extra });
 
   it("a seat entry posts to its channel, a rig entry covers the rig's other seats, everything else uses the default", async () => {
     rewire(MAP);

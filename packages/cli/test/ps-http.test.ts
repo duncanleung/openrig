@@ -74,7 +74,7 @@ describe("rig ps --host HTTP", () => {
     vi.stubEnv("HOST_B_TOKEN", "remote-secret");
     const client = mockClient({
       "/api/ps": { status: 200, data: [{ rigId: "rig-1", name: "test-rig" }] },
-      "/api/rigs/rig-1/nodes": { status: 200, data: [{ logicalId: "dev.impl" }] },
+      "/api/rigs/rig-1/nodes": { status: 200, data: [{ logicalId: "dev.impl", turnResults: { state: "no-sample" } }] },
     });
     const deps: PsDeps = {
       lifecycleDeps: {} as PsDeps["lifecycleDeps"],
@@ -83,7 +83,7 @@ describe("rig ps --host HTTP", () => {
         { id: "host-b", transport: "http", url: "http://x", bearer_env: "HOST_B_TOKEN" },
       ]),
     };
-    await captureLogs(async () => {
+    const { stdout } = await captureLogs(async () => {
       // OPR.0.4.4.21 FR-2: remote --nodes requires an explicit target
       // (implicit scope defaults don't cross host boundaries).
       await makeCmd(deps).parseAsync(["node", "rig", "ps", "--host", "host-b", "--nodes", "--rig", "test-rig", "--json"]);
@@ -91,6 +91,7 @@ describe("rig ps --host HTTP", () => {
     const nodesCalls = client._calls.filter((c) => c.path.includes("/nodes"));
     expect(nodesCalls.length).toBe(1);
     expect(nodesCalls[0]!.headers?.Authorization).toBe("Bearer remote-secret");
+    expect(stdout.join("")).toContain('"turnResults":{"state":"no-sample"}');
   });
 
   it("missing bearer => no HTTP request", async () => {
@@ -420,6 +421,13 @@ describe("rig ps --host HTTP", () => {
     await prog.parseAsync(["node", "rig", "ps", "--help"]).catch(() => {});
     expect(out).toContain("Exit codes:");
     expect(out).toContain("--rig names no rig");
+    // #4106: with --json, a daemon known not to answer is one coded error on stdout, not an empty result.
+    expect(out.replace(/\s+/g, " ")).toContain('Local daemon not running (with --json, one coded error on stdout: {"ok":false,"error":{...}})');
+    expect(out.replace(/\s+/g, " ")).toContain("2 Failed to fetch the rig list from the daemon");
+    expect(out.replace(/\s+/g, " ")).toContain("3 A partial result; the rest still prints. --nodes: a rig's seats couldn't be read");
+    expect(out.replace(/\s+/g, " ")).toContain("--all-hosts / --hosts: a host failed");
+    expect(out.replace(/\s+/g, " ")).toContain("--nodes through an HTTP --host");
+    expect(out.replace(/\s+/g, " ")).toContain("otherwise it prints [host=<id>] FAILED (<step>): <error>");
   });
 });
 
@@ -556,11 +564,12 @@ describe("rig ps --all-hosts fan-out", () => {
   // carriage) — resume material can never survive a projection.
   it("fan-out --nodes -A --full --fields projects named fields only (no resume leakage)", async () => {
     vi.stubEnv("TOK_B", "secret-b");
+    const activityState = { activity: "idle-at-prompt", display: "idle", needsInput: { count: 0, reason: null }, decidedBy: "hook" };
     const client = mockClient({
       "/api/ps": { status: 200, data: [{ rigId: "rig-1", name: "remote-rig", rigName: "remote-rig" }] },
       "/api/rigs/rig-1/nodes": { status: 200, data: [
         { rigId: "rig-1", rigName: "remote-rig", logicalId: "dev.impl", sessionStatus: "running",
-          resumeToken: "SECRET-TOKEN", resumeCommand: "claude --resume SECRET-TOKEN" },
+          activityState, resumeToken: "SECRET-TOKEN", resumeCommand: "claude --resume SECRET-TOKEN" },
       ] },
     });
     const deps: PsDeps = {
@@ -570,14 +579,15 @@ describe("rig ps --all-hosts fan-out", () => {
         { id: "host-b", transport: "http", url: "http://b", bearer_env: "TOK_B" },
       ]),
     };
-    const { stdout } = await captureLogs(async () => {
-      await makeCmd(deps).parseAsync(["node", "rig", "ps", "--all-hosts", "--nodes", "-A", "--full", "--json", "--fields", "logicalId"]);
+    const { stdout, stderr } = await captureLogs(async () => {
+      await makeCmd(deps).parseAsync(["node", "rig", "ps", "--all-hosts", "--nodes", "-A", "--full", "--json", "--fields", "logicalId,activityState"]);
     });
+    expect(stderr).toEqual([]);
     const raw = stdout.join("");
     const parsed = JSON.parse(raw);
     expect(parsed.items).toHaveLength(1);
-    expect(Object.keys(parsed.items[0]).sort()).toEqual(["hostId", "logicalId"]);
-    expect(parsed.items[0]).toEqual({ logicalId: "dev.impl", hostId: "host-b" });
+    expect(Object.keys(parsed.items[0]).sort()).toEqual(["activityState", "hostId", "logicalId"]);
+    expect(parsed.items[0]).toEqual({ logicalId: "dev.impl", activityState, hostId: "host-b" });
     expect(raw).not.toContain("SECRET-TOKEN");
     expect(raw).not.toContain("resumeToken");
     expect(raw).not.toContain("resumeCommand");

@@ -1,5 +1,8 @@
 #!/usr/bin/env node
+import { claudeContextCollectorCommand } from "./commands/claude-context-collector.js";
+import { environmentCommand, type EnvironmentCommandDeps } from "./commands/environment.js";
 import { Command } from "commander";
+import { resourceCommand } from "./commands/resource.js";
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { daemonCommand } from "./commands/daemon.js";
@@ -33,6 +36,7 @@ import type { GatewayCommandDeps } from "./commands/gateway.js";
 import { parkedCommand } from "./commands/parked.js";
 import { mcpCommand } from "./commands/mcp.js";
 import { acpCommand } from "./commands/acp.js";
+import { execCommand, type ExecDeps } from "./commands/exec.js";
 import { agentCommand, type AgentDeps } from "./commands/agent.js";
 import { rigCommand, type RigDeps } from "./commands/rig.js";
 import { transcriptCommand } from "./commands/transcript.js";
@@ -89,8 +93,10 @@ import { restoreCheckCommand } from "./commands/restore-check.js";
 import { restorePacketCommand, type RestorePacketDeps } from "./commands/restore-packet.js";
 import { compactPlanCommand, type CompactPlanDeps } from "./commands/compact-plan.js";
 import { compactCommand, type CompactDeps } from "./commands/compact.js";
+import { compactionPacketsCommand, type CompactionPacketsDeps } from "./commands/compaction-packets.js";
 import { heartbeatCommand, type HeartbeatDeps } from "./commands/heartbeat.js";
 import { seatCommand, handoverCommand, type SeatDeps } from "./commands/seat.js";
+import { networkCommand, type NetworkDeps } from "./commands/network.js";
 import { rigModeCommand, type RigModeDeps } from "./commands/rig-mode.js";
 import { policyCommand } from "./commands/policy.js";
 import { ticketFactoryCommand } from "./commands/ticket-factory.js";
@@ -124,6 +130,7 @@ export interface ProgramDeps {
   psDeps?: StatusDeps;
   mcpDeps?: StatusDeps;
   acpDeps?: StatusDeps;
+  execDeps?: ExecDeps;
   agentDeps?: AgentDeps;
   rigDeps?: RigDeps;
   transcriptDeps?: StatusDeps;
@@ -149,6 +156,7 @@ export interface ProgramDeps {
   skillDeps?: StatusDeps;
   agentImageDeps?: StatusDeps;
   communityHarnessDeps?: StatusDeps;
+  environmentDeps?: EnvironmentCommandDeps;
   forkDeps?: StatusDeps;
   workspaceDeps?: WorkspaceDeps;
   whoamiDeps?: StatusDeps;
@@ -168,8 +176,10 @@ export interface ProgramDeps {
   restorePacketDeps?: RestorePacketDeps;
   compactPlanDeps?: CompactPlanDeps;
   compactDeps?: CompactDeps;
+  compactionPacketsDeps?: CompactionPacketsDeps;
   heartbeatDeps?: HeartbeatDeps;
   seatDeps?: SeatDeps;
+  networkDeps?: NetworkDeps;
   rigModeDeps?: RigModeDeps;
   startupProofDeps?: StartupProofDeps;
   healthDeps?: HealthDeps;
@@ -179,6 +189,7 @@ export interface ProgramDeps {
 
 export function createProgram(depsOverride?: ProgramDeps): Command {
   const program = configureRoot(new Command());
+  program.addCommand(resourceCommand());
 
   program.addCommand(startCommand(depsOverride?.startDeps));
   program.addCommand(daemonCommand(depsOverride?.daemonDeps));
@@ -207,10 +218,12 @@ export function createProgram(depsOverride?: ProgramDeps): Command {
   program.addCommand(unarchiveCommand(depsOverride?.unarchiveDeps));
   program.addCommand(renameCommand());
   program.addCommand(hostCommand());
+  program.addCommand(claudeContextCollectorCommand());
   program.addCommand(psCommand(depsOverride?.psDeps));
   program.addCommand(rosterCommand());
   program.addCommand(mcpCommand(depsOverride?.mcpDeps));
   program.addCommand(acpCommand(depsOverride?.acpDeps));
+  program.addCommand(execCommand(depsOverride?.execDeps));
   program.addCommand(agentCommand(depsOverride?.agentDeps));
   program.addCommand(rigCommand(depsOverride?.rigDeps));
   program.addCommand(transcriptCommand(depsOverride?.transcriptDeps));
@@ -236,6 +249,7 @@ export function createProgram(depsOverride?: ProgramDeps): Command {
   program.addCommand(skillCommand(depsOverride?.skillDeps));
   program.addCommand(agentImageCommand(depsOverride?.agentImageDeps));
   program.addCommand(communityHarnessCommand(depsOverride?.communityHarnessDeps));
+  program.addCommand(environmentCommand(depsOverride?.environmentDeps));
   program.addCommand(forkCommand(depsOverride?.forkDeps));
   program.addCommand(workspaceCommand(depsOverride?.workspaceDeps));
   program.addCommand(rigModeCommand(depsOverride?.rigModeDeps));
@@ -270,9 +284,11 @@ export function createProgram(depsOverride?: ProgramDeps): Command {
   program.addCommand(restorePacketCommand(depsOverride?.restorePacketDeps));
   program.addCommand(compactPlanCommand(depsOverride?.compactPlanDeps));
   program.addCommand(compactCommand(depsOverride?.compactDeps));
+  program.addCommand(compactionPacketsCommand(depsOverride?.compactionPacketsDeps));
   program.addCommand(heartbeatCommand(depsOverride?.heartbeatDeps));
   program.addCommand(seatCommand(depsOverride?.seatDeps));
   program.addCommand(handoverCommand(depsOverride?.seatDeps));
+  program.addCommand(networkCommand(depsOverride?.networkDeps));
   program.addCommand(startupProofCommand(depsOverride?.startupProofDeps));
   program.addCommand(escalateCommand());
   // release-0.3.2 slice 12 — rig scope CLI primitive.

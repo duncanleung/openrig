@@ -5,8 +5,6 @@ import path from "node:path";
 import os from "node:os";
 import { execFileSync } from "node:child_process";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { createTestApp } from "./helpers/test-app.js";
 import { PodBundleSourceResolver, materializePodBundle } from "../src/domain/bundle-source-resolver.js";
 import { resolveAgentRef } from "../src/domain/agent-resolver.js";
@@ -24,6 +22,7 @@ import { PiRuntimeAdapter } from "../src/adapters/pi-runtime-adapter.js";
 import { piSeatPaths } from "../src/adapters/pi-runner-protocol.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { NodeBinding, RuntimeAdapter } from "../src/domain/runtime-adapter.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const skill = (id: string) => `---\nname: ${id}\ndescription: A portable test skill\n---\n\nRead references/example.md and run scripts/helper.sh.\n`;
 const rigYaml = `version: "0.2"
@@ -47,6 +46,7 @@ function walk(root: string): string[] {
 }
 const fsOps = {
   readFile: (p: string) => fs.readFileSync(p, "utf8"),
+  readBytes: (p: string) => fs.readFileSync(p),
   writeFile: (p: string, text: string) => fs.writeFileSync(p, text),
   exists: fs.existsSync,
   mkdirp: (p: string) => { fs.mkdirSync(p, { recursive: true }); },
@@ -62,8 +62,7 @@ describe("bundle-local skills", () => {
   let app: ReturnType<typeof createTestApp>["app"];
   beforeEach(() => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), "bundle-local-skills-"));
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     app = createTestApp(db).app;
   });
   afterEach(() => { db.close(); fs.rmSync(root, { recursive: true, force: true }); });
@@ -98,13 +97,18 @@ describe("bundle-local skills", () => {
     write("source/packages/legacy.txt", "Legacy single-file payload\n");
   }
 
-  it("carries a Claude member's agent, prompt file and plugin folder, so the installed seat gets its copies (OPR.0.7.0.9)", async () => {
+  it.each([undefined, "none"] as const)("carries Claude additions and MCP selection (%s) into the installed spec", async claudeMcp => {
+    const channels = ["plugin:example-channel@example", "plugin:second@example"];
     write("source/rig.yaml", rigYaml.replace("runtime: pi", "runtime: claude-code\n        agent_file: claude/reviewer.md\n"
-      + "        append_system_prompt_file: claude/house.md\n        plugin_dirs: [claude/plugins/review]"));
+      + "        append_system_prompt_file: claude/house.md\n        plugin_dirs: [claude/plugins/review]"
+      + `\n        plugin_channels: [${channels.join(", ")}]`
+      + (claudeMcp ? `\n        claude_mcp: ${claudeMcp}` : "")));
     write("source/agents/worker/agent.yaml", `name: worker\nversion: "1.0"\nprofiles:\n  default:\n    uses: {}\n`);
     write("source/claude/reviewer.md", "---\nname: reviewer\ndescription: Reviews\n---\nReview carefully.\n");
     write("source/claude/house.md", "House rules.\n");
     write("source/claude/plugins/review/skills/check/SKILL.md", skill("check"));
+    const mcp = '{"mcpServers":{"review":{"command":"fixture-only"}}}\n';
+    write("source/claude/plugins/review/.mcp.json", mcp);
     const { response, outputPath } = await create();
     expect(response.status, await response.text()).toBe(201);
     const resolver = new PodBundleSourceResolver();
@@ -115,14 +119,17 @@ describe("bundle-local skills", () => {
     fs.rmSync(path.join(root, "source"), { recursive: true });
     // What a launch does with the installed spec: resolve the member's paths beside it and copy them into the seat.
     const member = RigSpecSchema.normalize(RigSpecCodec.parse(fs.readFileSync(path.join(installed, "rig.yaml"), "utf8")) as Record<string, unknown>).pods[0]!.members[0]!;
+    expect(member.claudeMcp).toBe(claudeMcp);
+    expect(member.pluginChannels).toEqual(channels);
     const seat = seatSkillPaths({ rigId: "rig-installed", logicalId: "dev.worker", runtime: "claude-code" }, path.join(root, "home"));
     const beside = (rel: string) => path.resolve(installed, rel);
     const prepared = prepareSeatLaunchAdditions(seat, { agentFile: beside(member.agentFile!),
-      appendSystemPromptFile: beside(member.appendSystemPromptFile!), pluginDirs: member.pluginDirs!.map(beside) });
-    expect(prepared, JSON.stringify(prepared)).toMatchObject({ ok: true, additions: { agent: "openrig:reviewer" } });
+      appendSystemPromptFile: beside(member.appendSystemPromptFile!), pluginDirs: member.pluginDirs!.map(beside), pluginChannels: member.pluginChannels! });
+    expect(prepared, JSON.stringify(prepared)).toMatchObject({ ok: true, additions: { agent: "openrig:reviewer", pluginChannels: channels } });
     const additions = prepared.ok ? prepared.additions : undefined;
     expect(fs.readFileSync(additions!.appendSystemPromptFile!, "utf8")).toBe("House rules.\n");
     expect(fs.existsSync(path.join(additions!.pluginDirs[0]!, "skills/check/SKILL.md"))).toBe(true);
+    expect(fs.readFileSync(path.join(additions!.pluginDirs[0]!, ".mcp.json"), "utf8")).toBe(mcp);
   });
 
   it("carries the full declared skill directory and legacy file, without an undeclared sibling", async () => {

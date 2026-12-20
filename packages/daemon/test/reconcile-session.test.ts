@@ -19,9 +19,7 @@ import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import * as transcriptCapture from "../src/domain/transcript-capture.js";
 import { TranscriptStore } from "../src/domain/transcript-store.js";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 /** Fully-instrumented tmux adapter: records every call by method name. */
 function spyTmux(overrides?: Partial<Record<string, unknown>>) {
@@ -213,7 +211,8 @@ describe("ClaimService.reconcileSession (OPR.0.3.4.3)", () => {
     }
     it.each(["claude-code", "codex"] as const)("reports no runtime drift when a %s process holds the pane's foreground under an sh launcher", async (runtime) => {
       const exe = runtime === "claude-code" ? "claude" : "codex";
-      expect(await drift(runtime, [launchScript, { pid: 901, ppid: 900, command: exe, pgid: 901, tpgid: 901, executableName: exe, startedAt: started }])).toEqual([]);
+      expect(await drift(runtime, [launchScript, { pid: 901, ppid: 900, command: exe,
+        ...(runtime === "codex" ? { argv: ["codex"] } : {}), pgid: 901, tpgid: 901, executableName: exe, startedAt: started }])).toEqual([]);
     });
     it.each(["claude-code", "codex"] as const)("keeps the unverified note for a %s node whose pane is only an idle shell", async (runtime) => {
       expect(await drift(runtime, [idleSh])).toEqual([`runtime unverified: pane command "sh" does not confirm runtime "${runtime}"`]);
@@ -328,8 +327,7 @@ describe("binding-only missing-pane repair", () => {
   const sessionName = "worker@repair-fixture";
 
   beforeEach(() => {
-    db = createDb(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     tmux = spyTmux({
       probeSession: vi.fn(async () => ({ state: "present" })),
       listSessions: vi.fn(async () => [{ name: sessionName, windows: 1, created: "123", attached: false }]),

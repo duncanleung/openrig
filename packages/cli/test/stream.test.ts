@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { StreamDeps } from "../src/commands/stream.js";
 import { createProgram } from "../src/index.js";
+import { DaemonClient } from "../src/client.js";
+import { Hono } from "hono";
 
 /**
  * `rig stream` CLI tests — PL-004 Phase A revision (R1).
@@ -126,6 +128,49 @@ describe("rig stream CLI", () => {
     expect((call!.body as { streamItemId: string }).streamItemId).toBe("stream-fixed-id");
   });
 
+  it("an emit whose reply is late or unreadable names the retry that can't add a second item", async () => {
+    const { runProgram } = await import("../src/cli-error.js");
+    const { DaemonConnectionError, DaemonResponseError, DaemonTimeoutError } = await import("../src/client.js");
+    const run = async (error: Error, extra: string[]) => {
+      const deps: StreamDeps = {
+        lifecycleDeps: {} as StreamDeps["lifecycleDeps"],
+        clientFactory: () => ({ post: vi.fn(async () => { throw error; }) }) as unknown as ReturnType<StreamDeps["clientFactory"]>,
+      };
+      const lines: string[] = [];
+      let code = 0;
+      await runProgram(createProgram({ streamDeps: deps }),
+        ["node", "rig", "stream", "emit", "--source", "alice@rig", "--body", "x", ...extra],
+        { out: (l) => lines.push(l), err: (l) => lines.push(l), exit: (c) => { code = c; } });
+      return { text: lines.join("\n"), code };
+    };
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-11-06T20:00:00.000Z"));
+    vi.stubEnv("OPENRIG_SESSION_NAME", "");
+    vi.stubEnv("RIGGED_SESSION_NAME", "");
+    try {
+      const withId = await run(new DaemonTimeoutError("Request to http://localhost:7433/api/stream/emit timed out after 5000ms"), ["--id", "obs-1"]);
+      expect(withId.text).toContain("repeat the same emit with --id 'obs-1'; the daemon keeps one item per ID");
+      expect(withId.text).toContain("rig stream show 'obs-1'");
+      expect(withId.code).toBe(1);
+
+      const withoutId = await run(new DaemonTimeoutError("Request to http://localhost:7433/api/stream/emit timed out after 5000ms"), []);
+      expect(withoutId.text).toContain("this emit had no --id, so emitting again can add a second item");
+      expect(withoutId.text).toContain("rig stream list --source 'alice@rig' --since 2026-11-06T19:55:00.000Z");
+      expect(withoutId.text).toContain("Pass a stable --id on emits so a later retry is safe.");
+
+      // The daemon records the seat env's session, not --source, so the check names that seat.
+      vi.stubEnv("OPENRIG_SESSION_NAME", "bob@rig");
+      const unreadable = await run(new DaemonResponseError(502, ""), []);
+      expect(unreadable.text).toContain("rig stream list --source 'bob@rig' --since 2026-11-06T19:55:00.000Z");
+
+      // A refused connection delivered nothing: no "may still land".
+      const refused = await run(new DaemonConnectionError("connect ECONNREFUSED 127.0.0.1:7433", "ECONNREFUSED"), []);
+      expect(refused.text).not.toContain("may still land");
+    } finally {
+      now.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("list GETs /api/stream/list with limit + sourceSession query", async () => {
     const { deps, calls } = makeDeps({
       routes: { "GET /api/stream/list?sourceSession=bob%40rig&limit=20": { status: 200, data: [] } },
@@ -142,6 +187,81 @@ describe("rig stream CLI", () => {
     expect(call).toBeDefined();
     expect(call!.path).toContain("sourceSession=bob%40rig");
     expect(call!.path).toContain("limit=20");
+  });
+
+  it.each([false, true])("metadata-only list keeps filters and prints metadata (json=%s)", async (json) => {
+    const path = "/api/stream/list/metadata?sourceSession=alice%40rig&hintDestination=bob%40rig&hintTag=context&since=2026-08-03T09%3A00%3A00Z&until=2026-08-03T10%3A00%3A00Z&limit=2&afterSortKey=key-1&includeArchived=true";
+    const metadata = [{ streamItemId: "obs-1", sourceSession: "alice@rig", tsEmitted: "2026-08-03T09:00:00Z",
+      streamSortKey: "key-2", format: "text", hintType: null, hintUrgency: null,
+      hintDestination: "bob@rig", hintTags: ["context"], interrupt: false, archivedAt: null }];
+    const { deps, calls } = makeDeps({ routes: { [`GET ${path}`]: { status: 200, data: metadata } } });
+    await createProgram({ streamDeps: deps }).parseAsync([
+      "node", "rig", "stream", "list", "--metadata-only", "--source", "alice@rig",
+      "--hint-destination", "bob@rig", "--tag", "context", "--since", "2026-08-03T09:00:00Z",
+      "--until", "2026-08-03T10:00:00Z", "--limit", "2", "--after", "key-1", "--include-archived",
+      ...(json ? ["--json"] : []),
+    ]);
+    expect(calls).toEqual([{ method: "GET", path }]);
+    expect(JSON.parse(logs.join("\n"))).toEqual(metadata);
+    expect(logs.join("\n")).not.toMatch(/body|excerpt/);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it.each(["json", "text"])("metadata-only refuses an older daemon's %s 404 without requesting observation text", async (kind) => {
+    const oldDaemon = new Hono();
+    const bodyReads: string[] = [];
+    // Model the old route: unknown query fields are ignored and a normal list always returns bodies.
+    oldDaemon.get("/api/stream/list", c => {
+      bodyReads.push(c.req.path);
+      return c.json([{ streamItemId: "retained-1", body: "observation text must stay on the daemon" }]);
+    });
+    // A one-segment metadata endpoint would collide with an observation's ID here.
+    oldDaemon.get("/api/stream/:streamItemId", c => {
+      bodyReads.push(c.req.path);
+      return c.json({ streamItemId: c.req.param("streamItemId"), body: "observation text must stay on the daemon" });
+    });
+    if (kind === "json") oldDaemon.notFound(c => c.json({ error: "not_found" }, 404));
+    const requests: string[] = [];
+    const { deps } = makeDeps();
+    deps.clientFactory = baseUrl => new DaemonClient(baseUrl, {
+      fetchImpl: async (input, init) => {
+        const request = new Request(input, init);
+        requests.push(new URL(request.url).pathname);
+        return oldDaemon.request(request);
+      },
+    });
+    await createProgram({ streamDeps: deps }).parseAsync(["node", "rig", "stream", "list", "--metadata-only", "--json"]);
+    expect(requests).toEqual(["/api/stream/list/metadata"]);
+    expect(bodyReads).toEqual([]);
+    expect(process.exitCode).toBe(1);
+    expect(JSON.parse(logs.join("\n"))).toMatchObject({ error: "stream_metadata_unsupported" });
+    expect([...logs, ...errors].join("\n")).not.toContain("observation text must stay on the daemon");
+
+    // Positive control: the same old daemon still serves bodies to an ordinary list.
+    logs.length = 0;
+    process.exitCode = undefined;
+    await createProgram({ streamDeps: deps }).parseAsync(["node", "rig", "stream", "list", "--json"]);
+    expect(bodyReads).toEqual(["/api/stream/list"]);
+    expect(logs.join("\n")).toContain("observation text must stay on the daemon");
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it("metadata-only keeps an empty page distinct from an unsupported daemon", async () => {
+    const { deps, calls } = makeDeps();
+    await createProgram({ streamDeps: deps }).parseAsync(["node", "rig", "stream", "list", "--metadata-only", "--json"]);
+    expect(calls).toEqual([{ method: "GET", path: "/api/stream/list/metadata?limit=100" }]);
+    expect(JSON.parse(logs.join("\n"))).toEqual([]);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it("metadata-only preserves expired-cursor errors without falling back", async () => {
+    const path = "/api/stream/list/metadata?limit=100&afterSortKey=pruned";
+    const error = { error: "stream_cursor_expired", afterSortKey: "pruned" };
+    const { deps, calls } = makeDeps({ routes: { [`GET ${path}`]: { status: 410, data: error } } });
+    await createProgram({ streamDeps: deps }).parseAsync(["node", "rig", "stream", "list", "--metadata-only", "--after", "pruned", "--json"]);
+    expect(calls).toEqual([{ method: "GET", path }]);
+    expect(JSON.parse(logs.join("\n"))).toEqual(error);
+    expect(process.exitCode).toBe(1);
   });
 
   it("show GETs /api/stream/:id", async () => {
@@ -237,7 +357,7 @@ describe("rig stream CLI", () => {
     expect(call?.path).toContain("until=2026-08-03T10%3A00%3A00.000Z");
   });
 
-  it("watch consumes chunk-safe UTF-8, CRLF, multi-event, and EOF SSE frames as JSON lines", async () => {
+  it("watch consumes chunk-safe UTF-8, CRLF, CR, LF and EOF SSE frames as JSON lines", async () => {
     const { deps } = makeDeps();
     const encoder = new TextEncoder();
     const items = [
@@ -245,7 +365,7 @@ describe("rig stream CLI", () => {
       { streamItemId: "stream-2", tsEmitted: "2026-08-03T09:01:00.000Z", sourceSession: "bob@rig", body: "second" },
       { streamItemId: "stream-3", tsEmitted: "2026-08-03T09:02:00.000Z", sourceSession: "carol@rig", body: "eof" },
     ];
-    const payload = `id: stream-1\r\ndata: ${JSON.stringify(items[0])}\r\n\r\ndata: ${JSON.stringify(items[1])}\n\ndata: not-json\n\ndata: ${JSON.stringify(items[2])}`;
+    const payload = `id: stream-1\r\ndata: ${JSON.stringify(items[0])}\r\n\r\ndata: ${JSON.stringify(items[1])}\r\rdata: not-json\n\ndata: ${JSON.stringify(items[2])}`;
     const bytes = encoder.encode(payload);
     const unicodeStart = bytes.findIndex((byte) => byte === 0xc3);
     const firstDelimiter = payload.indexOf("\r\n\r\n");
@@ -307,7 +427,9 @@ describe("rig stream CLI", () => {
       process.exitCode = undefined;
     };
 
-    await runWatch(vi.fn(async () => new Response(null, { status: 503 })));
+    const cancel = vi.fn();
+    await runWatch(vi.fn(async () => new Response(new ReadableStream({ cancel }), { status: 503 })));
+    expect(cancel).toHaveBeenCalledOnce();
     await runWatch(vi.fn(async () => new Response(null, { status: 200 })));
     await runWatch(vi.fn(async () => { throw new Error("socket closed"); }));
 
@@ -316,5 +438,49 @@ describe("rig stream CLI", () => {
       "Watch failed: response body missing",
       "Watch error: socket closed",
     ]);
+  });
+  it("hub readers: subscribe, subscriptions, unsubscribe and read send the reader, filter and page size", async () => {
+    const { deps, calls } = makeDeps();
+    const run = async (...args: string[]) => {
+      const program = createProgram({ streamDeps: deps });
+      program.exitOverride();
+      await program.parseAsync(["node", "rig", "stream", ...args, "--json"]);
+    };
+    await run("subscribe", "dev-lead@rig", "--tags", "ci, pr", "--type", "incident");
+    await run("subscriptions");
+    await run("unsubscribe", "dev-lead@rig");
+    await run("read", "--limit", "5");
+    expect(calls).toEqual([
+      { method: "POST", path: "/api/stream/subscriptions", body: { readerSession: "dev-lead@rig", hintTags: ["ci", "pr"], hintType: "incident" } },
+      { method: "GET", path: "/api/stream/subscriptions" },
+      { method: "DELETE", path: "/api/stream/subscriptions/dev-lead%40rig" },
+      { method: "POST", path: "/api/stream/read", body: { limit: 5 } },
+    ]);
+    await run("read", "--limit", "0");
+    expect(calls).toHaveLength(4);
+    expect(errors).toContain("--limit must be a positive integer");
+    expect(process.exitCode).toBe(1);
+    process.exitCode = undefined;
+  });
+  it("act sends exactly one action: linked work, a decline with its reason, or a duplicate", async () => {
+    const { deps, calls } = makeDeps();
+    const run = async (...args: string[]) => {
+      const program = createProgram({ streamDeps: deps });
+      program.exitOverride();
+      await program.parseAsync(["node", "rig", "stream", "act", "S1", ...args, "--json"]);
+    };
+    await run("--work", "q-7");
+    await run("--decline", "not mine");
+    await run("--duplicate", "q-2", "--reader", "qa@rig");
+    expect(calls).toEqual([
+      { method: "POST", path: "/api/stream/S1/act", body: { action: "act", workQitemId: "q-7" } },
+      { method: "POST", path: "/api/stream/S1/act", body: { action: "decline", reason: "not mine" } },
+      { method: "POST", path: "/api/stream/S1/act", body: { action: "duplicate", duplicateOf: "q-2", reader: "qa@rig" } },
+    ]);
+    await run("--work", "q-7", "--decline", "x");
+    await run();
+    expect(calls).toHaveLength(3);
+    expect(errors.filter((e) => e === "Give exactly one of --work, --decline or --duplicate")).toHaveLength(2);
+    process.exitCode = undefined;
   });
 });

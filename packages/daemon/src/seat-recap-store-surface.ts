@@ -4,9 +4,11 @@
 // single home. Same pattern as the other subpath surfaces beside it.
 export {
   writeSeatRecap,
+  writeSeatRecapAt,
   listRecapChain,
   validateRecapContract,
   RECAP_FILENAME,
+  RECAP_RESERVATION_WAIT_MS,
   RecapWriteError,
   type RecapChainEntry,
   type RecapContractFinding,

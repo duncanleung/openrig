@@ -5,6 +5,7 @@ import path from "node:path";
 import { Command } from "commander";
 import { checkBundleFolder } from "../src/lib/bundle-check.js";
 import { bundleCommand } from "../src/commands/bundle.js";
+import { readDeclaredConfigurations, resolveConfiguration } from "../src/lib/bundle-configuration.js";
 import type { StatusDeps } from "../src/commands/status.js";
 
 const SPEC = `version: "0.2"
@@ -26,6 +27,45 @@ describe("advisory bundle check", () => {
     fs.writeFileSync(path.join(root, "rig.yaml"), SPEC); fs.writeFileSync(path.join(root, "README.md"), "# Test team\n");
   });
   afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+
+  function wrapperBundle(): void {
+    fs.writeFileSync(path.join(root, "rig.yaml"), SPEC.replace("builtin:terminal", "local:agent").replace("runtime: terminal", "runtime: codex").replace("profile: none", "profile: default"));
+    for (const dir of ["agent", "stock", "imported"]) fs.mkdirSync(path.join(root, dir));
+    fs.writeFileSync(path.join(root, "stock/agent.yaml"), 'name: stock\nversion: "1.0"\nprofiles: { default: {} }\n');
+    fs.writeFileSync(path.join(root, "imported/agent.yaml"), 'name: imported\nversion: "1.0"\nprofiles: {}\n');
+    fs.writeFileSync(path.join(root, "agent/context.md"), "Wrapper guidance\n");
+    fs.writeFileSync(path.join(root, "agent/agent.yaml"), 'name: custom\nversion: "1.0"\nwraps: { ref: "local:../stock" }\nimports: [{ ref: "local:../imported" }]\nresources: { guidance: [{ id: role, path: context.md }] }\nprofiles: { default: {} }\n');
+  }
+
+  it.each([false, true])("a valid wrapper bundle passes the command (json=%s)", async (json) => {
+    wrapperBundle();
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const previousExit = process.exitCode;
+    process.exitCode = undefined;
+    try {
+      const deps = { clientFactory: vi.fn(), lifecycleDeps: {} } as unknown as StatusDeps;
+      await new Command().addCommand(bundleCommand(deps)).parseAsync(["bundle", "check", root, ...(json ? ["--json"] : [])], { from: "user" });
+      expect(process.exitCode).toBeUndefined();
+      const output = log.mock.calls.map(c => String(c[0])).join("\n");
+      if (json) expect(JSON.parse(output).checks.filter((c: { status: string }) => c.status === "finding")).toEqual([]);
+      else expect(output).not.toContain("finding:");
+    } finally { log.mockRestore(); process.exitCode = previousExit; }
+  });
+
+  it.each(["agent/context.md", "imported/agent.yaml"])("still checks a wrapper's declared resource or import: %s", async (file) => {
+    wrapperBundle();
+    fs.rmSync(path.join(root, file));
+    const checks = (await checkBundleFolder(root)).checks;
+    expect(checks).toContainEqual(expect.objectContaining({ ruleId: "referenced_files", status: "finding", path: file }));
+    expect(checks.some(c => c.reason.includes("Cannot check wraps"))).toBe(false);
+  });
+
+  it("still reports a wrapper's structural error", async () => {
+    wrapperBundle();
+    fs.writeFileSync(path.join(root, "agent/agent.yaml"), 'name: custom\nversion: "1.0"\nwraps: { ref: 123 }\nprofiles: {}\n');
+    expect((await checkBundleFolder(root)).checks).toContainEqual(expect.objectContaining({ ruleId: "portable_agents", status: "finding", path: "agent" }));
+  });
 
   it("checks mechanical rules while leaving prose and arbitrary secrets explicitly unverified", async () => {
     const result = await checkBundleFolder(root);
@@ -116,5 +156,25 @@ presets:
     expect((await checkBundleFolder(root)).checks).toContainEqual(expect.objectContaining({ ruleId: "configurations", status: "pass" }));
     fs.writeFileSync(path.join(root, "configurations.yaml"), config.replace("recommended: authored", "recommended: alternate"));
     expect((await checkBundleFolder(root)).checks).toContainEqual(expect.objectContaining({ ruleId: "configurations", status: "finding" }));
+  });
+
+  it("reports schema-invalid preset and runtime names even when mappings resolve", async () => {
+    const config = `schema: openrig.bundle-configurations/v1
+recommended: authored
+seats:
+  infra.observer: { runtimes: { terminal: none, codex: default } }
+presets:
+  authored: { infra.observer: terminal }
+`;
+    const check = async (text: string) => {
+      fs.writeFileSync(path.join(root, "configurations.yaml"), text);
+      return (await checkBundleFolder(root)).checks.find(c => c.ruleId === "configurations")?.status;
+    };
+    expect(await check(config)).toBe("pass");
+    expect(await check(config.replaceAll("authored", "Authored"))).toBe("finding");
+    expect(await check(config.replace("codex: default", "Codex: default"))).toBe("finding");
+    fs.writeFileSync(path.join(root, "configurations.yaml"), config.replaceAll("authored", "Authored"));
+    const declared = readDeclaredConfigurations(root)!;
+    expect(resolveConfiguration(declared, { "infra.observer": "terminal" }, { preset: "Authored" }).mapping).toEqual({ "infra.observer": "terminal" });
   });
 });

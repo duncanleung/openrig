@@ -79,7 +79,8 @@ describe("UI Enhancement Pack v0 — /api/files routes", () => {
       const res = await app.request("/api/files/roots");
       expect(res.status).toBe(200);
       const body = (await res.json()) as { roots: Array<{ name: string; path: string }> };
-      expect(body.roots).toEqual([{ name: "workspace", path: realpathSync(join(tempDir, "workspace")) }]);
+      // No Studio Files service configured: the root takes Core's own saves and has no versions.
+      expect(body.roots).toEqual([{ name: "workspace", path: realpathSync(join(tempDir, "workspace")), writes: true, studioFiles: false, versioned: false }]);
     });
   });
 
@@ -274,7 +275,10 @@ describe("UI Enhancement Pack v0 — /api/files routes", () => {
         body: JSON.stringify({ root: "workspace", path: "STEERING.md", content: "x", expectedMtime, expectedContentHash }),
       });
       expect(res.status).toBe(400);
-      expect(((await res.json()) as { error: string }).error).toBe("actor_required");
+      const err = (await res.json()) as { error: string; message: string };
+      expect(err.error).toBe("actor_required");
+      expect(err.message).toContain("no transport identity (no X-OpenRig-Session header, which the CLI sets from the seat's OPENRIG_SESSION_NAME)");
+      expect(err.message).not.toMatch(/authenticated/i);
     });
 
     it("rejects missing required fields with 400", async () => {

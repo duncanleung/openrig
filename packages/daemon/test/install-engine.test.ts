@@ -21,7 +21,7 @@ import { InstallEngine, type EngineFsOps } from "../src/domain/install-engine.js
 import type { InstallPlanEntry } from "../src/domain/install-planner.js";
 import type { RefinedInstallPlan } from "../src/domain/conflict-detector.js";
 import type { PolicyResult } from "../src/domain/install-policy.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 
 function realFs(tmpDir: string): EngineFsOps {
@@ -73,8 +73,7 @@ describe("InstallEngine", () => {
   let pkgRoot: string;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     pkgRepo = new PackageRepository(db);
     installRepo = new InstallRepository(db);
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "rigged-test-"));
@@ -232,6 +231,48 @@ describe("InstallEngine", () => {
     const entry = makeEntry({ exportType: "guidance", classification: "managed_merge", targetPath, sourcePath });
     new InstallEngine(installRepo, realFs(tmpDir)).apply(makePolicy([entry]), makePlan([entry]), pkg.id, repoRoot);
     expect(fs.readFileSync(targetPath, "utf8")).toBe(`${prefix}<!-- BEGIN OpenRig MANAGED BLOCK: test-pkg -->\nUpdated guidance.\n<!-- END OpenRig MANAGED BLOCK: test-pkg -->\n# Footer\n`);
+  });
+
+  it("keeps one copy of its block: the first is updated in place and the repeats go", () => {
+    const pkg = seedPackage();
+    const sourcePath = writeSource("guidance/AGENTS.md", "Updated guidance.");
+    const targetPath = path.join(repoRoot, "AGENTS.md");
+    const old = "<!-- BEGIN OpenRig MANAGED BLOCK: test-pkg -->\nOld content.\n<!-- END OpenRig MANAGED BLOCK: test-pkg -->";
+    fs.writeFileSync(targetPath, `# Header\n\n${old}\n\n${old}\n# Footer\n`);
+    const entry = makeEntry({ exportType: "guidance", classification: "managed_merge", targetPath, sourcePath });
+    new InstallEngine(installRepo, realFs(tmpDir)).apply(makePolicy([entry]), makePlan([entry]), pkg.id, repoRoot);
+    expect(fs.readFileSync(targetPath, "utf8")).toBe(
+      "# Header\n\n<!-- BEGIN OpenRig MANAGED BLOCK: test-pkg -->\nUpdated guidance.\n<!-- END OpenRig MANAGED BLOCK: test-pkg -->\n# Footer\n");
+  });
+
+  it("keeps a later copy someone edited, and every different edit, with the text between", () => {
+    const pkg = seedPackage();
+    const sourcePath = writeSource("guidance/AGENTS.md", "Updated guidance.");
+    const targetPath = path.join(repoRoot, "AGENTS.md");
+    const copy = (body: string) => `<!-- BEGIN OpenRig MANAGED BLOCK: test-pkg -->\n${body}\n<!-- END OpenRig MANAGED BLOCK: test-pkg -->`;
+    fs.writeFileSync(targetPath, `# Header\n\n${copy("Old content.")}\n\nmine\n\n${copy("Old content, with my rule.")}\n\n${copy("Another edit.")}\n`);
+    const entry = makeEntry({ exportType: "guidance", classification: "managed_merge", targetPath, sourcePath });
+    new InstallEngine(installRepo, realFs(tmpDir)).apply(makePolicy([entry]), makePlan([entry]), pkg.id, repoRoot);
+    expect(fs.readFileSync(targetPath, "utf8")).toBe(
+      `# Header\n\n${copy("Updated guidance.")}\n\nmine\n\n${copy("Old content, with my rule.")}\n\n${copy("Another edit.")}\n`);
+  });
+
+  it("installs the rest when a guidance block lost its END: that file is left as it is and named, with no copy added", () => {
+    const pkg = seedPackage();
+    const skillSource = writeSource("skills/foo/SKILL.md", "# Foo Skill");
+    const skillTarget = path.join(repoRoot, ".agents/skills/foo/SKILL.md");
+    const guidanceSource = writeSource("guidance/AGENTS.md", "Updated guidance.");
+    const guidanceTarget = path.join(repoRoot, "AGENTS.md");
+    const text = "# Header\n<!-- BEGIN OpenRig MANAGED BLOCK: test-pkg -->\nOld content.\n# Footer\n";
+    fs.writeFileSync(guidanceTarget, text);
+    const skill = makeEntry({ exportName: "foo", targetPath: skillTarget, sourcePath: skillSource });
+    const guidance = makeEntry({ exportType: "guidance", classification: "managed_merge", targetPath: guidanceTarget, sourcePath: guidanceSource });
+    const result = new InstallEngine(installRepo, realFs(tmpDir)).apply(makePolicy([skill, guidance]), makePlan([skill, guidance]), pkg.id, repoRoot);
+    expect(fs.readFileSync(guidanceTarget, "utf8")).toBe(text);
+    expect(fs.readFileSync(skillTarget, "utf8")).toBe("# Foo Skill");
+    expect(result.applied.map((e) => e.targetPath)).toEqual([skillTarget]);
+    expect(result.notes).toEqual([expect.stringMatching(/^guidance_block_markers_damaged: .*AGENTS\.md: test-pkg has a BEGIN or END marker without its pair/)]);
+    expect(installRepo.getInstall(result.installId)?.status).toBe("applied");
   });
 
   // Test 7: Backup created before overwrite

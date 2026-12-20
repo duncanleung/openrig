@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, it, expect, vi } from "vitest";
 import {
   detectCodexLimitBanner,
@@ -40,6 +41,16 @@ const NESTED_DRAFTS = ["Explain this example", ""].flatMap(first => ["", "  ", "
 describe("detectCodexLimitBanner", () => {
   it("matches the banner's own line form and carries the reset text", () => {
     expect(detectCodexLimitBanner(BANNER)).toMatchObject({ resetText: "4:14 AM" });
+  });
+
+  it("matches the typographic apostrophe Codex prints (U+2019)", () => {
+    const pane = [
+      "■ You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit",
+      "https://chatgpt.com/settings/usage to purchase more credits or try again at Nov 1st, 2026 12:30 AM.",
+    ].join("\n");
+    expect(detectCodexLimitBanner(pane)).toMatchObject({
+      resetText: "Nov 1st, 2026 12:30 AM",
+    });
   });
 
   it("tolerates leading indent but still requires the marker first", () => {
@@ -176,6 +187,172 @@ describe("detectCodexLimitBanner", () => {
       "gpt-6-astra xhigh · ~/path",
     ].join("\n");
     expect(detectCodexLimitBanner(pane)).toMatchObject({ resetText: "4:14 AM" });
+  });
+
+  it("matches a 3-line wrapped banner whose reset date breaks across lines 2 and 3", () => {
+    const pane = [
+      "■ You’ve hit your usage limit. Visit https://chatgpt.com/",
+      "settings/usage to purchase more credits or try again at Dec",
+      "10th, 2026 9:14 AM.",
+      "",
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(pane)).toMatchObject({
+      resetText: "Dec 10th, 2026 9:14 AM",
+    });
+  });
+
+  it("matches a wrapped banner where 'try again' and 'at ...' split across a newline", () => {
+    const pane = [
+      "■ You’ve hit your usage limit. Visit",
+      "https://chatgpt.com/settings/usage to purchase more credits or try again",
+      "at Dec 10th, 2026 9:14 AM.",
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(pane)).toMatchObject({
+      resetText: "Dec 10th, 2026 9:14 AM",
+    });
+  });
+
+  it("does not take newer output as the continuation of an unterminated reset", () => {
+    // The reset sentence lacks its period, so the next row might wrap it, but that row is a reply, not a date.
+    const pane = [
+      "■ You’ve hit your usage limit. Upgrade to Pro or try again at 4:14 AM",
+      "Done, I continued and finished the remaining work.",
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(pane)).toBeNull();
+  });
+
+  it("still joins a wrapped time continuation after an unterminated reset row", () => {
+    const pane = [
+      "■ You’ve hit your usage limit. Upgrade to Pro or try again at Dec",
+      "10th, 2026 9:14 AM.",
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(pane)).toMatchObject({ resetText: "Dec 10th, 2026 9:14 AM" });
+  });
+
+  it("rejects short uppercase replies and pathological token runs after an unterminated reset", () => {
+    const okReply = [
+      "■ You’ve hit your usage limit. Upgrade to Pro or try again at 4:14 AM",
+      "OK.",
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(okReply)).toBeNull();
+
+    // Must stay linear-time (no regex backtracking) on repeated meridiem tokens with an invalid suffix.
+    const started = performance.now();
+    const pathological = [
+      "■ You’ve hit your usage limit. Upgrade to Pro or try again at 4:14 AM",
+      `${"AM ".repeat(30)}?`,
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(pathological)).toBeNull();
+    expect(performance.now() - started).toBeLessThan(100);
+  });
+
+  it("matches a wrapped banner where 'try' and 'again' split across a newline", () => {
+    const pane = [
+      "■ You’ve hit your usage limit. Visit",
+      "https://chatgpt.com/settings/usage to purchase more credits or try",
+      "again at Dec 10th, 2026 9:14 AM.",
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(pane)).toMatchObject({
+      resetText: "Dec 10th, 2026 9:14 AM",
+    });
+
+    const fourLine = [
+      "■ You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage",
+      "to purchase more credits or try",
+      "again at Dec",
+      "10th, 2026 9:14 AM.",
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(fourLine)).toMatchObject({
+      resetText: "Dec 10th, 2026 9:14 AM",
+    });
+
+    const afterAt = [
+      "■ You’ve hit your usage limit. Visit",
+      "https://chatgpt.com/settings/usage to purchase more credits or try again at",
+      "Dec 10th, 2026 9:14 AM.",
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(afterAt)).toMatchObject({
+      resetText: "Dec 10th, 2026 9:14 AM",
+    });
+  });
+
+  it("does not consume unrelated pre-reset reply lines before a later 'try again'", () => {
+    const pane = [
+      "■ You've hit your usage limit.",
+      "Some reply",
+      "try again",
+      "at 5 PM.",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(pane)).toBeNull();
+
+    const proseAfterTry = [
+      "■ You've hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try",
+      "again I finished the remaining work.",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(proseAfterTry)).toBeNull();
+  });
+
+  it.each([
+    "May.",
+    "Monday.",
+    "2026.",
+    "May",
+    "Dec 10th, 2026.",
+    "10th.",
+    "AM.",
+    "UTC.",
+    "May. 9:14 AM.",
+  ])("leaves incomplete reset continuation %j available to isMostRecent", (incomplete) => {
+    const pane = [
+      "■ You've hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at",
+      incomplete,
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(pane)).toBeNull();
+  });
+
+  it("matches every 2-line and 3-line word wrap of a real usage-limit banner", () => {
+    const full = "■ You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 10th, 2026 9:14 AM.";
+    const words = full.split(" ");
+    const minSplit = words.findIndex((w) => w.startsWith("limit")) + 1;
+    for (let s1 = minSplit; s1 < words.length; s1++) {
+      const twoLine = [words.slice(0, s1).join(" "), words.slice(s1).join(" "), "", "› Ask Codex to do anything"].join("\n");
+      expect(detectCodexLimitBanner(twoLine), `2-line split@${s1}`).toMatchObject({
+        resetText: "Dec 10th, 2026 9:14 AM",
+      });
+      for (let s2 = s1 + 1; s2 < words.length; s2++) {
+        const threeLine = [
+          words.slice(0, s1).join(" "),
+          words.slice(s1, s2).join(" "),
+          words.slice(s2).join(" "),
+          "",
+          "› Ask Codex to do anything",
+        ].join("\n");
+        expect(detectCodexLimitBanner(threeLine), `3-line split@${s1},${s2}`).toMatchObject({
+          resetText: "Dec 10th, 2026 9:14 AM",
+        });
+      }
+    }
   });
 
   it("ignores a one-line banner whose next line is newer output", () => {
@@ -497,6 +674,11 @@ describe("codex-limit-banner — store mapping and seat status", () => {
   it.each([
     { name: "whitespace-only capture", frame: " \n\t\n  " },
     { name: "unrecognized non-empty capture", frame: "unclassified output" },
+    {
+      name: "unsupported client version on a completed layout",
+      frame: "  >_ OpenAI Codex (v99.0.0)\n" + readFileSync(
+        new URL("./fixtures/input-box/codex-0.167.0/completed.txt", import.meta.url), "utf8"),
+    },
     { name: "banner above draft composer", frame: `${BANNER}\n› Continue the task` },
     { name: "banner above indented empty composer", frame: `${BANNER}\n  › Ask Codex to do anything` },
   ])("does not clear a current limit for $name", async ({ frame }) => {
@@ -530,6 +712,35 @@ describe("codex-limit-banner — store mapping and seat status", () => {
       clock = new Date(NOW.getTime() + 3000);
       expect((await structuralActivity.pollSeat(sessionName, null, "codex"))?.state).toBe("agent_active");
       expect(store.getLatestForNode({ sessionName })).toMatchObject({ reason: "usage_limit_cleared" });
+    } finally { db.close(); }
+  });
+
+  it("positive work on a version-named frame clears a prior limit durably", async () => {
+    const db = createFullTestDb();
+    try {
+      const { sessionName } = seedCodexSeat(db);
+      let clock = NOW;
+      const deps = { db, eventBus: new EventBus(db), now: () => clock, resolveOccupantGeneration: () => "current-generation" };
+      const store = new AgentActivityStore(deps);
+      const capturePaneContent = vi.fn(async () => BANNER);
+      const structuralActivity = new SeatStructuralActivityService({ capturePaneContent }, () => clock);
+      structuralActivity.attachCodexLimitBanner((sessionName, banner, at) => {
+        recordCodexLimitBanner({ store, resolveGeneration: () => "current-generation", sessionName, banner, now: () => at });
+      });
+      await structuralActivity.pollSeat(sessionName, null, "codex");
+      expect(store.getLatestForNode({ sessionName })).toMatchObject({ reason: "usage_limit" });
+      capturePaneContent.mockResolvedValue("  >_ OpenAI Codex (v99.0.0)\n" + readFileSync(
+        new URL("./fixtures/input-box/codex-0.167.0/working.txt", import.meta.url), "utf8"));
+      for (let poll = 1; poll <= 2; poll++) {
+        clock = new Date(NOW.getTime() + poll * 1000);
+        expect((await structuralActivity.pollSeat(sessionName, null, "codex"))?.state).toBe("agent_active");
+        expect(new AgentActivityStore(deps).getLatestForNode({ sessionName })).toMatchObject({ reason: "usage_limit_cleared" });
+        const out = await attachAgentActivity(entries(sessionName), {
+          tmuxAdapter: { capturePaneContent } as never, activityStore: store, structuralActivity, now: clock,
+        });
+        expect(out[0]!.agentActivity).toMatchObject({ state: "running", reason: "mid_work_pattern" });
+      }
+      expect(db.prepare("SELECT COUNT(*) AS n FROM events WHERE type = 'agent.activity'").get()).toEqual({ n: 2 });
     } finally { db.close(); }
   });
 

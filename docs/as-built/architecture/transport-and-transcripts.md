@@ -32,13 +32,12 @@ Two independent naming axes meet in this layer. They must not be conflated or
 blanket-replaced: `rigged` → `rig` is a per-occurrence question, not a global
 substitution.
 
-**Axis 1 — MCP tool names are `rig_*`.** `packages/cli/src/mcp-server.ts`
-registers **24** tools, all named `rig_*`
-(`grep -c 'server.tool(' packages/cli/src/mcp-server.ts`), including
-`rig_rig_nodes` (`mcp-server.ts:290`), `rig_send` (`:307`),
-`rig_capture` (`:341`), `rig_chatroom_send` (`:366`) and `rig_chatroom_watch`
-(`:402`), the five queue tools `rig_queue_create`, `_show`, `_list`, `_claim`
-and `_update`, and `rig_telemetry_events`. No `rigged_*` name other than the tmux keys below remains in product
+**Axis 1 — MCP tool names are `rig_*`.** Every tool
+`packages/cli/src/mcp-server.ts` registers is named `rig_*`, among them
+`rig_rig_nodes`, `rig_send`, `rig_capture`, `rig_chatroom_send`,
+`rig_chatroom_watch`, the `rig_queue_*` tools and `rig_telemetry_events`.
+Count them with `grep -c 'server.registerTool(' packages/cli/src/mcp-server.ts`;
+each registration depends on the caller's access, so a caller can see fewer. No `rigged_*` name other than the tmux keys below remains in product
 source: **0** hits
 (`git grep -n 'rigged_' -- ':(glob)packages/*/src/**' | grep -v -c '@rigged_'`).
 
@@ -142,12 +141,56 @@ Routes: `packages/daemon/src/routes/{transport,transcripts,ask,chat,whoami}.ts`
    is retried automatically. Unicode cell widths use the daemon's direct
    `string-width` dependency. See [per-seat terminal delivery](../../reference/seat-delivery.md)
    for activation, persistence, inspection and lifecycle tradeoffs.
-   **Post-Enter gap (RIG-98):** after a successful Enter, a send holds its seat (the
-   delivery lease, or a per-session-name FIFO when no delivery guard is installed)
-   for `OPENRIG_SEND_DELIVERY_GAP_MS` (default 500, cap 10000, `0` disables, invalid
-   values use the default) only when another send to the same target is queued
-   behind it, so the next paste cannot land while the TUI processes the submit.
-   A lone send adds no latency. Back-to-back sends to one seat each take the gap.
+   **After Enter, a typed message to a Claude Code seat is confirmed on Claude's own report** (#14).
+   Its UserPromptSubmit hook is watched from just before Enter, with the watch a fresh seat's startup
+   prompt uses (`prompt-submit-watch.ts`, #4096). On Claude Code 2.1.330 the report came about 0.15 s
+   after the send, both for an idle seat and for a message queued behind a running tool call. With no
+   report within a second, `confirmTypedSubmission` looks at the input box. OpenRig's own text still
+   there means the Enter never reached Claude: that text, or only Claude's collapsed
+   `[Pasted text #N +M lines]` label for its line count, in either case with no writable client active
+   since the paste (`ownTypedText`). The text compare ignores whitespace so that a wrapped row still
+   matches, so the activity rule is what keeps a person's edit of only spaces from being pressed.
+   Enter is then pressed on it again, at most twice, with the box read again just
+   before each key; nothing is typed again. An empty box waits up to 8 s for the report. The result says
+   `submission: "reported"` (with `verified: true` and `outcome: "delivered"`), or
+   `submission: "unconfirmed"` with the reason in `warning` (`outcome: "rendered-unconfirmed"`).
+   A report shows that the seat's occupant took a prompt in that window. It isn't matched to this
+   message's text: the hook's fingerprint stays a raw `transport.prompt_observation`, because Claude can
+   change a prompt before recording it. So a prompt a person submits in that window also reads as
+   `reported`. A seat
+   whose hooks aren't known to report gets one look, and keeps its earlier result unless its own text
+   was still in the box. Text still in the box after that is kept in the transport's memory, and the next
+   send to the same occupant submits it before its own paste, in either `transport.draft_delivery` mode
+   (`ownPasteSubmitted`). A send that preserves the input box (`preserveInput`) never does, and refuses
+   as before. The caller's cancellation is read in the tmux adapter's last step before that Enter, and before
+   each retry of it. When the send returns `caller_cancelled` after that Enter, the result carries
+   `ownPasteSubmitted` once the earlier message is confirmed (Claude's report, or a clear box), and its error
+   says the earlier message went in; after an Enter that isn't confirmed, it carries no such field, and its
+   error says OpenRig pressed Enter on its earlier message and that whether the seat took it is unconfirmed.
+   Under `transport.draft_delivery: refuse`, a box that still holds text is refused first, and that draft
+   refusal keeps its own result.
+   Under `refuse`, text it can't attribute (a person's draft, or its own after a
+   daemon restart) is refused as before, and the refusal says it may be OpenRig's earlier message.
+   If the attributed earlier message is still in the box after the bounded retries, the new message is not typed in either
+   draft-delivery mode. It returns `target_needs_input`, `sent: false` and `inputPhase: "not_reached"`; the earlier message
+   keeps its attribution for a later attempt. This also fixes that retry-exhaustion case on Claude Code seats.
+   Audited prompt answers, managed compaction input and exact-text sends are unchanged.
+   **Codex seats** (#14 on Codex) use the same memory and order, but are confirmed from the input box alone, as a seat
+   whose hooks aren't known to report is. Codex reports UserPromptSubmit when it submits queued input, not when a busy
+   seat takes a message into its queue (measured on Codex 0.171.0), so waiting for the report made a send to a busy
+   Codex seat wait about 11 s and read unconfirmed though it was delivered. The box is read 200 ms after Enter: OpenRig's
+   own text still there gets the same guarded Enter, at most twice. A recognized empty box keeps the send's earlier result
+   (no `submission` field), or `reported` when Codex reported a prompt by then. An unreadable or changed box remains
+   `unconfirmed`; transcript text and another queued message's report cannot confirm it. The optional input-box check
+   can still verify its own before/after evidence. OpenRig's own text is read
+   with Codex's box reader (`codexInputBox`): the box's rows with whitespace removed equal the text, or Codex's
+   `[Pasted Content N chars]` label with N equal to Codex's Unicode scalar count after normalizing line endings, with the
+   same no-client-activity rule. Codex 0.171 wraps a status line wider than the pane onto further rows (its default model, folder and thread name,
+   whose name is a seat's first input, doesn't fit an unattached seat's 80-column pane), so the footer reader accepts up to
+   two wrapped rows, indented two columns, between the status line and its hint row (`codexFooterSeparator`). Before,
+   that footer read as no input box, so a leftover was neither refused under `refuse` nor submitted first: the next
+   message was pasted onto it and both reached Codex as one turn, and a person's own draft on such a seat wasn't refused
+   either.
 5. Optional `--verify`: capture the last 30 pane lines before the paste and,
    500 ms after Enter, again, leaving out the current input box (the last
    prompt line and its continuation, `verificationTranscript`). A send
@@ -175,9 +218,19 @@ Routes: `packages/daemon/src/routes/{transport,transcripts,ask,chat,whoami}.ts`
      posture, one for each mode OpenRig can launch: bypass
      (`⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents`), accept
      edits (OpenRig's default), auto, don't ask, plan, and default
-     (`⏸ manual mode on · ← for agents`); no statusLine row between the
-     closing rule and the footer (OpenRig's statusLine collector prints
-     nothing); a blank, effort or tmux-notice row above the box; and above
+     (`⏸ manual mode on · ← for agents`); between the closing rule and the
+     footer, either no row (OpenRig's statusLine collector prints nothing) or
+     the rows a person's own statusLine prints, with the indicator Claude
+     draws at the right of the first one (`● high · /effort`), trusted only by
+     position, as the composer reader trusts them (#2703, #2798): the closing
+     rule is the first rule above the footer, the frame above it must check
+     out, and no row between them may be blank or look like a menu or dialog
+     (`❯`, `›` or `»` anywhere in the row, a row that starts with a numbered
+     choice such as `1. ` or `2) `, with or without a border or gutter before
+     it, a box corner, or a row framed by side borders); so a statusLine that
+     uses `›`, `»` or `❯` as a separator, prints a blank row or starts a row
+     with a number and a dot reads `unknown`; a blank, effort or tmux-notice
+     row above the box; and above
      that, in the status slot, the completion row of the seat's last turn
      (`✻ <verb> for <duration> · done <time>` at column 0, matched by the
      Claude Code 2.1.296 bundle's grammar: one of its eight past-tense verbs,
@@ -210,13 +263,15 @@ Routes: `packages/daemon/src/routes/{transport,transcripts,ask,chat,whoami}.ts`
      status row, `esc to interrupt`, `paste again to expand`, a queued label,
      Codex's pending-input headers or `↳` rows, a spinner). Any other frame,
      including every running, streaming, steer-preview, paste-hint or unknown
-     layout, another seat's name, a statusLine that prints a row, a background
-     shell in the footer and a fullscreen renderer with a statusLine (which
-     reserves a row for it), reads `seat: not-idle` or
-     `unknown`, and the send reads unconfirmed. This holds when a running turn
-     hides its signal (Codex hides its `• Working` row while it streams;
-     Claude Code shows only `paste again to expand` in its footer for 8 s
-     after a paste, and no `esc to interrupt` under a statusLine). So a send to
+     layout, another seat's name, a second rule drawn under the box, a blank,
+     prompt-, menu- or dialog-shaped row between the closing rule and the
+     footer (so a fullscreen renderer that reserves a blank row for the
+     statusLine reads as before), and a background shell in the footer, reads
+     `seat: not-idle` or `unknown`, and the send reads unconfirmed. This
+     holds when a running turn hides its signal (Codex hides its `• Working`
+     row while it streams; Claude Code shows only `paste again to expand` in
+     its footer for 8 s after a paste, and no `esc to interrupt` under a
+     statusLine). So a send to
      a busy or unknown seat always reads unconfirmed.
 
      **Versions.** The layouts were recorded from Claude Code 2.1.296 and
@@ -278,7 +333,13 @@ Routes: `packages/daemon/src/routes/{transport,transcripts,ask,chat,whoami}.ts`
      characters never widen it. Any other break, and a break inside a word of
      the text, reads `ambiguous` and the send stays unconfirmed. A collapsed paste label, Claude's
      queued-messages label or `Try "…"` suggestion, or another draft is never
-     the message. The default `--verify` matcher above is unchanged.
+     the message. The default `--verify` matcher above is unchanged. Claude
+     Code's box ends at the last rule on the screen; the rows under it up to
+     the footer are a person's statusLine, read by position with the same
+     rule as the seat check above (#2798), so a box with statusLine rows
+     under it reads as one without them, and a blank, prompt-, menu- or
+     dialog-shaped row there leaves it `unrecognized`. The startup Enter
+     guard reads the same region.
    - **The box is empty after Enter on the same pane process.** The capture
      after Enter must show the box empty, with the pane process
      (`#{pane_pid}`) and the seat's binding unchanged.
@@ -467,6 +528,40 @@ agent IS the LLM. The one exception is the explicit CLI flag `rig ask --wake`
 (`packages/cli/src/commands/ask.ts:88`), which runs a headless resume of a
 Claude or Codex session (`claude -p --resume` / `codex exec resume`,
 `packages/cli/src/ask-wake.ts:58`–`60`) to answer one question.
+
+### Current-generation records for `rig walk`
+
+`rig walk` checks a delivered piece against the current conversation through
+`GET /api/sessions/:sessionName/generation-record` (`routes/sessions.ts`).
+Without `sinceBytes`, the route returns record identity and size; with it, the
+route also reads a bounded suffix from the same open file. This terminal-class
+endpoint uses the terminal bearer gate.
+
+For Codex, the current occupant must have a verified identity for its bound
+pane. The route compares tmux's current root PID with the identity's
+`observedPanePid`, falling back to `observedPid` for older verdicts that only
+recorded one PID. Previously it always compared the root with the native Codex
+PID, refusing a verified Codex running beneath a shell or launcher. Recording
+both PIDs lets that wrapper pass without accepting a changed pane root or
+changing the identity schema.
+
+For dual-PID verdicts, the selected thread must also be the thread resolved for
+`observedPid`. All candidate threads still participate in the ambiguity check;
+another process's resolvable thread cannot stand in for a missing or
+unresolvable verified native process. This reuses the same process observation
+and thread lookups, without an additional census.
+
+The existing thread lookup still requires a Codex descendant with one
+resolvable thread, a thread-table record path and a matching rollout header.
+The route rechecks occupant generation, pane binding and root PID after the
+thread lookup. These are bounded observations, not an atomic process snapshot.
+An unresolved identity still returns 409; `rig walk` reports consumption as
+unverified instead of claiming it read the record. Route regressions in
+`packages/daemon/test/walk-consumption-primitives.test.ts` cover shell and
+launcher wrappers, legacy verdicts, root changes, replaced or unresolved native
+processes, and changes during thread resolution with synthetic process
+observations and actual SQLite/JSONL
+fixtures; they do not exercise a live Codex conversation.
 
 ## 5. Chat flow
 

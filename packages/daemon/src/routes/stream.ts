@@ -1,7 +1,10 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { streamSSE } from "hono/streaming";
 import type { EventBus } from "../domain/event-bus.js";
-import type { StreamStore } from "../domain/stream-store.js";
+import { StreamCursorExpiredError, type StreamStore } from "../domain/stream-store.js";
+import { listSubscriptions, readPage, subscribe, unsubscribe } from "../domain/stream-subscriptions.js";
+import { ReaderActionError, readerActions, listReaderActions, recordReaderAction, READER_ACTIONS, type ReaderActionKind } from "../domain/stream-reader-actions.js";
+import { streamIntakeRecord } from "../domain/stream-intake.js";
 import { requireSenderIdentity, resolveRecordedProvenance } from "./require-sender-identity.js";
 import { queryLimit } from "./query-limit.js";
 
@@ -83,13 +86,14 @@ export function streamRoutes(): Hono {
       hintDestination: body.hintDestination ?? null,
       hintTags: body.hintTags ?? null,
       interrupt: body.interrupt,
-      identityProvenance: resolveRecordedProvenance(c, identity), // P21 §4 era-stamp: transport:v1 if the header proved it here, else claimed:v1 (resolveRecordedProvenance degrades)
+      identityProvenance: resolveRecordedProvenance(c, identity), // P21 §4 era-stamp: transport:v1 if the header named the actor here, else claimed:v1 (resolveRecordedProvenance degrades)
     });
     return c.json(item, 201);
   });
 
-  // GET /list — paginated list with filters
-  app.get("/list", (c) => {
+  // Both representations share filtering, ordering, pagination and errors. A separate two-segment
+  // path makes metadata reads safe on older daemons: neither /list nor /:streamItemId can match it.
+  const listItems = (metadataOnly: boolean) => (c: Context) => {
     const parsed = queryLimit(c);
     if (!parsed.ok) return parsed.response;
     const limit = parsed.limit;
@@ -129,19 +133,47 @@ export function streamRoutes(): Hono {
     const includeArchived = c.req.query("includeArchived") === "true";
 
     const store = getStore(c);
-    const items = store.list({
-      limit,
-      afterSortKey,
-      sourceSession,
-      hintDestination,
-      hintTag,
-      since,
-      until,
-      includeArchived,
-      ...(parsedDirection ? { direction: parsedDirection } : {}),
-    });
-    return c.json(items);
-  });
+    try {
+      const items = store.list({
+        limit,
+        afterSortKey,
+        sourceSession,
+        hintDestination,
+        hintTag,
+        since,
+        until,
+        includeArchived,
+        ...(parsedDirection ? { direction: parsedDirection } : {}),
+      });
+      if (!metadataOnly) return c.json(items);
+      // Select fields explicitly: a future body-derived field must not silently enter this response.
+      return c.json(items.map((item) => ({
+        streamItemId: item.streamItemId,
+        tsEmitted: item.tsEmitted,
+        streamSortKey: item.streamSortKey,
+        sourceSession: item.sourceSession,
+        format: item.format,
+        hintType: item.hintType,
+        hintUrgency: item.hintUrgency,
+        hintDestination: item.hintDestination,
+        hintTags: item.hintTags,
+        interrupt: item.interrupt,
+        archivedAt: item.archivedAt,
+      })));
+    } catch (err) {
+      if (!(err instanceof StreamCursorExpiredError)) throw err;
+      let prunedThrough: string | null = null;
+      try {
+        prunedThrough = (store.db.prepare("SELECT pruned_through_ts AS ts FROM stream_retention_marks WHERE id = 1").get() as { ts?: string } | undefined)?.ts ?? null;
+      } catch { /* a daemon database without stream retention */ }
+      return c.json({ error: "stream_cursor_expired", afterSortKey: err.afterSortKey, prunedThrough,
+        message: `No stream item has sort key ${err.afterSortKey}: stream retention pruned it, or it never existed. Items after it may have been pruned too. ` +
+          (prunedThrough ? `--since ${prunedThrough} resumes after the pruned region. ` : "") +
+          "Items kept for their references can be older than that, so for all retained history use your own last seen time or an earlier --since." }, 410);
+    }
+  };
+  app.get("/list", listItems(false));
+  app.get("/list/metadata", listItems(true));
 
   // GET /watch — SSE for new stream.emitted events.
   // MUST precede /:streamItemId so the literal `watch` and `sse` paths
@@ -198,6 +230,86 @@ export function streamRoutes(): Hono {
 
   app.get("/watch", sseHandler);
   app.get("/sse", sseHandler);
+
+  // Slice 22 outcome 9: hub-reader subscriptions and the reader's bounded read. MUST precede /:streamItemId.
+  app.post("/subscriptions", async (c) => {
+    const body = await c.req.json<{ readerSession?: string; hintTags?: unknown; hintType?: unknown; actor?: string }>().catch(() => ({} as never));
+    const identity = requireSenderIdentity(c, { verb: "stream subscribe", bodyClaim: body.actor });
+    if (!identity.ok) return identity.response;
+    const reader = typeof body.readerSession === "string" ? body.readerSession.trim() : "";
+    if (!/^[^@\s]+@[^@\s]+$/.test(reader)) return c.json({ error: "reader_session_invalid", message: "readerSession must be a seat@rig session name" }, 400);
+    const tags = Array.isArray(body.hintTags) ? body.hintTags.filter((x): x is string => typeof x === "string" && x.trim() !== "").map((x) => x.trim()) : [];
+    const type = typeof body.hintType === "string" && body.hintType.trim() ? body.hintType.trim() : null;
+    return c.json(subscribe(getStore(c).db, { readerSession: reader, hintTags: tags, hintType: type, actor: identity.session }));
+  });
+
+  app.get("/subscriptions", (c) => c.json(listSubscriptions(getStore(c).db)));
+
+  app.delete("/subscriptions/:readerSession", (c) => {
+    const reader = c.req.param("readerSession");
+    if (!unsubscribe(getStore(c).db, reader)) return c.json({ error: "subscription_not_found", message: `No stream subscription for ${reader}` }, 404);
+    return c.json({ ok: true, readerSession: reader });
+  });
+
+  // The reader is the transport identity (a body `reader` only when there is none), so a seat advances only its own cursor.
+  app.post("/read", async (c) => {
+    const body = await c.req.json<{ reader?: string; limit?: unknown }>().catch(() => ({} as never));
+    const identity = requireSenderIdentity(c, { verb: "stream read", bodyClaim: body.reader });
+    if (!identity.ok) return identity.response;
+    const page = readPage(getStore(c).db, identity.session, { limit: typeof body.limit === "number" ? body.limit : undefined });
+    if (!page) return c.json({ error: "subscription_not_found", message: `No stream subscription for ${identity.session}; create one with rig stream subscribe ${identity.session}` }, 404);
+    return c.json(page);
+  });
+
+  // Slice 22 outcome 9: a reader's action on an item (act, decline, duplicate), as the transport identity.
+  app.post("/:streamItemId/act", async (c) => {
+    const body = await c.req.json<{ action?: string; workQitemId?: string | null; duplicateOf?: string | null; reason?: string | null; reader?: string }>()
+      .catch(() => ({} as never));
+    const identity = requireSenderIdentity(c, { verb: "stream act", bodyClaim: body.reader });
+    if (!identity.ok) return identity.response;
+    try {
+      return c.json(recordReaderAction(getStore(c).db, { streamItemId: c.req.param("streamItemId"), readerSession: identity.session,
+        action: body.action ?? "", workQitemId: body.workQitemId, duplicateOf: body.duplicateOf, reason: body.reason }), 201);
+    } catch (err) {
+      if (err instanceof ReaderActionError) return c.json({ error: err.code, message: err.message }, err.status);
+      throw err;
+    }
+  });
+
+  app.get("/actions/list", (c) => {
+    const parsed = queryLimit(c, { boundIntoSql: false });
+    if (!parsed.ok) return parsed.response;
+    const mode = c.req.query("mode") || "history";
+    if (mode !== "history" && mode !== "current") return c.json({ error: "mode must be history or current" }, 400);
+    const action = c.req.query("action") || undefined;
+    if (action && !READER_ACTIONS.includes(action as ReaderActionKind)) return c.json({ error: "action must be act, decline or duplicate" }, 400);
+    const range: { since?: string; until?: string } = {};
+    for (const key of ["since", "until"] as const) {
+      const raw = c.req.query(key);
+      if (!raw) continue;
+      const value = normalizeIsoTimestamp(raw);
+      if (!value || hasSubMillisecondPrecision(raw)) return c.json({ error: `${key} must be a valid ISO timestamp with at most millisecond precision` }, 400);
+      range[key] = value;
+    }
+    if (range.since && range.until && range.since > range.until) return c.json({ error: "since must not be after until" }, 400);
+    return c.json(listReaderActions(getStore(c).db, { mode, limit: parsed.limit, ...range,
+      action: action as ReaderActionKind | undefined, streamItemIds: c.req.queries("streamItemId"),
+      hintTag: c.req.query("hintTag") || undefined, sourceSession: c.req.query("sourceSession") || undefined,
+      readerSession: c.req.query("readerSession") || undefined, afterActionId: c.req.query("afterActionId") || undefined }));
+  });
+
+  app.get("/:streamItemId/actions", (c) => {
+    const id = c.req.param("streamItemId");
+    return c.json({ streamItemId: id, ...readerActions(getStore(c).db, id) });
+  });
+
+  // Where intake recorded the item, if it did: the row it opened or the pending row it was added to (null for neither).
+  app.get("/:streamItemId/intake", (c) => {
+    const store = getStore(c);
+    const item = store.getById(c.req.param("streamItemId"));
+    if (!item) return c.json({ error: "stream item not found" }, 404);
+    return c.json({ streamItemId: item.streamItemId, intake: streamIntakeRecord(store.db, item) });
+  });
 
   // GET /:streamItemId — fetch one
   app.get("/:streamItemId", (c) => {

@@ -83,9 +83,17 @@ export class HealthDiagnosisService {
   }
   list(refresh = true) {
     // Refuse a truncated ownership census rather than treating a hidden occurrence as absent.
-    const rows = this.deps.queue.list({ tag: "health-diagnosis", limit: 10000 });
+    // Occurrences are the rows in this id namespace that carry the tag (show checks both on the fresh row), so the
+    // census reads that primary-key range only. Matching the tag across every queue row held the event loop for
+    // seconds on a long-lived queue, once a minute while diagnosis is enabled. An ORDER BY in SQL can lead the planner
+    // back to a scan in creation order, so the ids are sorted here, newest created first.
+    const prefix = this.id("");
+    const rows = this.deps.queue.db.prepare(`SELECT qitem_id, ts_created FROM queue_items
+      WHERE qitem_id >= ? AND qitem_id < ? AND EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = ?) LIMIT ?`)
+      .all(prefix, `${prefix.slice(0, -1)}.`, "health-diagnosis", 10000) as Array<{ qitem_id: string; ts_created: string }>;
     if (rows.length === 10000) throw new Error("health_diagnosis_census_truncated");
-    const occurrences = rows.filter((r) => this.owns(r)).map((r) => this.show(r.qitemId, false));
+    const ids = rows.sort((a, b) => (a.ts_created < b.ts_created ? 1 : a.ts_created > b.ts_created ? -1 : 0)).map((r) => r.qitem_id);
+    const occurrences = ids.map((id) => this.show(id, false));
     if (!refresh) return occurrences;
     const current = new Map(this.deps.projection.records().map((finding) => [finding.id, finding]));
     return occurrences.map((o) => {
@@ -132,7 +140,9 @@ export class HealthDiagnosisService {
         continue;
       }
       const age = now - Date.parse(finding.lastObservedAt ?? "");
-      if (!Number.isFinite(age) || age < 0 || age > effective.policy.freshnessSeconds * 1000) {
+      // A quiet ceremony suspicion with no occurrence yet is admitted at any age: the read is current (suspected
+      // requires fresh) and cooldown bounds the rate. Re-presenting an existing occurrence still needs recent activity.
+      if (!Number.isFinite(age) || age < 0 || (age > effective.policy.freshnessSeconds * 1000 && !(suspected && !old))) {
         actions.push({ ...base, action: "deferred", reason: "source is stale or contradictory" }); continue;
       }
       if (old && finding.ceremony?.stage === "confirmed" && old.row.destinationSession === policy.owner
@@ -150,6 +160,9 @@ export class HealthDiagnosisService {
       }
       if (now - latestOwnerPresentation < policy.cooldownSeconds * 1000) {
         actions.push({ ...base, action: "deferred", reason: "owner cooldown" }); continue;
+      }
+      if (old && this.deps.queue.deliveryDrains.holds(old.row.destinationSession)) {
+        actions.push({ ...base, action: "deferred", reason: "delivery drain" }); continue;
       }
       actions.push({ ...base, action: old ? "represent" : "create" });
       latestOwnerPresentation = now;
@@ -258,6 +271,8 @@ export class HealthDiagnosisService {
     if (current.finding.ceremony && (current.finding.status !== "active" || current.finding.ceremony.stage !== "confirmed")) throw new Error("health_human_requires_confirmed_active_episode");
     if (healthHash(this.deps.policy.read().policy.human) !== healthHash(human)) throw new Error("health_human_policy_changed");
     const row = this.deps.queue.getById(id) ?? await this.deps.queue.create({ qitemId: id, sourceSession: actor, destinationSession: human.address, identityProvenance, wakeTrigger: "openrig",
+      // Already selected by the health policy as something the person must hear about: an alert.
+      humanAlert: true,
       body: JSON.stringify({ diagnosis: qitemId, finding: diagnosis.finding, disposition: diagnosis.disposition }, null, 2),
       summary: `System Health: ${diagnosis.finding.summary}`, evidenceRef: qitemId, tags: ["health-human", diagnosis.finding.id] });
     return { qitemId: row.qitemId, deliveryOutcome: row.deliveryOutcome ?? "pending", nextInspection: `rig queue transitions ${row.qitemId}` };

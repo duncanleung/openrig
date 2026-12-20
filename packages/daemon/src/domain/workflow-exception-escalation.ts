@@ -1,5 +1,5 @@
 import { packetScopeTags, readInstanceScope } from "./workflow-scope.js";
-import { findQueueRecovery, recoveryId, recoveryTag } from "./queue-recovery.js";
+import { findQueueRecovery, freshRecoveryId, recoveryTag } from "./queue-recovery.js";
 // OPR.0.4.6.WF5 FR-2 class (b): detection-time exception items for
 // STUCK/OVERDUE instances.
 //
@@ -25,6 +25,7 @@ import { QueueRepositoryError, type QueueRepository } from "./queue-repository.j
 import type { WorkflowDeadlineVerdict } from "./workflow-deadline.js";
 import {
   classifyDeadlineVerdict,
+  WORKFLOW_EXCEPTION_TAG_ROWS,
   workflowExceptionTags,
   type WorkflowExceptionClass,
 } from "./workflow-exception.js";
@@ -57,12 +58,14 @@ export interface StuckExceptionDeps {
    *  spec not cached; registered-human selection applies.
    *  OPR.0.4.6.FAC1 (arch Q3): boundRig = the stuck instance's bound
    *  rig (read from workflow_instances at detection time) so the
-   *  orchestrator-role dial position resolves capability-aware. */
+   *  orchestrator-role dial position resolves capability-aware.
+   *  instanceId (#2607) = the stuck instance, so the route comes from the spec that instance runs. */
   resolveRoute: (
     workflowName: string,
     workflowVersion: string,
     exceptionClass: WorkflowExceptionClass,
     boundRig?: string | null,
+    instanceId?: string,
   ) => ExceptionRoute | null;
   humanFallbackSeat?: WorkflowHumanDestination;
   log?: (line: string) => void;
@@ -83,7 +86,7 @@ export function makeEnsureStuckExceptionItem(deps: StuckExceptionDeps): EnsureSt
     const open = deps.db
       .prepare(
         `SELECT qitem_id, destination_session FROM queue_items
-         WHERE json_valid(tags)
+         WHERE ${WORKFLOW_EXCEPTION_TAG_ROWS} AND json_valid(tags)
            AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)
            AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)
            AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)
@@ -116,7 +119,7 @@ export function makeEnsureStuckExceptionItem(deps: StuckExceptionDeps): EnsureSt
       detectionBoundRig = row?.bound_rig ?? null;
     }
     const route =
-      deps.resolveRoute(input.workflowName, input.workflowVersion, "stuck_overdue", detectionBoundRig) ?? {
+      deps.resolveRoute(input.workflowName, input.workflowVersion, "stuck_overdue", detectionBoundRig, stuckInstanceId) ?? {
         position: "fallback" as const,
         destinationSession: workflowHumanDestination(deps.humanFallbackSeat),
         tier: "human-gate",
@@ -135,9 +138,12 @@ export function makeEnsureStuckExceptionItem(deps: StuckExceptionDeps): EnsureSt
       `evidence: ${evidenceRef}\n` +
       `resolve: inspect the current owner and deadline; packet age alone does not establish idle. This item clears when the instance leaves the exception state.`;
     const scopeTags = packetScopeTags(readInstanceScope(deps.db, e.instanceId), e.stepId);
-    const createItem = (destination: string, tier: string) =>
+    // Routed to the person, a stuck workflow is an approval whose wait costs now: alert them.
+    const createItem = (destination: string, tier: string, toPerson: boolean) =>
       deps.queueRepo.create({
-        qitemId: recoveryId(deps.db, e.packetId),
+        // Past a per-row stuck-sweep finding folded into a backlog notice (#2988): the lookup above skips it, and its id
+        // isn't this episode's to reuse.
+        qitemId: freshRecoveryId(deps.db, e.packetId),
         sourceSession: input.createdBySession,
         destinationSession: destination,
         body,
@@ -148,15 +154,20 @@ export function makeEnsureStuckExceptionItem(deps: StuckExceptionDeps): EnsureSt
         tags: [...workflowExceptionTags(exception.identity), recoveryTag(e.packetId), ...scopeTags],
         summary: exception.reason,
         evidenceRef,
+        ...(toPerson ? { humanAlert: true } : {}),
       });
     let created;
-    try {
-      created = await createItem(route.destinationSession, route.tier);
-    } catch (error) {
-      if (!(error instanceof QueueRepositoryError) || error.code !== "unknown_destination_rig" || route.humanRouted) throw error;
-      // An unavailable agent rig may use the registered human fallback.
-      // Other admission/storage failures retain their original diagnosis.
-      created = await createItem(workflowHumanDestination(deps.humanFallbackSeat), "human-gate");
+    if (!route.humanRouted && !deps.queueRepo.acceptsDestination(route.destinationSession)) {
+      created = await createItem(workflowHumanDestination(deps.humanFallbackSeat), "human-gate", true);
+    } else {
+      try {
+        created = await createItem(route.destinationSession, route.tier, route.humanRouted === true);
+      } catch (error) {
+        if (!(error instanceof QueueRepositoryError) || error.code !== "unknown_destination_rig" || route.humanRouted) throw error;
+        // An unavailable agent rig may use the registered human fallback.
+        // Other admission/storage failures retain their original diagnosis.
+        created = await createItem(workflowHumanDestination(deps.humanFallbackSeat), "human-gate", true);
+      }
     }
     log(
       `workflow exception: stuck_overdue item ${created.qitemId} created for instance ${e.instanceId} (step ${e.stepId ?? "?"}, ${route.position})`,

@@ -30,6 +30,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { realRuntimesRequested, writeRuntimeStubs } from "./stub-runtimes.js";
+import { installTmuxFixtureSweep, sweepStaleTmuxServers } from "./tmux-fixture-sweep.js";
 
 export function fixtureUserHomeEnv(userHome: string, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
   return { HOME: userHome, ...(platform === "win32" ? { USERPROFILE: userHome } : {}) };
@@ -39,16 +40,18 @@ export function fixtureUserHomeEnv(userHome: string, platform: NodeJS.Platform =
 // Tests can still set explicit overrides after setup; test/provider opt-in flags
 // are not instance selectors and remain untouched.
 for (const key of [
-  "URL", "PORT", "HOST", "BIND_HOST", "HOST_SELECTED", "DB",
+  "URL", "PORT", "HOST", "BIND_HOST", "HOST_SELECTED", "DB", "TMUX_SERVER",
   "TRANSCRIPTS_PATH", "WORKSPACE_ROOT", "WORKSPACE_SLICES_ROOT",
   "WORKSPACE_STEERING_PATH", "WORKSPACE_SPECS_ROOT", "WORKSPACE_PROJECTS_ROOT",
   "WORKSPACE_CATALOG_PATH", "TOPOLOGY_ROOT", "CONTEXT_ROOT", "CONTEXT_PACKS_ROOT",
   "SKILLS_ROOT", "SHARED_DOCS_ROOT", "FILES_ALLOWLIST", "PROGRESS_SCAN_ROOTS",
-  "SESSION_NAME", "NODE_ID", "RIG_ID", "AUTH_BEARER_TOKEN", "TERMINAL_BEARER_TOKEN",
+  "SESSION_NAME", "NODE_ID", "RIG_ID", "OCCUPANT_GENERATION", "AUTH_BEARER_TOKEN", "TERMINAL_BEARER_TOKEN",
   // Slice 15: a seat with compact output on must not change what the suite prints.
   "OUTPUT_COMPACT",
   // Slice 01: a seat with usage windows on must not change what the suite reads.
   "PROVIDER_USAGE_WINDOWS",
+  // A seat whose setup recorded a provider choice must not change which kernel variant the suite picks.
+  "PROVIDER_SELECTED",
   // A seat with input-box verification on must not change what the transport suites verify.
   "TRANSPORT_VERIFY_INPUT_BOX",
   "TRANSPORT_LOCAL_USER_GUARD",
@@ -56,9 +59,22 @@ for (const key of [
   delete process.env[`OPENRIG_${key}`];
   delete process.env[`RIGGED_${key}`];
 }
+// A suite run from a Rex block must not make the CLI and TUI pick Rex, or reach the person's Rex server.
+for (const key of ["REX_SESSION", "REX_BLOCK", "REX_SERVER", "REX_BIN_DIR", "REX_CLIENT"]) delete process.env[key];
+if (process.env["TERM_PROGRAM"] === "rex") delete process.env["TERM_PROGRAM"];
+// Likewise, an Orca terminal running the suite is not a test fixture's placement target.
+for (const key of ["ORCA_TERMINAL_HANDLE", "ORCA_WORKSPACE_ID", "ORCA_WORKTREE_ID"]) delete process.env[key];
+if (process.env["TERM_PROGRAM"]?.toLowerCase() === "orca") delete process.env["TERM_PROGRAM"];
 
 // (2) FORCE a fixture-scoped home — BEFORE importing openrig-compat (whose
 // OPENRIG_HOME const is eager). Node builtins above do not load it; the dynamic
+
+// Native-suite tmux fixtures leak as daemons past the worker: sweep this worker's own
+// fixtures (openrig-fx-<pid>-…, see tmux-fixture-sweep.ts) on exit/signals and reap
+// dead-worker residue now (idempotent; servers without the fixture prefix, including
+// the operator's default socket, are never touched).
+installTmuxFixtureSweep();
+sweepStaleTmuxServers();
 // imports below run only AFTER this assignment, so the const captures the fixture.
 // ONE stable fixture home per worker. setupFiles runs per test FILE, but
 // openrig-compat's OPENRIG_HOME const is captured ONCE per worker — a fresh per-file
@@ -66,6 +82,17 @@ for (const key of [
 // 1), which flakes any test reading one vs the other under suite ordering. So reuse a
 // fixture home already established in this worker. Named as a realistic `.openrig`-style
 // home (still fixture-scoped via the marker) so path-shape assertions hold against it.
+// Where the fixture home and the worker TMPDIR go: the given temp folder with its symlinks resolved, so a path a
+// test builds and the same path the product resolves are spelled alike. macOS's default is a per-user folder under
+// /var/folders, ~57 characters once resolved, which leaves too little of the 104-byte Unix socket cap for the tmux
+// and daemon sockets under it; in its place the base is /tmp, resolved (/private/tmp), as the CI job gets by running
+// with a short resolved TMPDIR. This includes explicit overrides under /private/var/folders; set
+// OPENRIG_TEST_KEEP_TMPDIR=1 to preserve those exactly. Other roots are kept. mkdtemp makes each folder 0700.
+// A package that keeps its TMPDIR (OPENRIG_TEST_KEEP_TMPDIR=1) keeps it here too, unresolved.
+const keepTmpdir = process.env["OPENRIG_TEST_KEEP_TMPDIR"] === "1";
+const givenTmp = fs.realpathSync(os.tmpdir());
+const tmpBase = keepTmpdir ? os.tmpdir()
+  : process.platform === "darwin" && givenTmp.startsWith("/private/var/folders/") ? fs.realpathSync("/tmp") : givenTmp;
 const existingHome = process.env["OPENRIG_HOME"];
 let createdHome: string | undefined;
 let createdTmp: string | undefined;
@@ -73,7 +100,7 @@ const fixtureHome =
   existingHome && fs.existsSync(path.join(existingHome, ".openrig-fixture"))
     ? existingHome
     : (() => {
-        const h = fs.mkdtempSync(path.join(os.tmpdir(), ".openrig-test-fixture-home-"));
+        const h = fs.mkdtempSync(path.join(tmpBase, ".openrig-test-fixture-home-"));
         fs.writeFileSync(path.join(h, ".openrig-fixture"), "");
         createdHome = h;
         // The worker's own TMPDIR, so every os.tmpdir() mkdtemp a test makes lands in a directory removed with
@@ -81,8 +108,8 @@ const fixtureHome =
         // and a Unix socket path is capped (104 bytes on macOS, where TMPDIR is already ~49 long).
         // A package whose tests are tied to the length of the temp path (the tui's Unix socket tests) opts out with
         // test.env OPENRIG_TEST_KEEP_TMPDIR=1 in its vitest config and keeps the TMPDIR it was given.
-        if (process.env["OPENRIG_TEST_KEEP_TMPDIR"] !== "1") {
-          createdTmp = fs.mkdtempSync(path.join(os.tmpdir(), "o-"));
+        if (!keepTmpdir) {
+          createdTmp = fs.mkdtempSync(path.join(tmpBase, "o-"));
           process.env["TMPDIR"] = createdTmp;
         }
         return h;
@@ -97,10 +124,24 @@ const fixtureHome =
 if (createdHome) {
   const home = createdHome;
   const tmp = createdTmp;
+  // What of the worker TMPDIR to remove: all of it, unless a test retained a folder in it (a scenario scaffold whose
+  // daemon isn't confirmed gone). Then that folder stays and the rest goes. A retained folder is registered on
+  // `process`, which outlasts a test file's module registry and needs no disk, and marked `.openrig-retained`.
+  const registered = () =>
+    [...((process as unknown as Record<symbol, Set<string> | undefined>)[Symbol.for("openrig.test.retained-roots")] ?? [])];
+  const disposable = (dir: string) => {
+    const isKept = (entry: string) => fs.existsSync(path.join(entry, ".openrig-retained"))
+      || registered().some((root) => root === entry || root.startsWith(entry + path.sep));
+    try {
+      const entries = fs.readdirSync(dir).map((entry) => path.join(dir, entry));
+      const others = entries.filter((entry) => !isKept(entry));
+      return others.length === entries.length ? [dir] : others;
+    } catch { return registered().length ? [] : [dir]; }
+  };
   const remove = () => {
     if (!fs.existsSync(path.join(home, ".openrig-fixture"))) return;
     // A failed removal (busy, permissions) must not turn a signal or a clean exit into a crash.
-    for (const dir of [home, `${home}-user-home`, ...(tmp ? [tmp] : [])]) {
+    for (const dir of [home, `${home}-user-home`, ...(tmp ? disposable(tmp) : [])]) {
       try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* leave it: the worker is ending */ }
     }
   };
@@ -111,10 +152,12 @@ if (createdHome) {
 }
 process.env["OPENRIG_HOME"] = fixtureHome;
 delete process.env["RIGGED_HOME"];
-// Compaction packets default to the shared /tmp/claude-compaction-restore that real seats use. Give every test a
-// folder under the fixture home instead (removed with it), so a test that forgets its own root can't write there
-// and a seat's value can't reach the suite. Tests that set their own root still do.
+// Compaction packets default to the OpenRig home's run/compaction-restore. Give every test its own folder under the
+// fixture home as well (removed with it), so a test that forgets its own root can't share one and a seat's value
+// can't reach the suite. Tests that set their own root still do.
 process.env["OPENRIG_COMPACTION_OUT_ROOT"] = path.join(fixtureHome, "compaction-packets");
+// A seat's launch names its own packet folder; a suite run from a seat never inherits it.
+delete process.env["OPENRIG_COMPACTION_PACKET_ROOT"];
 // Legacy ~/.rigged discovery and ordinary home-based config must also stay local
 // to this fixture. Merely changing HOME would not override OPENRIG_HOME or DB.
 // Keep ordinary user files outside the state root, as in a real installation.
@@ -162,3 +205,39 @@ assertFixtureScopedHome(OPENRIG_HOME);
 // in-process fixture registers its origin (allowFetchTarget) when it binds.
 const { installFetchGuard } = await import("../packages/cli/test/fetch-guard.js");
 installFetchGuard();
+
+// Close-all discovers tmux sessions even in an otherwise Herdr-only test.
+// Consumer suites own their scopes and clean their servers before retiring roots.
+// Reject sockets outside registered roots before the service reaches an executor.
+// This is a test-only dependency wrapper; the production class remains real.
+if (process.env["VITEST"]) {
+  const { vi } = await import("vitest");
+  const { assertPrivateTerminalTmux } = await import("./terminal-tmux-isolation.js");
+  vi.doMock("../packages/daemon/src/domain/terminal/terminal-service.js", async (importOriginal) => {
+    const actual = await importOriginal<typeof import("../packages/daemon/src/domain/terminal/terminal-service.js")>();
+    const server = await import("../packages/daemon/src/adapters/tmux-server.js");
+    return { ...actual, TerminalService: class TerminalService extends actual.TerminalService {
+      private closeAllDepth = 0;
+      constructor(deps: import("../packages/daemon/src/domain/terminal/terminal-service.js").TerminalServiceDeps) {
+        let instance: TerminalService;
+        // Keep live fixture mutations visible, as the production constructor does.
+        super(new Proxy(deps, { get(target, property, receiver) {
+          if (property !== "tmuxServerArgs") return Reflect.get(target, property, receiver);
+          return () => {
+            const args = target.tmuxServerArgs?.() ?? server.daemonTmuxServerArgs();
+            // Composition only embeds this value in a plan. Close-all can execute
+            // against it, so every read during that operation remains guarded.
+            if (instance.closeAllDepth > 0) assertPrivateTerminalTmux(args, process.env);
+            return args;
+          };
+        } }));
+        instance = this;
+      }
+      override async closeAll(req: Parameters<typeof actual.TerminalService.prototype.closeAll>[0]) {
+        this.closeAllDepth++;
+        try { return await super.closeAll(req); }
+        finally { this.closeAllDepth--; }
+      }
+    } };
+  });
+}

@@ -107,7 +107,7 @@ describe("Bootstrap CLI", () => {
         res.end(JSON.stringify({ status: "failed", errors: ["server error"] }));
       }
     });
-    await new Promise<void>((resolve) => { server.listen(0, resolve); });
+    await new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve); });
     port = (server.address() as { port: number }).port;
   });
 
@@ -228,7 +228,7 @@ describe("Bootstrap CLI", () => {
       res.writeHead(500, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ status: "failed", stages: [], errors: ["internal error"], warnings: [] }));
     });
-    await new Promise<void>((resolve) => { failServer.listen(0, resolve); });
+    await new Promise<void>((resolve) => { failServer.listen(0, "127.0.0.1", resolve); });
     const failPort = (failServer.address() as { port: number }).port;
 
     const prog = new Command();
@@ -316,7 +316,7 @@ describe("Bootstrap CLI", () => {
         errors: ["brew install failed"], warnings: [],
       }));
     });
-    await new Promise<void>((resolve) => { partialServer.listen(0, resolve); });
+    await new Promise<void>((resolve) => { partialServer.listen(0, "127.0.0.1", resolve); });
     const partialPort = (partialServer.address() as { port: number }).port;
 
     const prog = new Command();
@@ -342,7 +342,7 @@ describe("Bootstrap CLI", () => {
         warnings: [],
       }));
     });
-    await new Promise<void>((resolve) => { invalidPlanServer.listen(0, resolve); });
+    await new Promise<void>((resolve) => { invalidPlanServer.listen(0, "127.0.0.1", resolve); });
     const invalidPort = (invalidPlanServer.address() as { port: number }).port;
 
     const prog = new Command();
@@ -376,7 +376,7 @@ describe("Bootstrap CLI", () => {
         warnings: [],
       }));
     });
-    await new Promise<void>((resolve) => { failedApplyServer.listen(0, resolve); });
+    await new Promise<void>((resolve) => { failedApplyServer.listen(0, "127.0.0.1", resolve); });
     const failedPort = (failedApplyServer.address() as { port: number }).port;
 
     const prog = new Command();
@@ -400,7 +400,7 @@ describe("Bootstrap CLI", () => {
       let body = "";
       req.on("data", (chunk: Buffer) => { body += chunk; });
       req.on("end", () => {
-        if (url === "/api/specs/library") {
+        if (url === "/api/specs/library" || url === "/api/specs/library?include_builtins=true") {
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify([{ id: "lib1", name: "my-lib-rig", sourcePath: "/specs/my-lib-rig.yaml", kind: "rig", version: "0.2", sourceType: "user_file" }]));
         } else if (url.includes("/api/bootstrap")) {
@@ -414,7 +414,7 @@ describe("Bootstrap CLI", () => {
         }
       });
     });
-    await new Promise<void>((resolve) => { libServer.listen(0, resolve); });
+    await new Promise<void>((resolve) => { libServer.listen(0, "127.0.0.1", resolve); });
     const libPort = (libServer.address() as { port: number }).port;
 
     const prog = new Command();

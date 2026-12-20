@@ -1,3 +1,6 @@
+import type { HerdrViewer, ViewerKey, ViewerResult } from "./herdr-viewer.js";
+import type { HerdrFollowView } from "./herdr-follow-view.js";
+import type { FollowControls } from "./terminal-follow-policy.js";
 // OPR.0.4.6.02 C2+FB4 — the herdr TerminalProvider (the proof-gated primary
 // provider). Arm's-length AGPL: it drives the installed herdr's local control
 // SOCKET through the injected `HerdrTransport` (see herdr-transport.ts) and
@@ -21,7 +24,8 @@
 //    label embeds a per-launch token — and `layout.apply` itself is
 //    empirically non-idempotent (the four-reapply capture shows a re-apply
 //    minting tab t3, never replacing t2), so a re-open can never clobber a
-//    previous view.
+//    previous view. Only an open that asks for it (`reuseLive`, #3052) focuses a workspace that still shows
+//    the same plan with every tile attached instead.
 //  - Pane labels ride the layout.apply pane nodes' `label` field (AC-7
 //    `<agent> · <slice>`) — the captures show the label echoed per pane, so
 //    no separate `pane rename` pass is needed (there is no `pane rename` CLI
@@ -55,11 +59,13 @@
 // herdr 0.7.1's socket API (`herdr tab focus|close <tab_id>`); a refusal of either
 // is reported as a note, never as a failed seat.
 
+import { randomUUID } from "node:crypto";
 import type {
   AbsentSeat,
   ComposedPane,
   ComposedView,
   DegradedSeat,
+  OpenViewOptions,
   OpenViewResult,
   ProviderLiveness,
   ProviderStatus,
@@ -70,7 +76,11 @@ import type {
   HerdrTransport,
   HerdrTransportFactory,
 } from "./herdr-transport.js";
-import { autoGridCols } from "../cmux-layout-service.js";
+import { blankShellArgv } from "./login-shell.js";
+import { findLiveHerdrWorkspace, fixedSizeWorkspaceNote, type LiveWorkspaceReaders, type LiveWorkspaceSearch } from "./herdr-live-workspace.js";
+import { shellQuote } from "../../adapters/shell-quote.js";
+import { sameIdSet } from "./rig-viewer-records.js";
+import { buildTileGrid, planTileLabels, type TileGrid, type TileNodes } from "./tile-layout.js";
 
 /** Sentinel host for herdr-surface degrades (a pane herdr itself failed to render). */
 const HERDR_SURFACE_HOST = "herdr";
@@ -78,8 +88,8 @@ const HERDR_SURFACE_HOST = "herdr";
 /** The degrade reason for a seat whose pane was already gone right after its page applied (#707). */
 export const HERDR_PANE_EXITED_REASON = "the pane had already exited when OpenRig checked right after herdr opened it";
 
-/** The note when the pane listing can't confirm a page's panes; its seats stay listed as opened. */
-export const HERDR_PANES_UNCONFIRMED_NOTE = "herdr's pane list couldn't confirm the panes after layout, so those seats are listed as opened without that check.";
+/** The note for accepted layouts whose seat panes cannot be confirmed. */
+export const HERDR_PANES_UNCONFIRMED_NOTE = "herdr could not confirm these panes after layout; unconfirmed seats are reported as degraded. Inspect the terminal before retrying.";
 
 const normalLabel = (label: string): string => label.trim().replace(/\s+/g, " ");
 
@@ -95,10 +105,10 @@ function labelMatches(listed: string, composed: string): boolean {
  * the workspace's panes right after a page applies finds seats whose pane is already gone. There is
  * no wait, so only a pane that exited before this read is seen.
  *
- * It fails safe: a seat is degraded only when the listing positively shows the page's tab, and
+ * A seat is known gone only when the listing positively shows the page's tab, and
  * either another seat's label from the same apply is matched there (so labels compare) or the tab
  * holds nothing but blank filler panes. A missing tab, an empty or unreadable listing, or labels
- * that match nothing keep today's `opened`, with a note.
+ * that match nothing are explicitly unconfirmed rather than counted as opened.
  */
 export async function exitedSeats(
   transport: HerdrTransport,
@@ -107,9 +117,13 @@ export async function exitedSeats(
   pagePanes: ComposedPane[],
   blanks: number,
   notes: string[],
+  unknown = new Set<string>(),
+  observedTabPaneIds?: string[],
+  observedAllTabIds?: Set<string>,
 ): Promise<Set<string>> {
   const gone = new Set<string>();
-  const unconfirmed = (): Set<string> => {
+  const unconfirmed = (seats = pagePanes): Set<string> => {
+    for (const pane of seats) unknown.add(pane.seat);
     if (!notes.includes(HERDR_PANES_UNCONFIRMED_NOTE)) notes.push(HERDR_PANES_UNCONFIRMED_NOTE);
     return gone;
   };
@@ -120,26 +134,33 @@ export async function exitedSeats(
     return unconfirmed();
   }
   if (!Array.isArray(listed)) return unconfirmed();
+  if (observedAllTabIds) {
+    observedAllTabIds.clear();
+    for (const entry of listed) {
+      if (entry && typeof entry === "object" && typeof (entry as Record<string, unknown>)["tab_id"] === "string") {
+        observedAllTabIds.add((entry as Record<string, unknown>)["tab_id"] as string);
+      }
+    }
+  }
   const live = listed.filter((p): p is Record<string, unknown> =>
     p !== null && typeof p === "object" && (p as Record<string, unknown>)["tab_id"] === tabId);
   if (live.length === 0) return unconfirmed();
-  if (!live.every((p) => typeof p["label"] === "string")) {
-    // Panes without labels can't be told apart, so a loss is only counted.
-    const missing = pagePanes.length + blanks - live.length;
-    if (missing > 0) notes.push(`${missing} pane(s) exited right after opening. herdr's pane list doesn't say which, so those seats stay listed as opened.`);
-    return gone;
+  if (observedTabPaneIds && live.every((p) => typeof p["pane_id"] === "string" && (p["pane_id"] as string).length > 0)) {
+    for (const p of live) observedTabPaneIds.push(p["pane_id"] as string);
   }
-  const liveLabels = live.map((p) => p["label"] as string);
+  // Herdr omits the optional label on blank filler panes (#2747).
+  if (!live.every((p) => !("label" in p) || typeof p["label"] === "string")) return unconfirmed();
+  const liveLabels = live.map((p) => (p["label"] ?? "") as string);
   // A seat whose label is blank can't be matched, and can't be told apart from a filler pane.
   const blankSeats = pagePanes.filter((pane) => normalLabel(pane.label) === "");
-  // Blank filler panes run `sh` and stay. A tab holding exactly the fillers, all blank-labelled, has
+  // Blank filler panes run a shell and stay. A tab holding exactly the fillers, all blank-labelled, has
   // lost every seat pane. Labels are read first: a seat label anywhere means this rule doesn't apply,
   // and neither does a blank-labelled seat, which would look like a filler.
   if (blankSeats.length === 0 && live.length === blanks && liveLabels.every((l) => normalLabel(l) === "")) {
     for (const pane of pagePanes) gone.add(pane.seat);
     return gone;
   }
-  if (blankSeats.length > 0) unconfirmed();
+  if (blankSeats.length > 0) unconfirmed(blankSeats);
   if (!pagePanes.some((pane) => liveLabels.some((l) => labelMatches(l, pane.label)))) return unconfirmed();
   const perLabel = new Map<string, ComposedPane[]>();
   for (const pane of pagePanes) {
@@ -147,17 +168,32 @@ export async function exitedSeats(
     if (key === "") continue; // never attributed; the note above says so
     perLabel.set(key, [...(perLabel.get(key) ?? []), pane]);
   }
+  // A short label may be another seat's truncated label, even when it is exact for one seat.
+  // Resolve overlapping candidates only when exact occurrences account for every candidate seat.
+  const exactLiveCounts = new Map<string, number>();
+  for (const liveLabel of liveLabels) {
+    const exact = normalLabel(liveLabel);
+    exactLiveCounts.set(exact, (exactLiveCounts.get(exact) ?? 0) + 1);
+  }
+  const liveMatches = liveLabels.map(liveLabel => [...perLabel.keys()].filter(label => labelMatches(liveLabel, label)));
+  for (const matches of liveMatches) {
+    if (matches.length > 1 && !matches.every(label => exactLiveCounts.get(label) === perLabel.get(label)!.length)) {
+      unconfirmed(matches.flatMap(label => perLabel.get(label)!));
+    }
+  }
   const shared: string[] = [];
   for (const [label, seats] of perLabel) {
-    const alive = liveLabels.filter((l) => labelMatches(l, label)).length;
+    const alive = liveLabels.filter((liveLabel, index) => normalLabel(liveLabel) === label
+      || (liveMatches[index]!.length === 1 && liveMatches[index]![0] === label)).length;
     if (seats.length === 1) {
-      if (alive === 0) gone.add(seats[0]!.seat);
+      if (alive === 0 && !unknown.has(seats[0]!.seat)) gone.add(seats[0]!.seat);
     } else if (alive < seats.length) {
       shared.push(label);
+      unconfirmed(seats);
     }
   }
   if (shared.length > 0) {
-    notes.push(`A pane labelled ${shared.map((l) => `"${l}"`).join(", ")} exited right after opening. Several seats share that label, so they stay listed as opened.`);
+    notes.push(`A pane labelled ${shared.map((l) => `"${l}"`).join(", ")} exited right after opening. Several seats share that label, so their panes are unconfirmed.`);
   }
   return gone;
 }
@@ -180,30 +216,8 @@ export interface HerdrSplitNode {
 
 export type HerdrLayoutNode = HerdrPaneNode | HerdrSplitNode;
 
-/**
- * Combine N nodes into an equal N-way strip along one direction. PURE.
- * Equal N-way BSP is first-vs-rest at ratio 1/N, recursively 1/(N-1) —
- * NOT midpoint 0.5 (the VM-reproduced defect: alternating 0.5 splits gave
- * N=7 a 4×2 layout with one double-width cell instead of the promised 3×3).
- */
-export function equalStrip(nodes: HerdrLayoutNode[], direction: "right" | "down"): HerdrLayoutNode {
-  if (nodes.length === 1) return nodes[0]!;
-  return {
-    type: "split",
-    direction,
-    ratio: 1 / nodes.length,
-    first: nodes[0]!,
-    second: equalStrip(nodes.slice(1), direction),
-  };
-}
-
-/** An inert blank pane — pads an incomplete grid rectangle (cmux's blank-surface precedent). */
-function blankPane(): HerdrPaneNode {
-  return { type: "pane", label: "", command: ["sh"] };
-}
-
 /** Herdr's own agent label for a seat's runtime, or null when Herdr doesn't recognise it. */
-function herdrAgent(pane: ComposedPane): "claude" | "codex" | "pi" | null {
+export function herdrAgent(pane: ComposedPane): "claude" | "codex" | "pi" | null {
   return pane.runtime === "claude-code" ? "claude" : pane.runtime === "codex" ? "codex" : pane.runtime === "pi" ? "pi" : null;
 }
 
@@ -228,36 +242,20 @@ function herdrResumeArgv(pane: ComposedPane, tile: string): string[] | null {
 }
 
 /** Rounds of the restart-command report, half a second apart: about 3 s for Herdr to detect each tile's agent. */
-const RESUME_REPORT_ROUNDS = 7;
-const RESUME_REPORT_INTERVAL_MS = 500;
+export const RESUME_REPORT_ROUNDS = 7;
+export const RESUME_REPORT_INTERVAL_MS = 500;
 
-/**
- * Build an equal grid for one page. Explicit columns are capped to its pane
- * count, as in cmux; otherwise use the UI TerminalLauncher `suggestLayout` —
- * cols = ceil(sqrt(N)), rows = ceil(N/cols): N=2 → 2×1, N=5 → 3×2, N=7 → 3×3
- * (cols×rows). An incomplete rectangle is padded with inert blank panes so
- * every cell is the same size; blanks are layout filler only — they are never
- * reported as opened seats. Each real leaf runs the composer's shell
- * `paneCommand` via `["sh","-c",…]` so the composed quoting (read-only `-r`,
- * ssh-wrap) is preserved; a known Claude/Codex/Pi runtime adds Herdr's detection
- * hint. Rows are built as equal `right` strips,
- * then combined with equal `down` strips.
- */
-export function buildGridRoot(panes: ComposedPane[], columns?: number): { root: HerdrLayoutNode; blanks: number; columns: number; rows: number } {
-  const cols = Math.min(columns ?? autoGridCols(panes.length), panes.length || 1);
-  const rows = Math.ceil(panes.length / cols);
-  const blanks = rows * cols - panes.length;
-  const leaves: HerdrLayoutNode[] = panes.map((pane) => ({
-    type: "pane",
-    label: pane.label,
-    command: ["sh", "-c", herdrPaneCommand(pane)],
-  }));
-  for (let i = 0; i < blanks; i++) leaves.push(blankPane());
-  const rowStrips: HerdrLayoutNode[] = [];
-  for (let r = 0; r < rows; r++) {
-    rowStrips.push(equalStrip(leaves.slice(r * cols, (r + 1) * cols), "right"));
-  }
-  return { root: equalStrip(rowStrips, "down"), blanks, columns: cols, rows };
+/** Herdr's spelling of the shared grid: `right`/`down` splits, and blanks running the person's login shell (cmux's blank-surface precedent). */
+const HERDR_TILE_NODES: TileNodes<HerdrLayoutNode> = {
+  // `sh -c` keeps the composed quoting (read-only `-r`, ssh-wrap); a known runtime adds Herdr's detection hint.
+  tile: (pane) => ({ type: "pane", label: pane.label, command: ["sh", "-c", herdrPaneCommand(pane)] }),
+  blank: () => ({ type: "pane", label: "", command: blankShellArgv() }),
+  split: (direction, ratio, first, second) => ({ type: "split", direction: direction === "across" ? "right" : "down", ratio, first, second }),
+};
+
+/** The equal grid for one page (see `buildTileGrid`): N=2 → 2×1, N=5 → 3×2, N=7 → 3×3 (cols×rows). */
+export function buildGridRoot(panes: ComposedPane[], columns?: number): TileGrid<HerdrLayoutNode> {
+  return buildTileGrid(panes, columns, HERDR_TILE_NODES);
 }
 
 /** The per-page socket request plan — pure, so it is asserted directly in tests. */
@@ -276,37 +274,25 @@ export interface HerdrLayoutPlan {
   pages: HerdrPagePlan[];
 }
 
-/** A named view's tab: its panes' names in reading order, such as "dashboard · operator". */
-export function namedTabLabel(page: ComposedPane[]): string {
-  return page.map((pane) => pane.label).join(" · ");
-}
-
 /**
  * Build the herdr socket plan for a composed view. PURE — no I/O. Each page
  * gets a fresh tab labeled `${tabPrefix}:${view.id}#<plan>#${launchToken}/<pageIndex>`;
  * two calls with different `launchToken`s produce DIFFERENT labels, which is
- * exactly the fresh-tab-on-relaunch (not-replace) invariant.
+ * exactly the fresh-tab-on-relaunch (not-replace) invariant. A named view's
+ * tabs carry their panes' names instead; the CLI confirms reuse by live
+ * attachments, not labels.
  */
 export function planHerdrLayout(
   view: ComposedView,
   launchToken: string,
   tabPrefix: string = "openrig",
 ): HerdrLayoutPlan {
-  // Older callers without a preview fingerprint still get fresh, non-reusable tabs.
-  const base = `${tabPrefix}:${view.id}${view.planId ? `#${view.planId.slice(0, 16)}` : ""}#${launchToken}`;
-  // The workspace is named for people: a named view's own label, the rig name for a rig view, else the view id.
-  // Tab labels keep the launch token, so every open is still a fresh, distinct space. A named view's
-  // tabs carry their panes' names instead; the CLI confirms reuse by live attachments, not labels.
-  const workspaceLabel = view.spaceLabel ?? (view.id.startsWith("rig:") ? view.id.slice("rig:".length) : view.id);
+  const labels = planTileLabels(view, launchToken, tabPrefix);
   const pages: HerdrPagePlan[] = view.pages.map((page, pageIndex) => {
     const grid = buildGridRoot(page, view.columns);
-    return {
-      tabLabel: view.spaceLabel ? namedTabLabel(page) : view.pages.length > 1 ? `${base}/${pageIndex + 1}` : base,
-      root: grid.root,
-      blanks: grid.blanks,
-    };
+    return { tabLabel: labels.pages[pageIndex]!, root: grid.root, blanks: grid.blanks };
   });
-  return { workspaceLabel, pages };
+  return { workspaceLabel: labels.space, pages };
 }
 
 /**
@@ -334,7 +320,28 @@ export function extractWorkspaceId(result: HerdrResult): string | null {
   return null;
 }
 
+export interface HerdrCreatedIds {
+  endpoint: string;
+  workspaceId: string;
+  tabIds: string[];
+  tabLabels: string[];
+  paneIds: string[];
+}
+
+export interface HerdrTrackedOpen {
+  result: OpenViewResult;
+  created?: HerdrCreatedIds | { incomplete: true };
+}
+
+export interface HerdrInventory {
+  workspaces: Array<{ workspace_id: string; label?: string }>;
+  tabsByWorkspace: Map<string, Array<{ workspace_id: string; tab_id: string; label?: string }>>;
+  panesByWorkspace: Map<string, Array<{ workspace_id?: string; tab_id: string; pane_id: string; label?: string }>>;
+}
+
 export interface HerdrAdapterDeps {
+  following?: HerdrFollowView;
+  viewer?: HerdrViewer;
   transportFactory: HerdrTransportFactory;
   launch?: ProviderStatus["launch"];
   /**
@@ -347,6 +354,9 @@ export interface HerdrAdapterDeps {
   tabPrefix?: string;
   /** The wait between restart-command report rounds. Injectable for tests. */
   sleep?: (ms: number) => Promise<void>;
+  /** Reads Herdr's CLI on this endpoint and the tmux server's clients, for an open that may reuse a live workspace.
+   *  Without it every open creates a workspace. */
+  liveWorkspace?: Omit<LiveWorkspaceReaders, "serverArgs">;
 }
 
 /** The applied pane ids of a page, in its leaf order, when Herdr's reply echoes exactly the requested tree. */
@@ -454,6 +464,8 @@ export function extractWorkspaceLabels(result: HerdrResult | null | undefined): 
 export class HerdrAdapter implements TerminalProvider {
   readonly name = "herdr";
   readonly panesPerPage = HERDR_PANES_PER_PAGE;
+  /** A view shows many seats at once, and watching one must not resize its agent. */
+  readonly pinsWritableSeats = true;
   private readonly transport: HerdrTransport;
   private readonly newLaunchToken: () => string;
   private readonly tabPrefix: string;
@@ -463,7 +475,7 @@ export class HerdrAdapter implements TerminalProvider {
     this.transport = deps.transportFactory();
     this.tabPrefix = deps.tabPrefix ?? "openrig";
     this.newLaunchToken =
-      deps.newLaunchToken ?? (() => `l${(this.launchCounter += 1)}`);
+      deps.newLaunchToken ?? (() => `l${(this.launchCounter += 1)}-${randomUUID().slice(0, 8)}`);
   }
 
   async status(): Promise<ProviderStatus> {
@@ -497,7 +509,80 @@ export class HerdrAdapter implements TerminalProvider {
     }
   }
 
-  async openView(view: ComposedView): Promise<OpenViewResult> {
+  async ensureViewer(key: ViewerKey, pane: ComposedPane, stillCurrent?: () => Promise<boolean>): Promise<ViewerResult> {
+    return this.deps.viewer?.ensure(key, pane, stillCurrent) ?? { ok: false, code: "viewer_unsupported", error: "This Herdr endpoint has no qualified viewer allocator." };
+  }
+  async lookupViewer(key: ViewerKey, pane: ComposedPane): Promise<ViewerResult> {
+    return this.deps.viewer?.lookup(key, pane) ?? { ok: false, code: "viewer_not_provisioned", error: "No qualified viewer mapping." };
+  }
+
+  async followView(viewId: string, view: ComposedView | null, controls: FollowControls, stillCurrent: () => Promise<boolean>, membershipError?: string): Promise<OpenViewResult> {
+    return this.deps.following?.follow(viewId, view, controls, stillCurrent, membershipError)
+      ?? { provider: "herdr", ok: false, opened: [], absent: [], degraded: [], pages: 0,
+        code: "follow_unsupported", error: "This endpoint has no qualified following allocator." };
+  }
+
+  endpointKey(): string {
+    return this.deps.launch?.socketPath ? `herdr:${this.deps.launch.socketPath}` : "herdr:default";
+  }
+
+  async readInventory(): Promise<HerdrInventory> {
+    const wsReply = await this.transport.request("workspace.list", {});
+    const rawWs = wsReply["workspaces"];
+    if (!Array.isArray(rawWs)) throw new Error("Herdr workspace.list returned no usable workspace array.");
+    const workspaces: Array<{ workspace_id: string; label?: string }> = [];
+    const tabsByWorkspace = new Map<string, Array<{ workspace_id: string; tab_id: string; label?: string }>>();
+    const panesByWorkspace = new Map<string, Array<{ workspace_id?: string; tab_id: string; pane_id: string; label?: string }>>();
+    for (const entry of rawWs) {
+      if (!entry || typeof entry !== "object") throw new Error("Invalid workspace entry from Herdr.");
+      const wid = (entry as Record<string, unknown>)["workspace_id"];
+      if (typeof wid !== "string" || !wid) throw new Error("Workspace entry missing workspace_id.");
+      const label = (entry as Record<string, unknown>)["label"];
+      workspaces.push({ workspace_id: wid, ...(typeof label === "string" ? { label } : {}) });
+      const tabReply = await this.transport.request("tab.list", { workspace_id: wid });
+      const rawTabs = tabReply["tabs"];
+      if (!Array.isArray(rawTabs)) throw new Error(`Herdr tab.list returned no usable tabs for ${wid}.`);
+      const tabs = rawTabs.map(t => {
+        const obj = t && typeof t === "object" ? t as Record<string, unknown> : null;
+        if (!obj || typeof obj["tab_id"] !== "string" || !obj["tab_id"]) {
+          throw new Error(`Invalid tab entry in workspace ${wid}.`);
+        }
+        return {
+          workspace_id: typeof obj["workspace_id"] === "string" ? obj["workspace_id"] : wid,
+          tab_id: obj["tab_id"],
+          ...(typeof obj["label"] === "string" ? { label: obj["label"] } : {}),
+        };
+      });
+      tabsByWorkspace.set(wid, tabs);
+      const paneReply = await this.transport.request("pane.list", { workspace_id: wid });
+      const rawPanes = paneReply["panes"];
+      if (!Array.isArray(rawPanes)) throw new Error(`Herdr pane.list returned no usable panes for ${wid}.`);
+      const panes = rawPanes.map(p => {
+        const obj = p && typeof p === "object" ? p as Record<string, unknown> : null;
+        if (!obj || typeof obj["pane_id"] !== "string" || !obj["pane_id"] || typeof obj["tab_id"] !== "string" || !obj["tab_id"]) {
+          throw new Error(`Invalid pane entry in workspace ${wid}.`);
+        }
+        return {
+          ...(typeof obj["workspace_id"] === "string" ? { workspace_id: obj["workspace_id"] } : {}),
+          tab_id: obj["tab_id"],
+          pane_id: obj["pane_id"],
+          ...(typeof obj["label"] === "string" ? { label: obj["label"] } : {}),
+        };
+      });
+      panesByWorkspace.set(wid, panes);
+    }
+    return { workspaces, tabsByWorkspace, panesByWorkspace };
+  }
+
+  async closeWorkspace(workspaceId: string): Promise<void> {
+    await this.transport.request("workspace.close", { workspace_id: workspaceId });
+  }
+
+  async openView(view: ComposedView, options?: OpenViewOptions): Promise<OpenViewResult> {
+    return (await this.openViewTracked(view, options, false)).result;
+  }
+
+  async openViewTracked(view: ComposedView, options?: OpenViewOptions, collectCreated = true): Promise<HerdrTrackedOpen> {
     const absent: AbsentSeat[] = [...view.absent];
     const degraded: DegradedSeat[] = [...view.degraded];
     const opened: string[] = [];
@@ -507,14 +592,16 @@ export class HerdrAdapter implements TerminalProvider {
     const probe = await this.transport.probe();
     if (!probe.alive) {
       return {
-        provider: this.name,
-        ok: false,
-        opened,
-        absent,
-        degraded,
-        pages: 0,
-        error: "herdr control socket is not answering ping; is herdr running?",
-        code: "herdr_unavailable",
+        result: {
+          provider: this.name,
+          ok: false,
+          opened,
+          absent,
+          degraded,
+          pages: 0,
+          error: "herdr control socket is not answering ping; is herdr running?",
+          code: "herdr_unavailable",
+        },
       };
     }
 
@@ -524,13 +611,21 @@ export class HerdrAdapter implements TerminalProvider {
     // Nothing to tile (an all-absent/degraded view) → no workspace side effect.
     if (plan.pages.length === 0) {
       return {
-        provider: this.name,
-        ok: view.opened.length === 0,
-        opened,
-        absent,
-        degraded,
-        pages: 0,
+        result: {
+          provider: this.name,
+          ok: view.opened.length === 0,
+          opened,
+          absent,
+          degraded,
+          pages: 0,
+        },
       };
+    }
+
+    const notes: string[] = [];
+    if (options?.reuseLive) {
+      const reused = await this.reuseLiveWorkspace(view, notes);
+      if (reused) return { result: reused };
     }
 
     // A fresh workspace per open (BR-5 fresh-on-relaunch, strongest form).
@@ -541,7 +636,6 @@ export class HerdrAdapter implements TerminalProvider {
     // The labeled create is tried first. If herdr refuses it and a workspace with
     // that label already exists, retry once with a numbered suffix and say so;
     // otherwise fall back ONCE to a bare create before degrading.
-    const notes: string[] = [];
     let workspaceId: string | null = null;
     let defaultTabId: string | null = null;
     let createErr: unknown = null;
@@ -610,18 +704,23 @@ export class HerdrAdapter implements TerminalProvider {
         }
       }
       return {
-        provider: this.name,
-        ok: view.opened.length === 0,
-        opened,
-        absent,
-        degraded,
-        pages: 0,
-        error: reason,
-        code: "herdr_workspace_failed",
+        result: {
+          provider: this.name,
+          ok: view.opened.length === 0,
+          opened,
+          absent,
+          degraded,
+          pages: 0,
+          error: reason,
+          code: "herdr_workspace_failed",
+        },
       };
     }
 
     const appliedTabIds: string[] = [];
+    const collectedTabLabels: string[] = [];
+    const collectedPaneIds: string[] = [];
+    let paneIdsComplete = true;
     let firstPopulatedTabId: string | null = null;
     // The starting tab is known blank only if every page applied AND reported its tab id:
     // an id-less reply or a failed (possibly still effective) apply may have used it.
@@ -640,21 +739,39 @@ export class HerdrAdapter implements TerminalProvider {
           root: pagePlan.root,
         });
         const tabId = extractTabId(applied);
+        const appliedLayout = applied["layout"];
+        const echoedPaneIds = appliedLayout && typeof appliedLayout === "object"
+          ? appliedPaneIds(pagePlan.root, (appliedLayout as Record<string, unknown>)["root"])
+          : null;
         // Without a tab id the page's panes can't be told apart from other tabs, so no check runs.
+        const uncertain = new Set<string>();
+        const pagePaneIds: string[] = [];
         const gone = tabId
-          ? await exitedSeats(this.transport, workspaceId, tabId, pagePanes, pagePlan.blanks, notes)
+          ? await exitedSeats(this.transport, workspaceId, tabId, pagePanes, pagePlan.blanks, notes, uncertain, pagePaneIds)
           : new Set<string>();
-        resumeReports.push(...pageResumeReports(applied, pagePlan.root, pagePanes, gone, unmatchedResume));
+        if (!tabId || !echoedPaneIds || echoedPaneIds.length === 0 || uncertain.size > 0 || !sameIdSet(pagePaneIds, echoedPaneIds)) {
+          paneIdsComplete = false;
+        } else {
+          collectedPaneIds.push(...pagePaneIds);
+        }
+        if (!tabId) {
+          for (const pane of pagePanes) uncertain.add(pane.seat);
+          if (!notes.includes(HERDR_PANES_UNCONFIRMED_NOTE)) notes.push(HERDR_PANES_UNCONFIRMED_NOTE);
+        }
+        resumeReports.push(...pageResumeReports(applied, pagePlan.root, pagePanes, new Set([...gone, ...uncertain]), unmatchedResume));
         if (tabId) {
           appliedTabIds.push(tabId);
-          if (pagePanes.some((pane) => !gone.has(pane.seat))) firstPopulatedTabId ??= tabId;
+          collectedTabLabels.push(pagePlan.tabLabel);
+          if (pagePanes.some((pane) => !gone.has(pane.seat) && !uncertain.has(pane.seat))) firstPopulatedTabId ??= tabId;
         } else everyPageKnown = false;
         for (const pane of pagePanes) {
           if (gone.has(pane.seat)) degraded.push({ seat: pane.seat, host: HERDR_SURFACE_HOST, reason: HERDR_PANE_EXITED_REASON });
+          else if (uncertain.has(pane.seat)) degraded.push({ seat: pane.seat, host: HERDR_SURFACE_HOST, code: "pane_unconfirmed", reason: HERDR_PANES_UNCONFIRMED_NOTE });
           else opened.push(pane.seat);
         }
       } catch (err) {
         everyPageKnown = false;
+        paneIdsComplete = false;
         // The whole page failed to apply — degrade its seats honestly.
         for (const pane of pagePanes) {
           degraded.push({
@@ -668,18 +785,22 @@ export class HerdrAdapter implements TerminalProvider {
 
     // Land on a known populated tab, then remove the create's starting tab (#26) only when it is
     // known to be blank. When that is uncertain the tab is kept: closing it could remove seats.
-    if (opened.length > 0) {
+    let defaultTabClosed = !defaultTabId || appliedTabIds.includes(defaultTabId);
+    if (opened.length > 0 || degraded.some(seat => seat.code === "pane_unconfirmed")) {
       if (firstPopulatedTabId) {
         try { await this.transport.request("tab.focus", { tab_id: firstPopulatedTabId }); }
         catch (err) { notes.push(`herdr did not focus the first tab: ${err instanceof Error ? err.message : String(err)}`); }
-      } else {
+      } else if (appliedTabIds.length === 0) {
         notes.push("herdr returned no tab id for any page, so no tab was focused explicitly.");
       }
       if (defaultTabId) {
         if (!everyPageKnown) {
           notes.push("The starting tab was kept because it could not be confirmed empty.");
-        } else if (!appliedTabIds.includes(defaultTabId)) {
-          try { await this.transport.request("tab.close", { tab_id: defaultTabId }); }
+        } else if (opened.length > 0 && !appliedTabIds.includes(defaultTabId)) {
+          try {
+            await this.transport.request("tab.close", { tab_id: defaultTabId });
+            defaultTabClosed = true;
+          }
           catch (err) { notes.push(`herdr kept the blank starting tab: ${err instanceof Error ? err.message : String(err)}`); }
         }
       }
@@ -688,14 +809,100 @@ export class HerdrAdapter implements TerminalProvider {
     // After the view is on screen: Herdr needs a moment to detect each tile's agent before it takes the command.
     await reportResumeCommands(this.transport, resumeReports, unmatchedResume, this.deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))), notes);
 
+    let created: HerdrCreatedIds | { incomplete: true } | undefined;
+    if (
+      collectCreated &&
+      view.id.startsWith("rig:") &&
+      (opened.length > 0 || degraded.some((d) => d.code === "pane_unconfirmed"))
+    ) {
+      let confirmed = false;
+      if (
+        opened.length > 0 &&
+        everyPageKnown &&
+        defaultTabClosed &&
+        paneIdsComplete &&
+        collectedPaneIds.length > 0 &&
+        appliedTabIds.length === collectedTabLabels.length
+      ) {
+        try {
+          const postTabList = await this.transport.request("tab.list", { workspace_id: workspaceId });
+          const postPaneList = await this.transport.request("pane.list", { workspace_id: workspaceId });
+          const rawTabs = Array.isArray(postTabList["tabs"]) ? postTabList["tabs"] : null;
+          const rawPanes = Array.isArray(postPaneList["panes"]) ? postPaneList["panes"] : null;
+          if (rawTabs && rawPanes) {
+            const tabs = rawTabs.filter((t): t is Record<string, unknown> => Boolean(t && typeof t === "object"));
+            const panes = rawPanes.filter((p): p is Record<string, unknown> => Boolean(p && typeof p === "object"));
+            const liveTabIds = tabs.map(t => t["tab_id"]).filter((id): id is string => typeof id === "string" && id.length > 0);
+            const livePaneIds = panes.map(p => p["pane_id"]).filter((id): id is string => typeof id === "string" && id.length > 0);
+            const tabSetMatches = liveTabIds.length === tabs.length && sameIdSet(liveTabIds, appliedTabIds);
+            const labelsMatch = tabSetMatches && appliedTabIds.every((id, idx) => {
+              const tab = tabs.find(t => t["tab_id"] === id);
+              return tab?.["label"] === collectedTabLabels[idx];
+            });
+            const paneSetMatches = livePaneIds.length === panes.length && sameIdSet(livePaneIds, collectedPaneIds);
+            const panesInTabs = panes.every(p => typeof p["tab_id"] === "string" && appliedTabIds.includes(p["tab_id"] as string));
+            confirmed = tabSetMatches && labelsMatch && paneSetMatches && panesInTabs;
+          }
+        } catch {
+          confirmed = false;
+        }
+      }
+      created = confirmed
+        ? { endpoint: this.endpointKey(), workspaceId, tabIds: [...appliedTabIds], tabLabels: [...collectedTabLabels], paneIds: [...collectedPaneIds] }
+        : { incomplete: true };
+    }
+
     return {
-      provider: this.name,
-      ok: opened.length > 0 || view.opened.length === 0,
-      opened,
-      absent,
-      degraded,
-      pages: plan.pages.length,
-      ...(notes.length ? { notes } : {}),
+      result: {
+        provider: this.name,
+        ok: opened.length > 0 || view.opened.length === 0,
+        opened,
+        absent,
+        degraded,
+        pages: plan.pages.length,
+        ...(notes.length ? { notes } : {}),
+      },
+      ...(created ? { created } : {}),
+    };
+  }
+
+  /**
+   * #3052: the same reuse as the CLI's `--window`. A workspace whose tabs still show every tile of this plan,
+   * attached, is focused and returned instead of opening a numbered copy. Anything unconfirmed opens a new
+   * workspace, as before, and the notes name the workspaces that were kept.
+   */
+  private async reuseLiveWorkspace(view: ComposedView, notes: string[]): Promise<OpenViewResult | null> {
+    const readers = this.deps.liveWorkspace;
+    if (!readers || !view.planId) return null;
+    let found: LiveWorkspaceSearch;
+    try {
+      found = await findLiveHerdrWorkspace({ id: view.id, planId: view.planId, pages: view.pages, ...(view.spaceLabel ? { spaceLabel: view.spaceLabel } : {}) },
+        { ...readers, serverArgs: view.localTmuxServer ?? [] });
+    } catch (err) {
+      notes.push(`Could not check existing Herdr workspaces (${err instanceof Error ? err.message : String(err)}); this open adds a new workspace and keeps the existing ones.`);
+      return null;
+    }
+    const socket = this.deps.launch?.socketPath;
+    const close = (id: string) => `${socket ? `env -u HERDR_SESSION HERDR_SOCKET_PATH=${shellQuote(socket)} herdr` : "herdr"} workspace close ${shellQuote(id)}`;
+    for (const id of found.fixedSize) notes.push(fixedSizeWorkspaceNote(id, close(id)));
+    for (const id of found.stale) if (!found.fixedSize.includes(id)) notes.push(`Workspace ${id} has an older or different plan for this view and was kept.`);
+    for (const id of found.unconfirmed) if (!found.fixedSize.includes(id)) notes.push(`Workspace ${id} has this view, but its tiles' live attachments could not be confirmed, so it was kept.`);   // what this open does next is said once it's known
+    if (!found.live) return null;
+    const { workspace_id: id, tab_id: tabId } = found.live;
+    // The reuse counts only when the reply names this exact tab and workspace; anything less is one more uncertain
+    // branch: keep that workspace, say so, and open a fresh one (headless callers need the view, not the focus).
+    let focused: unknown;
+    try { focused = (await this.transport.request("tab.focus", { tab_id: tabId }))["tab"]; }
+    catch (err) { focused = err instanceof Error ? err.message : String(err); }
+    const tab = focused && typeof focused === "object" ? focused as Record<string, unknown> : null;
+    if (tab?.["tab_id"] !== tabId || tab?.["workspace_id"] !== id) {
+      notes.push(`Workspace ${id} already shows this view, but herdr did not confirm focusing its tab ${tabId}${typeof focused === "string" ? ` (${focused})` : ""}; it was kept.`);
+      return null;
+    }
+    notes.push(`Workspace ${id} already shows this view with live attachments, so it was reused; its contents were kept and no new tiles were opened.`);
+    return {
+      provider: this.name, ok: true, opened: [], absent: [...view.absent], degraded: [...view.degraded], pages: 0,
+      reusedWorkspace: { id, tabId, view: view.id }, notes,
     };
   }
 }

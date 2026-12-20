@@ -35,7 +35,9 @@ const STATE_DIR = "/custom-instance/O'Brien";
 const RELAY_DEST = `${STATE_DIR}/state/claude-activity-hooks/activity-relay.cjs`;
 const SETTINGS = "/project/.claude/settings.local.json";
 // The concrete, absolute, shell-quoted leg-B firing shape — never ${CLAUDE_PLUGIN_ROOT}.
-const OWNED_CMD = `${shellQuote(process.execPath)} ${shellQuote(RELAY_DEST)}`;
+const OWNED_CMD = `exec ${shellQuote(process.execPath)} ${shellQuote(RELAY_DEST)}`;
+/** The shape OpenRig wrote before #3416 (no leading exec); seats keep it until a launch refreshes it. */
+const PRE_EXEC_OWNED_CMD = OWNED_CMD.replace(/^exec /, "");
 const OWNED_MARKER = "state/claude-activity-hooks/activity-relay.cjs";
 const EVENTS = ["SessionStart", "UserPromptSubmit", "Stop", "Notification"] as const;
 
@@ -171,6 +173,24 @@ describe("Claude activity-hook delivery — shipped relay asset executable mode 
 });
 
 describe("Claude activity-hook delivery — ENABLE (entry present, source + manifest readable)", () => {
+  it.each([false, true])("copies the diagnostic formatter without suppressing existing hooks if its copy fails (%s)", async fail => {
+    const source = "/assets/plugins/openrig-core/hooks/scripts/permission-stop-descriptor.cjs";
+    const destination = `${STATE_DIR}/state/claude-activity-hooks/permission-stop-descriptor.cjs`;
+    const fs = enableFs({ [source]: "// synthetic formatter" });
+    const copy = fs.copyFile;
+    fs.copyFile = (src, dest) => {
+      if (src === source && fail) throw new Error("fixture failure");
+      copy(src, dest);
+    };
+    await makeAdapter(fs).project(plan([activityEntry()]), binding());
+    expect(fs._store[RELAY_DEST]).toBe("// relay");
+    expect(fs._store[destination]).toBe(fail ? undefined : "// synthetic formatter");
+    for (const event of EVENTS) {
+      const commands = (readSettings(fs).hooks?.[event] ?? []).flatMap((group: any) => group.hooks.map((hook: any) => hook.command));
+      expect(commands).toContain(OWNED_CMD);
+    }
+  });
+
   it("leaves identical shared relay bytes alone and refreshes a changed installed asset", async () => {
     const fs = enableFs();
     const copy = fs.copyFile;
@@ -224,6 +244,22 @@ describe("Claude activity-hook delivery — ENABLE (entry present, source + mani
     const fs = mockFs({ [RELAY_SRC]: "// relay", [MANIFEST_SRC]: onlyStop }, { [RELAY_SRC]: 0o755 });
     await makeAdapter(fs).project(plan([activityEntry()]), binding());
     expect(Object.keys(readSettings(fs).hooks)).toEqual(["Stop"]);
+  });
+
+  it("adds the optional permission observation and formatter during normal managed reprojection", async () => {
+    const source = `${dirname(RELAY_SRC)}/permission-stop-descriptor.cjs`;
+    const formatter = readFileSync(new URL("../assets/plugins/openrig-core/hooks/scripts/permission-stop-descriptor.cjs", import.meta.url), "utf8");
+    const manifest = readFileSync(new URL("../assets/plugins/openrig-core/hooks/claude.json", import.meta.url), "utf8");
+    const fs = enableFs({ [MANIFEST_SRC]: manifest, [source]: formatter,
+      [SETTINGS]: JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: OWNED_CMD }] }] } }) });
+    await makeAdapter(fs).project(plan([activityEntry()]), binding());
+    const settings = readSettings(fs);
+    const commands = (settings.hooks.PermissionRequest ?? []).flatMap((group: any) => group.hooks.map((hook: any) => hook.command));
+    expect(commands).toContain(OWNED_CMD);
+    expect(fs._store[`${STATE_DIR}/state/claude-activity-hooks/permission-stop-descriptor.cjs`]).toBe(formatter);
+    for (const event of EVENTS) {
+      expect(settings.hooks[event].flatMap((group: any) => group.hooks.map((hook: any) => hook.command))).toContain(OWNED_CMD);
+    }
   });
 
   it("is idempotent: a second project() adds no duplicate owned entries", async () => {
@@ -290,15 +326,15 @@ describe("Claude activity-hook delivery — instance path transition", () => {
 });
 
 describe("Claude activity-hook delivery — DISABLE via the always-run project() seam", () => {
-  function seededManaged(extra?: Record<string, any>) {
+  function seededManaged(extra?: Record<string, any>, command = OWNED_CMD) {
     const hooks: Record<string, any> = {};
-    for (const ev of EVENTS) hooks[ev] = [{ hooks: [{ type: "command", command: OWNED_CMD, timeout: 5 }] }];
+    for (const ev of EVENTS) hooks[ev] = [{ hooks: [{ type: "command", command, timeout: 5 }] }];
     if (extra) for (const [k, v] of Object.entries(extra)) hooks[k] = [...(hooks[k] ?? []), ...v];
     return JSON.stringify({ hooks });
   }
 
-  it("strips owned entries when NO claude_activity_hooks entry is present (production-reachable disable)", async () => {
-    const fs = enableFs({ [SETTINGS]: seededManaged() });
+  it.each([OWNED_CMD, PRE_EXEC_OWNED_CMD])("strips owned entries when NO claude_activity_hooks entry is present (production-reachable disable): %s", async (command) => {
+    const fs = enableFs({ [SETTINGS]: seededManaged(undefined, command) });
     await makeAdapter(fs).project(plan([]), binding());
     expect(allCommands(readSettings(fs)).filter((c) => c.includes(OWNED_MARKER))).toEqual([]);
   });

@@ -2,9 +2,6 @@ import { mkdtempSync, writeFileSync, rmSync, realpathSync, symlinkSync } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -17,6 +14,7 @@ import { PassiveCeremonySource } from "../src/domain/health-passive-ceremony.js"
 import { HealthProjectionService } from "../src/domain/health-detectors.js";
 import { HealthDiagnosisService } from "../src/domain/health-diagnosis.js";
 import { healthAuthority, healthSelectedContext, readHealthArtifact } from "../src/domain/health-context.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const cleanup: Array<() => void> = [];
 afterEach(() => cleanup.splice(0).reverse().forEach(f => f()));
@@ -28,13 +26,15 @@ async function setup() {
   write("project.yaml", "metadata: {id: demo}\ninstall:\n  context: [PREFLIGHT.md#current, trace.md, missing.md]\n");
   write("PREFLIGHT.md", "## Historical\nRetain reservations.\n## Current\nNormal interactive planning is not pathology.\n");
   write("trace.md", "# Retained causal testimony\nReservations outlived a corrected premise.\n");
-  const db = createDb(); migrate(db, ALL_MIGRATIONS); cleanup.push(() => db.close());
+  const db = createAllMigrationsTestDb(); cleanup.push(() => db.close());
   new RigRepository(db).createRig("rig");
   const queue = new QueueRepository(db, new EventBus(db));
   const sends: unknown[] = []; queue.attachTransport({ send: async (...args) => { sends.push(args); return { ok: true, verified: true }; } });
   await queue.create({ qitemId: "plan", sourceSession: "owner@rig", destinationSession: "owner@rig", body: "Independent planning", tags: ["project:demo"], nudge: false });
   const now = new Date().toISOString(); db.prepare("UPDATE queue_transitions SET ts = ?").run(now);
-  for (let i = 0; i < 23; i++) db.prepare("INSERT INTO queue_transitions(qitem_id,ts,state,actor_session) VALUES('plan',?,'in-progress',?)").run(now, i % 2 ? "system:watchdog" : "owner@rig");
+  // Half the retained transitions are daemon bookkeeping (system:*), which the ceremony count leaves out:
+  // `created` plus 20 owner transitions keep this family above the default threshold of 20.
+  for (let i = 0; i < 40; i++) db.prepare("INSERT INTO queue_transitions(qitem_id,ts,state,actor_session) VALUES('plan',?,'in-progress',?)").run(now, i % 2 ? "system:watchdog" : "owner@rig");
   const modes = new RigModeStore(db), posture = new OperatingPostureService(db, modes, () => home);
   const policy = new HealthPolicyStore(home, () => ({ warningPercent: 95, criticalPercent: 99 }));
   const checkpoints = new HealthCheckpointSource(home, queue, policy, () => now, home);

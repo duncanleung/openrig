@@ -23,7 +23,7 @@ describe("fetch guard — allowlist by shape, fail-closed, three-sided", () => {
 
   it("PERMITS a loopback-ephemeral fixture BY SHAPE (server.listen(0), no registration)", async () => {
     const server = http.createServer((_req, res) => { res.writeHead(200, { "Content-Type": "application/json" }); res.end('{"ok":true}'); });
-    await new Promise<void>((resolve) => server.listen(0, resolve));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const port = (server.address() as { port: number }).port;
     try {
       const res = await fetch(`http://127.0.0.1:${port}/ping`); // NOT registered — permitted by shape
@@ -34,8 +34,14 @@ describe("fetch guard — allowlist by shape, fail-closed, three-sided", () => {
     }
   });
 
+  it("the daemon client's long-request path (node:http) is guarded the same way", async () => {
+    const { nodeHttpFetch } = await import("../src/long-request-fetch.js");
+    await expect(nodeHttpFetch("http://127.0.0.1:7433/api/transport/send", { method: "POST", body: "{}" })).rejects.toThrow(/FETCH GUARD/);
+    await expect(nodeHttpFetch("http://203.0.113.10:7433/api/transport/send", { method: "POST", body: "{}" })).rejects.toThrow(/FETCH GUARD/);
+  });
+
   it("REFUSES a NON-LOOPBACK target (the machine-boundary arm — hosts.yaml's real remote)", async () => {
-    await expect(fetch("http://100.95.124.51:7433/api/x")).rejects.toThrow(/FETCH GUARD|non-loopback/i);
+    await expect(fetch("http://192.0.2.10:7433/api/x")).rejects.toThrow(/FETCH GUARD|non-loopback/i);
   });
 
   it("FAILS CLOSED on a loopback WELL-KNOWN/low port (< ephemeral) that is not registered", async () => {

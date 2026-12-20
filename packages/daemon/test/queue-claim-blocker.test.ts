@@ -9,6 +9,7 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { escalationDedupTag, runWakeLadderTick } from "../src/domain/queue-wake-ladder.js";
 import { queueRoutes } from "../src/routes/queue.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // Both SQL writers are supported by QueueRepository's generation-column detection.
 describe.each(["current", "without generation stamps"])("claim park exit (%s schema)", (schema) => {
@@ -18,8 +19,11 @@ describe.each(["current", "without generation stamps"])("claim park exit (%s sch
   let app: Hono;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, schema === "current" ? ALL_MIGRATIONS : ALL_MIGRATIONS.filter((m) => m.name !== "063_occupant_generation_stamps.sql"));
+    if (schema === "current") db = createAllMigrationsTestDb();
+    else {
+      db = createDb();
+      migrate(db, ALL_MIGRATIONS.filter((m) => m.name !== "063_occupant_generation_stamps.sql"));
+    }
     const bus = new EventBus(db);
     repo = new QueueRepository(db, bus, { validateRig: () => true, resolveOccupantGeneration: () => "owned-generation" });
     jobs = new WatchdogJobsRepository(db);
@@ -141,8 +145,10 @@ describe.each(["current", "without generation stamps"])("claim park exit (%s sch
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ blockedOn: null });
     expect(repo.getById(row.qitemId)?.blockedOn).toBeNull();
-    expect(repo.listTransitions(row.qitemId).find((entry) => entry.closureTarget === "external:old-gate"))
-      .toMatchObject({ transitionNote: "claimed", closureReason: null });
+    const log = repo.listTransitions(row.qitemId);
+    const claimed = log.findIndex((entry) => entry.transitionNote === "claimed");
+    expect(log[claimed]).toMatchObject({ closureTarget: "external:old-gate", closureReason: null });
+    expect(log.slice(claimed + 1).filter((entry) => entry.closureTarget === "external:old-gate")).toEqual([]);
   });
 
   it.each([false, true])("preserves only an unchanged claim gate through an overdue audit (cleared: %s)", async (cleared) => {

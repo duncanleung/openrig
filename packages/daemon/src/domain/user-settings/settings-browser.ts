@@ -2,17 +2,24 @@ import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, isAbsolute } from "node:path";
 import { getOpenRigHome } from "../../openrig-compat.js";
-import { SETTINGS_VALID_KEYS, type SettingsStore, type ResolvedSetting } from "./settings-store.js";
+import { SETTINGS_VALID_KEYS, describeSettingKey, type SettingKeyDescription, type SettingsStore, type ResolvedSetting } from "./settings-store.js";
 import { connectionsProjection, readConnectionConfiguration } from "../gateway/connections-projection.js";
-import { DEFAULT_CONFIG } from "../gateway/slack/config.js";
+import { DEFAULT_CONFIG, INHERIT_INBOUND_DESTINATION, LEGACY_INBOUND_DESTINATION } from "../gateway/slack/config.js";
 import { projectionPath } from "../gateway/human-registry.js";
 import { loadHostRegistry } from "../hosts/hosts-registry-reader.js";
 import { DEFAULT_HEALTH_POLICY, validateHealthPolicy } from "../health-policy.js";
+import { describeDefaultReceiver, type DefaultReceiver } from "../default-receiver.js";
 
 type Value = string | number | boolean | null;
 type State = "available" | "missing" | "malformed" | "unavailable";
 type Kind = "scalar" | "text" | "path" | "identity" | "url" | "names" | "paths" | "withheld";
-export interface BrowserEntry {
+/** Each is optional and separate: the rules a value must meet, whether a write route exists for the key, when a change is
+ * known to take effect, and (above, on the entry) whether this caller is shown the value. None implies another. */
+export interface BrowserEntryMetadata extends SettingKeyDescription {
+  /** "daemon_restart" when the application guidance says so; otherwise "unknown": OpenRig does not guess. */
+  appliesAt: "daemon_restart" | "unknown";
+}
+export interface BrowserEntry extends BrowserEntryMetadata {
   key: string;
   group: "general" | "slack" | "people" | "hosts" | "health";
   value: Value;
@@ -30,10 +37,11 @@ interface BrowserSource { id: string; state: State; path: string | null; detail:
 /** Names are presentation policy, never a second setting registry or resolver. */
 const PATHS = new Set(["db.path", "transcripts.path", "workspace.root", "workspace.slices_root",
   "workspace.steering_path", "workspace.specs_root", "workspace.projects_root", "workspace.catalog_path",
-  "topology.root", "context.root", "skills.root", "policies.claude_compaction.message_file_path", "policies.claude_compaction.preparation_root"]);
+  "topology.root", "context.root", "skills.root", "policies.claude_compaction.message_file_path", "policies.claude_compaction.preparation_root",
+  "files.studio_socket"]);
 const IDENTITIES = new Set(["daemon.host", "host.name", "host.selected", "context.system_world",
   "ui.timezone", "agents.advisor_session", "agents.operator_session", "workspace.operator_seat_name",
-  "workflow.exception_routing", "policies.idle_gate_qitem.auto_register"]);
+  "workflow.exception_routing", "policies.idle_gate_qitem.auto_register", "terminal.tmux_server"]);
 const INSTRUCTIONS = new Set(["policies.claude_compaction.pre_compact_instruction",
   "policies.claude_compaction.compact_instruction", "policies.claude_compaction.message_inline",
   "policies.claude_compaction.post_restore_audit_instruction"]);
@@ -42,7 +50,7 @@ function kindFor(key: string): Kind {
   if (IDENTITIES.has(key)) return "identity";
   if (INSTRUCTIONS.has(key)) return "withheld";
   if (key === "files.allowlist" || key === "progress.scan_roots") return "paths";
-  if (key === "recovery.provider_auth_env_allowlist" || key === "policies.idle_gate_qitem.opt_in_sessions") return "names";
+  if (key === "recovery.provider_auth_env_allowlist" || key === "policies.idle_gate_qitem.opt_in_sessions" || key === "provider.selected") return "names";
   return "scalar";
 }
 
@@ -89,7 +97,17 @@ function sourceFile(file: string): { state: State; bytes: string | null } {
   try { return { state: "available", bytes: readFileSync(file, "utf8") }; }
   catch (error) { return { state: (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unavailable", bytes: null }; }
 }
+/** The keys whose guidance below says a daemon restart or startup applies them. The browser test ties this to that text. */
+const DAEMON_RESTART_KEYS = new Set([
+  "terminal.tmux_server", "retention.enabled",
+  "daemon.allowed_hosts", "daemon.allowed_origins", "files.studio_socket",
+]);
 function application(key: string): string {
+  if (key === "daemon.seat_poll_interval_ms" || key === "daemon.identity_poll_interval_ms") return "Applied by the running daemon within about a second of a saved change, unless the daemon's environment sets it; rig ps --resources shows the cadence in use.";
+  if (key === "daemon.allowed_hosts" || key === "daemon.allowed_origins") return "Read once at daemon startup; restart the daemon to apply. OPENRIG_ALLOWED_HOSTS / OPENRIG_ALLOWED_ORIGINS win whenever set, even empty.";
+  if (key === "files.studio_socket") return "Read once at daemon startup; restart the daemon to apply. Empty: no Studio Files service, so every root is saved by Core.";
+  if (key === "daemon.start_readiness_wait_seconds") return "Read by each later daemon start (rig daemon start, rig start, rig up, the TUI); the running daemon doesn't use it.";
+  if (key === "terminal.tmux_server") return "Selected at daemon restart; surviving sessions keep their previous server until deliberately stopped. See terminal status for the effective choice.";
   if (key === "ui.terminal.max_live_terminals") return "Legacy web client; unset resolver value, consumer fallback 2. No TUI limit implied.";
   if (key === "workflow.exception_routing") return "Unset leaves routing to workflow/class/host precedence; running route unverified.";
   if (key === "ui.timezone") return "Daemon-instance value; TUI display timezone is client-local and selected at launch.";
@@ -103,7 +121,8 @@ function application(key: string): string {
 }
 
 /** Additive safe view of existing owners. No mutation, host probe, provider call or repair. */
-export function settingsBrowser(store: SettingsStore, gateway: Record<string, unknown> | null = null, home = getOpenRigHome()) {
+export function settingsBrowser(store: SettingsStore, gateway: Record<string, unknown> | null = null, home = getOpenRigHome(),
+  receiver: DefaultReceiver | null = null) {
   const read = readConnectionConfiguration(home);
   const redact = read.text;
   const entries: BrowserEntry[] = [];
@@ -116,7 +135,8 @@ export function settingsBrowser(store: SettingsStore, gateway: Record<string, un
     const d = safeValue(defaultValue, kind, redact);
     entries.push({ key, group, value: v.value, defaultValue: d.value, defaultKnown: defaultValue !== undefined && !["people", "hosts"].includes(group), source,
       visibility: source === "unavailable" ? "unavailable" : v.value === null && v.reason ? "withheld" : "shown",
-      reason: v.reason ?? d.reason, scope, application: applied });
+      reason: v.reason ?? d.reason, scope, application: applied,
+      ...describeSettingKey(key), appliesAt: DAEMON_RESTART_KEYS.has(key) ? "daemon_restart" : "unknown" });
   }
   const file = sourceFile(store.configPath);
   let generalState = file.state;
@@ -138,6 +158,18 @@ export function settingsBrowser(store: SettingsStore, gateway: Record<string, un
     add(key, "general", r?.value, r?.defaultValue, r?.source ?? "unavailable", kindFor(key),
       key === "ui.terminal.max_live_terminals" ? "Legacy web client" : "Displayed daemon instance", application(key));
   }
+  // Derived, not a setting: the agent that receives answers nothing else reads, from agents.operator_session or the
+  // kernel operator. Shown with where it came from and its state; changed with rig config set agents.operator_session.
+  if (receiver) {
+    // The description names the session and can quote the setting: when either is withheld, so is the description.
+    const unsafe = [receiver.session, resolved?.["agents.operator_session"]?.value]
+      .some((v) => typeof v === "string" && v !== "" && safeValue(v, "identity", redact).value === null);
+    add("agents.default_receiver", "general", receiver.session ?? "", undefined,
+      receiver.source === "setting" ? resolved?.["agents.operator_session"]?.source ?? "unreported" : "default", "identity",
+      "Displayed daemon instance", unsafe
+        ? "Withheld: agents.operator_session holds credential-bearing or unsafe text, so the receiving agent isn't described here. Inspect it at its source."
+        : describeDefaultReceiver(receiver));
+  }
   if (resolved) {
     for (const host of store.listFeedHostSubscriptions()) {
       const key = "feed.subscriptions." + host.hostId + ".enabled";
@@ -157,8 +189,17 @@ export function settingsBrowser(store: SettingsStore, gateway: Record<string, un
     const cfg = read.cfg as unknown as Record<string, unknown> | null;
     const defs = DEFAULT_CONFIG as unknown as Record<string, unknown>;
     const flatten = (v: unknown) => Array.isArray(v) && v.every((x) => typeof x === "string") ? v.join(", ") : v;
+    // The cross-reference to Agents & runtime: an unchosen destination is the host's receiving agent.
+    const unchosen = key === "inboundDestination" && (!cfg || cfg[key] === INHERIT_INBOUND_DESTINATION);
     add("slack." + key, "slack", cfg ? flatten(cfg[key]) : null, flatten(defs[key]),
-      cfg ? read.fields.includes(key) ? "file" : "default" : "unavailable", kind);
+      cfg ? read.fields.includes(key) ? "file" : "default" : "unavailable", kind, undefined,
+      unchosen ? receiver?.session
+        ? "Not chosen: when the connector starts, unrouted messages go to the default receiving agent (Agents & runtime)."
+        // A receiver that couldn't be read (or wasn't resolved here) is unknown, not absent.
+        : receiver && receiver.state !== "unknown"
+          ? `Not chosen: this host has no receiving agent (Agents & runtime), so when the connector starts, unrouted messages go to ${LEGACY_INBOUND_DESTINATION} for compatibility, as before.`
+          : `Not chosen: OpenRig couldn't tell whether this host has a receiving agent (Agents & runtime). If it still can't when the connector starts, unrouted messages go to ${LEGACY_INBOUND_DESTINATION} for compatibility, as before.`
+        : undefined);
   }
   // #192: the channel map as one read-only line, "match: channel" per entry.
   add("slack.channelMap", "slack", read.cfg ? c.configuration!.channelMap.map((e) => `${e.match ?? "withheld"}: ${e.channel ?? "withheld"}`).join(", ") : null, "",

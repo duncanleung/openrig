@@ -3,6 +3,7 @@
 // semantics for explicit cmux (partial-with-names = exit 0; zero-pane = non-zero).
 // The default desktop path is exercised in terminal-open-window-default.test.ts.
 
+import { resolve } from "node:path";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { TerminalDeps } from "../src/commands/terminal.js";
 import { createProgram } from "../src/index.js";
@@ -29,6 +30,7 @@ function makeDeps(opts?: { routes?: Record<string, StubResponse> }): {
     deps: {
       lifecycleDeps: {} as TerminalDeps["lifecycleDeps"],
       clientFactory: () => ({
+        isLocalInstance: vi.fn(async () => true),
         get: vi.fn(async (path: string) => {
           calls.push({ method: "GET", path });
           return routes[`GET ${path}`] ?? { status: 200, data: {} };
@@ -46,6 +48,26 @@ function makeDeps(opts?: { routes?: Record<string, StubResponse> }): {
   };
 }
 
+describe("task-following controls", () => {
+  beforeEach(() => { process.exitCode = 0; vi.spyOn(console, "log").mockImplementation(() => {}); });
+  const body = { provider: "herdr", ok: true, opened: [], absent: [], degraded: [], pages: 1,
+    following: { id: "stable", enabled: true, state: "empty", maxTiles: 4, tiles: [], events: [], overflow: [] } };
+  it("posts one owner operation with explicit follow controls and accepts a complete empty view", async () => {
+    const { deps, calls } = makeDeps({ routes: { "POST /api/terminal/follow": { status: 200, data: body } } });
+    const program = createProgram({ terminalDeps: deps }); program.exitOverride();
+    await program.parseAsync(["node", "rig", "terminal", "open", "qitem:task", "--provider", "herdr", "--follow", "--max-tiles", "4", "--pin", "a@team", "--json"]);
+    expect(calls).toEqual([{ method: "POST", path: "/api/terminal/follow", body: { view: "qitem:task", provider: "herdr", enabled: true,
+      maxTiles: 4, pin: ["a@team"], unpin: undefined, suppress: undefined, unsuppress: undefined, suppressionMs: undefined, graceMs: undefined, focusRetentionMs: undefined } }]);
+    expect(process.exitCode).toBe(0);
+  });
+  it("disables without opening a desktop or creating a replacement workspace", async () => {
+    const { deps, calls } = makeDeps({ routes: { "POST /api/terminal/follow": { status: 200, data: { ...body, following: { ...body.following, enabled: false, state: "disabled" } } } } });
+    const program = createProgram({ terminalDeps: deps }); program.exitOverride();
+    await program.parseAsync(["node", "rig", "terminal", "open", "qitem:task", "--no-follow", "--json"]);
+    expect(calls).toHaveLength(1); expect(calls[0]).toMatchObject({ path: "/api/terminal/follow", body: { enabled: false } });
+  });
+});
+
 const opened = (seats: string[], extra: Record<string, unknown> = {}) => ({
   provider: "herdr", ok: seats.length > 0, opened: seats, absent: [], degraded: [], pages: 1, ...extra,
 });
@@ -59,12 +81,66 @@ describe("rig terminal CLI", () => {
     process.exitCode = undefined;
   });
 
-  it("registers open/views/status subcommands", () => {
+  it.each(["status", "views"])("authenticates terminal %s GETs with the terminal bearer", async command => {
+    vi.stubEnv("OPENRIG_TERMINAL_BEARER_TOKEN", "synthetic-terminal-command-token");
+    try {
+      const { deps } = makeDeps();
+      const client = deps.clientFactory("http://localhost:7433");
+      deps.clientFactory = () => client;
+      await createProgram({ terminalDeps: deps }).parseAsync(["node", "rig", "terminal", command, "--json"]);
+      expect(client.get).toHaveBeenCalledWith(`/api/terminal/${command}`, {
+        headers: { Authorization: "Bearer synthetic-terminal-command-token" },
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("registers open/close/views/status/attach subcommands", () => {
     const { deps } = makeDeps();
     const program = createProgram({ terminalDeps: deps });
     const cmd = program.commands.find((c) => c.name() === "terminal");
     expect(cmd).toBeDefined();
-    expect(cmd!.commands.map((c) => c.name()).sort()).toEqual(["open", "status", "views"]);
+    expect(cmd!.commands.map((c) => c.name()).sort()).toEqual(["attach", "close", "open", "status", "views"]);
+  });
+
+  it.each([false, true])("attaches using the daemon's effective server, preserving read-only=%s", async readOnly => {
+    const serverArgs = ["-S", "/private/selected server.sock"];
+    const { deps, calls } = makeDeps({ routes: { "GET /api/terminal/status": {
+      status: 200, data: { tmux: { mode: "inherit", requestedMode: "isolated", migrationPending: true, serverArgs } },
+    } } });
+    deps.attachTmux = vi.fn(async () => 7);
+    await createProgram({ terminalDeps: deps }).parseAsync([
+      "node", "rig", "terminal", "attach", ...(readOnly ? ["--read-only"] : []), "--", "seat'quoted",
+    ]);
+    expect(deps.attachTmux).toHaveBeenCalledWith({ session: "seat'quoted", serverArgs, readOnly });
+    expect(calls).toEqual([{ method: "GET", path: "/api/terminal/status" }]);
+    expect(process.exitCode).toBe(7);
+  });
+
+  it.each([
+    { status: 503, data: {}, message: "HTTP 503" },
+    { status: 200, data: {}, message: "cannot report its tmux server" },
+    { status: 200, data: { tmux: { serverArgs: ["kill-server"] } }, message: "invalid tmux server options" },
+  ])("reports unreadable or invalid server metadata without attaching: $message", async response => {
+    const { deps } = makeDeps({ routes: { "GET /api/terminal/status": response } });
+    deps.attachTmux = vi.fn(async () => 0);
+    await createProgram({ terminalDeps: deps }).parseAsync(["node", "rig", "terminal", "attach", "seat"]);
+    expect(deps.attachTmux).not.toHaveBeenCalled();
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining(response.message));
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("does not attach a local namesake for an HTTP remote daemon", async () => {
+    const { deps, calls } = makeDeps();
+    const factory = deps.clientFactory;
+    deps.clientFactory = url => Object.assign(factory(url), { baseUrl: "http://remote:7433", isLocalInstance: vi.fn(async () => false) });
+    deps.attachTmux = vi.fn(async () => 0);
+    await createProgram({ terminalDeps: deps }).parseAsync(["node", "rig", "terminal", "attach", "seat"]);
+    expect(calls).toEqual([]);
+    expect(deps.attachTmux).not.toHaveBeenCalled();
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining("local tmux"));
+    expect(process.exitCode).toBe(1);
   });
 
   it("--window uses local desktop handling and reports a headless refusal without a provider POST", async () => {
@@ -99,6 +175,19 @@ describe("rig terminal CLI", () => {
     expect(call!.body).toEqual({ view: "acme-build", provider: "cmux" });
   });
 
+  it("open --provider rex POSTs the rex provider and names the Rex session it opened", async () => {
+    const { deps, calls } = makeDeps({
+      routes: { "POST /api/terminal/open": { status: 200, data: opened(["a-seat"], { provider: "rex", space: { id: "session:1", label: "acme-build" } }) } },
+    });
+    const program = createProgram({ terminalDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "terminal", "open", "acme-build", "--provider", "rex"]);
+    expect(calls.find((c) => c.path === "/api/terminal/open")!.body).toEqual({ view: "acme-build", provider: "rex", reuseLive: true });
+    expect(logs[0]).toContain("Prepared 1 tile(s) in rex.");
+    expect(logs[0]).toContain('rex session: "acme-build" (session:1).');
+    expect(process.exitCode).toBeUndefined();
+  });
+
   it("open with a partial (some opened, some named) is a SUCCESS — exit 0", async () => {
     const { deps } = makeDeps({
       routes: {
@@ -125,6 +214,32 @@ describe("rig terminal CLI", () => {
       await program.parseAsync(["node", "rig", "terminal", "open", "acme-build", "--provider", "cmux"]);
       expect(log.mock.calls.map((c) => String(c[0])).join("\n")).toContain('  note: A workspace named "acme-build" already exists, so this one is "acme-build (2)".');
     } finally { log.mockRestore(); }
+  });
+
+  it.each([false, true])("names unconfirmed panes without claiming none opened (json=%s)", async json => {
+    const result = opened([], { degraded: [{ seat: "a-seat", host: "herdr", code: "pane_unconfirmed", reason: "Inspect the terminal before retrying." }] });
+    const { deps, calls } = makeDeps({ routes: { "POST /api/terminal/open": { status: 200, data: result } } });
+    const program = createProgram({ terminalDeps: deps }); program.exitOverride();
+    await program.parseAsync(["node", "rig", "terminal", "open", "acme-build", "--provider", "cmux", ...(json ? ["--json"] : [])]);
+    expect(process.exitCode).toBe(1);
+    expect(calls.filter(c => c.method === "POST")).toHaveLength(1);
+    if (json) expect(JSON.parse(logs[0]!)).toEqual(result);
+    else {
+      expect(logs[0]).toContain("No tiles confirmed in herdr.");
+      expect(logs[0]).toContain("a-seat — unconfirmed (herdr): Inspect");
+      expect(logs[0]).not.toMatch(/No tiles opened|skipped|Prepared/);
+    }
+  });
+
+  it("counts a confirmed seat while naming an unconfirmed sibling", async () => {
+    const { deps } = makeDeps({ routes: { "POST /api/terminal/open": { status: 200, data: opened(["a-seat"], {
+      degraded: [{ seat: "b-seat", host: "herdr", code: "pane_unconfirmed", reason: "pane list unreadable" }],
+    }) } } });
+    const program = createProgram({ terminalDeps: deps }); program.exitOverride();
+    await program.parseAsync(["node", "rig", "terminal", "open", "acme-build", "--provider", "cmux"]);
+    expect(process.exitCode).toBeUndefined();
+    expect(logs[0]).toContain("Prepared 1 tile(s)");
+    expect(logs[0]).toContain("b-seat — unconfirmed (herdr): pane list unreadable");
   });
 
   it("open with ZERO panes opened is a failure — non-zero exit", async () => {
@@ -202,5 +317,50 @@ describe("rig terminal CLI", () => {
     await program.parseAsync(["node", "rig", "terminal", "status", "--provider", "herdr", "--json"]);
     const call = calls.find((c) => c.method === "GET" && c.path.startsWith("/api/terminal/status"));
     expect(call!.path).toContain("provider=herdr");
+  });
+
+  it.each([
+    { label: "--session work", argv: ["--session", "work"], code: "unsupported_terminal_session" },
+    { label: "--provider tmux", argv: ["--provider", "tmux"], code: "close_unsupported" },
+    { label: "--provider herdr", argv: ["--provider", "herdr"], code: "close_unsupported" },
+    { label: "--provider empty", argv: ["--provider", ""], code: "close_unsupported" },
+  ])("single-view close rejects $label before calling daemon (human & --json)", async ({ argv, code }) => {
+    for (const json of [false, true]) {
+      logs = [];
+      process.exitCode = undefined;
+      const { deps, calls } = makeDeps();
+      const program = createProgram({ terminalDeps: deps });
+      program.exitOverride();
+      await program.parseAsync(["node", "rig", "terminal", "close", "rv-1", ...argv, ...(json ? ["--json"] : [])]);
+      expect(calls).toHaveLength(0);
+      expect(process.exitCode).toBe(1);
+      if (json) expect(JSON.parse(logs[0]!)).toMatchObject({ ok: false, code });
+      else expect(logs[0]).toContain("Not closed:");
+    }
+  });
+
+  it("single-view close retains herdr-app default and --app-home forwarding", async () => {
+    const { deps, calls } = makeDeps({
+      routes: { "POST /api/terminal/close": { status: 200, data: { provider: "herdr-app", ok: true, opened: [], absent: [], degraded: [], pages: 0 } } },
+    });
+    const program = createProgram({ terminalDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "terminal", "close", "rv-7", "--app-home", "/tmp/custom-app", "--json"]);
+    expect(process.exitCode).toBeUndefined();
+    expect(calls.find(c => c.path === "/api/terminal/close")?.body).toEqual({
+      view: "rv-7",
+      provider: "herdr-app",
+      herdrApp: { appHome: resolve("/tmp/custom-app") },
+    });
+
+    const prog2 = createProgram({ terminalDeps: deps });
+    prog2.exitOverride();
+    await prog2.parseAsync(["node", "rig", "terminal", "close", "rv-8", "--provider", "herdr-app", "--app-home", "/tmp/custom-app2", "--json"]);
+    expect(process.exitCode).toBeUndefined();
+    expect(calls.filter(c => c.path === "/api/terminal/close")[1]?.body).toEqual({
+      view: "rv-8",
+      provider: "herdr-app",
+      herdrApp: { appHome: resolve("/tmp/custom-app2") },
+    });
   });
 });

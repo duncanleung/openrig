@@ -7,9 +7,18 @@ Canonical OpenRig skills and hooks for cross-runtime agent topology coordination
 **Skills (22):** canonical OpenRig operating knowledge, including the public `refocusing` skill and
 its path-only topology/work trace.
 
-**Hooks:** activity tracking, compaction continuity, and the default-on refocus channel. Refocus is
-post-compaction on both runtimes, threshold-triggered on Claude, on-demand on both, configurable
-off, and never runs at fresh session start.
+**Hooks:** activity tracking, compaction continuity, the default-on refocus channel, and on Claude the permission
+answer. Refocus is post-compaction on all three runtimes, threshold-triggered on Claude, on-demand on all three, configurable
+off, and never runs at fresh session start. After a compaction it opens with a short summary of the seat's selected project
+install and current workflow packet (see `docs/reference/refocus-channel.md`).
+
+**The permission answer (Claude Code):** when a seat's Claude asks permission for a tool call, `permission-answer.cjs`
+(its own synchronous `PermissionRequest` hook, beside the passive relay) asks the seat's person through OpenRig, with the
+exact action, and waits as long as the prompt is open, up to 24 hours. Claude Code's own prompt stays open in the terminal
+meanwhile, and whichever answer comes first counts. The hook returns only Allow once, or Deny with the person's words.
+With no one to ask, no answer in time, or any failure, it returns no decision and the prompt carries on as before. It never remembers a rule, never
+changes the request, and never blocks a tool call on its own failure. Who's asked, and what an answer means, is in
+`docs/reference/harness-runner-contract.md` ("A seat's own Claude Code prompt").
 
 ## Runtimes
 
@@ -26,7 +35,7 @@ This plugin ships dual-manifest packaging — both `.claude-plugin/` and `.codex
   A seat that has OpenRig's activity relay in its own `settings.local.json` (the `claude-activity-hooks` runtime resource)
   already reports activity from there, so the plugin's `activity-relay.cjs` (which the manifest starts with `--from-plugin`)
   exits for an event the seat's settings register it for. It does so only when the entry is exactly the one OpenRig writes
-  (legacy `node` or a quoted absolute Node executable, then one quoted path to
+  (legacy `node` or a quoted absolute Node executable, optionally after one plain leading `exec`, then one quoted path to
   `state/claude-activity-hooks/activity-relay.cjs`), the interpreter is executable, and the script at that path is this same
   script. A missing interpreter/script, a different script, or a wrapper around it never silences the plugin. A seat without
   that resource, and a plugin installed outside OpenRig, report through the plugin's relay, so each event is reported once.
@@ -50,6 +59,12 @@ This plugin ships dual-manifest packaging — both `.claude-plugin/` and `.codex
     no-ops. The plugin supplies refocus and skills. Disabling an inline activity hook is not bypassed by the plugin.
   - **Seat scope:** the commands require both `OPENRIG_SEAT_PROJECT_DIR` and the executable `OPENRIG_NODE`. Personal and
     unselected sessions are no-ops. A nested Codex inheriting those seat variables still acts as that seat.
+  - **Refocus output:** the Codex prompt handler keeps its unchanged declaration and default 2,500-token budget
+    (10,000 UTF-8 bytes), preserving its native trust identity. Larger packets
+    send a prefix and an explicit shortening notice for the current attempt. After a claimed, successful render/write
+    and state save, the refocus record lists that attempt's omitted tail byte count and full packet's `.context.txt`
+    path, or says the full text could not be saved. A trace/content failure or unavailable final state guard/write can
+    leave older metadata or no record. The metadata describes the last successfully recorded attempt, not model receipt.
 
 Generated Claude settings commands for the activity relay and context collector use the daemon's absolute Node
 executable when its name is recognized (`node` or `node.exe`); other names keep the legacy bare `node` command and
@@ -60,15 +75,23 @@ manifest's commands, which still use `node` (the Codex manifest's run `$OPENRIG_
 One skill targets Claude Code's compaction behavior specifically:
 - `claude-compaction-restore` — used to rebuild a Claude Code agent's working mental model after `/compact`, from JSONL transcripts and touched files
 
-This is NOT Codex-self-targeting (Codex's compaction is handled internally and doesn't need rebuild SOPs). But Codex agents acting as orchestrators frequently invoke this skill when restoring a peer Claude that has compacted — that's exactly when it's needed. Both runtimes ship it.
+This is NOT Codex-self-targeting (Codex's compaction is handled internally and doesn't need rebuild SOPs). But Codex agents acting as orchestrators frequently invoke this skill when restoring a peer Claude that has compacted — that's exactly when it's needed. All three runtimes ship it.
 
 All other skills are cross-runtime by design.
+
+## Oh My Pi (OMP)
+
+An OMP seat selecting `openrig-core` loads the package's `omp.extensions` entry with `-e`.
+The plugin supplies skills, `/refocus`, and refocus on the next prompt after compaction.
+Only managed seats and their main conversations run refocus. Personal sessions get skills.
+The daemon's separate, always-loaded seat extension is the sole activity producer.
+Select `runtime: omp-tui` on a member to load the native extension. The `omp` runtime continues to use the RPC runner.
 
 ## Distribution
 
 The npm package includes an offline baseline under the daemon's
-`assets/plugins/openrig-core/`. The daemon resolves local plugin authority before
-attempting a network fetch, using the configured OpenRig home (normally
+`assets/plugins/openrig-core/`. At start, the daemon resolves local plugin authority from
+the configured OpenRig home (normally
 `$OPENRIG_HOME/plugins/openrig-core/` for the installed copy):
 
 | Installed state | Local vendoring behavior |
@@ -83,13 +106,9 @@ a manifest is left unchanged; invalid or disagreeing manifest versions are
 reported rather than guessed. Updating the CLI therefore does not unconditionally
 overwrite an equal/newer or independently managed plugin copy.
 
-After local resolution, the daemon attempts the GitHub release endpoint for
-`openrig-core.tar.gz` with a five-second timeout. This path currently fetches and
-logs the response only: it does not extract the archive, compare its version, or
-install its content. Fetch failures, including 404 and network errors, leave the
-resolved local copy in place. A successful fetch also leaves it unchanged.
-This describes the fetch implementation, not a claim that a release artifact is
-currently available at the external repository.
+Plugin setup at daemon start is local: it doesn't request this plugin from the
+external repository. (Earlier versions awaited a request for a GitHub release of
+`openrig-core.tar.gz` there, logged only its status, and installed nothing from it.)
 
 ## License
 

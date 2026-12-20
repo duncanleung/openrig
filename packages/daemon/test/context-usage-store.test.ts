@@ -1,13 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import BetterSqlite3, { type Database } from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { mkdirSync, writeFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
+import { SessionRegistry } from "../src/domain/session-registry.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { ContextUsageStore, FRESHNESS_THRESHOLD_MS } from "../src/domain/context-usage-store.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 
 describe("ContextUsageStore", () => {
@@ -16,8 +15,7 @@ describe("ContextUsageStore", () => {
   let store: ContextUsageStore;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     rigRepo = new RigRepository(db);
     store = new ContextUsageStore(db, { stateDir: "/tmp/openrig-test" });
   });
@@ -27,6 +25,8 @@ describe("ContextUsageStore", () => {
   function seedNode(logicalId = "dev.impl") {
     const rig = rigRepo.createRig("test-rig");
     const node = rigRepo.addNode(rig.id, logicalId, { runtime: "claude-code" });
+    const session = new SessionRegistry(db).registerSession(node.id, "dev-impl@test-rig");
+    db.prepare("UPDATE sessions SET resume_token = 'sess-123' WHERE id = ?").run(session.id);
     return { rig, node };
   }
 
@@ -154,6 +154,22 @@ describe("ContextUsageStore", () => {
     const usage = store.normalizeSample({ session_id: "x" } as any);
     expect(usage.availability).toBe("unknown");
     expect(usage.reason).toBe("parse_error");
+  });
+
+  // #2682: the first sample of a new conversation (after /clear) can carry no percentage yet. It stays unknown, but keeps
+  // the conversation it names, so a held compaction for the previous conversation can tell it changed.
+  it("an unknown sample without a percentage keeps the conversation the sidecar names", () => {
+    const usage = store.normalizeSample({
+      session_id: "conversation-two", session_name: "dev-impl@rig", transcript_path: "/tmp/t.jsonl",
+      sampled_at: new Date().toISOString(), context_window: { used_percentage: null, remaining_percentage: null },
+    } as any);
+    // the session name goes with the conversation, so the name guards (resume-token discovery, the session_mismatch
+    // of getForNode) still apply to an unknown row that names a conversation
+    expect(usage).toMatchObject({
+      availability: "unknown", reason: "parse_error", usedPercentage: null, fresh: false, sessionId: "conversation-two",
+      sessionName: "dev-impl@rig",
+    });
+    expect(store.normalizeSample({ session_id: 42 } as any).sessionId).toBeNull();
   });
 
   // T4: Stale sample -> fresh=false but values retained
@@ -333,6 +349,27 @@ describe("ContextUsageStore", () => {
     rmSync(tmpDir, { recursive: true, force: true });
   });
 
+  // #3044 C3: a handover's cleanup keeps the seat's sidecar only when it records the successor's generation; anything
+  // else, including a sample with no generation and a JSON null, is removed as before.
+  it.each([
+    ["the successor's generation", { ...VALID_SIDECAR, occupant_generation: "gen-2" }, true],
+    ["another generation", { ...VALID_SIDECAR, occupant_generation: "gen-1" }, false],
+    ["no generation", VALID_SIDECAR, false],
+    ["JSON null", null, false],
+  ])("#3044 C3: the cleanup given the successor's generation, on a sidecar recording %s", (_label, content, kept) => {
+    const tmpDir = join(tmpdir(), `context-test-c3-${Date.now()}-${Math.random()}`);
+    try {
+      const tmpStore = new ContextUsageStore(db, { stateDir: tmpDir });
+      const file = tmpStore.getSidecarPath("dev-impl@test-rig");
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify(content));
+      tmpStore.invalidateOccupantSidecar("dev-impl@test-rig", "gen-2");
+      expect(existsSync(file)).toBe(kept);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   // T13: getForNodes returns known for matching sessions
   it("getForNodes returns known for matching sessions in batch", () => {
     const { node } = seedNode();
@@ -347,89 +384,30 @@ describe("ContextUsageStore", () => {
     expect(results.get(node.id)?.usedPercentage).toBe(67);
   });
 
-  // ── GHOST-STAGE (c-id): generation guard ──────────────────────────────────
-  // Under handover the successor RESUMES INTO THE SAME PANE and REUSES the name, so
-  // session_mismatch cannot catch the retiree's frozen reading. The generation guard rejects a
-  // reading sampled BEFORE the live occupant booted (atom-B tenure boot_at) — evaluate current-gen
-  // only; a pre-boot sample reports insufficient-data, never the frozen percentage.
-  describe("c-id generation guard", () => {
-    let genStore: ContextUsageStore;
-    let bootAtByNode: Map<string, string | null>;
-
-    beforeEach(() => {
-      bootAtByNode = new Map();
-      genStore = new ContextUsageStore(db, {
-        stateDir: "/tmp/openrig-test",
-        resolveOccupantBootAt: (nodeId) => bootAtByNode.get(nodeId) ?? null,
-      });
-    });
-
-    // A reading carrying the frozen 88% from the RETIRED generation, name reused (so it survives
-    // session_mismatch). sampledAt lets each test place it relative to the successor's boot.
-    function persistFrozen(nodeId: string, sampledAtIso: string) {
-      genStore.persist(nodeId, genStore.normalizeSample({
-        ...VALID_SIDECAR,
-        session_name: "dev-impl@test-rig",
-        sampled_at: sampledAtIso,
-        context_window: { ...VALID_SIDECAR.context_window, used_percentage: 88, remaining_percentage: 12 },
-      }));
-    }
-
-    // MIXED-GEN WINDOW: successor booted AFTER the retiree's last sample; only the pre-boot reading
-    // exists → insufficient-data (stale_generation), and the frozen 88% must NOT leak through.
-    it("rejects a pre-boot reading and does not leak the frozen percentage (mixed-gen window)", () => {
+  describe("writer ownership replaces the timestamp guard", () => {
+    it.each(["2026-08-07T08:00:00Z", "2026-08-07T08:05:00Z", "2026-08-07T08:10:00Z"])("uses identity rather than arrival time (%s)", sampledAt => {
       const { node } = seedNode();
-      persistFrozen(node.id, "2026-08-07T08:00:00.000Z");
-      bootAtByNode.set(node.id, "2026-08-07T08:05:00.000Z"); // successor booted 5m later
-      const result = genStore.getForNode(node.id, "dev-impl@test-rig");
-      expect(result.availability).toBe("unknown");
-      expect(result.reason).toBe("stale_generation");
-      expect(result.usedPercentage).toBeNull(); // the 88 is not evaluated across the boundary
+      const registry = new SessionRegistry(db);
+      const generation = registry.currentOccupantTenure(node.id)!.generationUuid;
+      db.prepare("UPDATE occupant_tenures SET boot_at = '2026-08-07T08:05:00Z' WHERE node_id = ?").run(node.id);
+      store.persist(node.id, store.normalizeSample({ ...VALID_SIDECAR, sampled_at: sampledAt, occupant_generation: generation }));
+      expect(store.getForNode(node.id, "dev-impl@test-rig")).toMatchObject({ availability: "known", usedPercentage: 67 });
+      registry.registerSession(node.id, "dev-impl@test-rig", "handover");
+      expect(store.getForNode(node.id, "dev-impl@test-rig")).toMatchObject({ availability: "unknown", reason: "stale_generation", usedPercentage: null });
+      expect(store.getForNodes([{ nodeId: node.id, currentSessionName: "dev-impl@test-rig" }]).get(node.id))
+        .toMatchObject({ availability: "unknown", reason: "stale_generation" });
     });
-
-    it("admits a reading sampled AT/AFTER the live occupant booted (current generation)", () => {
+    it("reports unknown when the current generation cannot be established", () => {
       const { node } = seedNode();
-      persistFrozen(node.id, "2026-08-07T08:10:00.000Z"); // sampled after boot
-      bootAtByNode.set(node.id, "2026-08-07T08:05:00.000Z");
-      const result = genStore.getForNode(node.id, "dev-impl@test-rig");
-      expect(result.availability).toBe("known");
-      expect(result.usedPercentage).toBe(88);
+      const generation = new SessionRegistry(db).currentOccupantTenure(node.id)!.generationUuid;
+      const unknownStore = new ContextUsageStore(db, { stateDir: "/unused", resolveOccupantGeneration: () => null });
+      unknownStore.persist(node.id, unknownStore.normalizeSample({ ...VALID_SIDECAR, occupant_generation: generation }));
+      expect(unknownStore.getForNode(node.id, "dev-impl@test-rig")).toMatchObject({ availability: "unknown", reason: "ownership_unknown" });
     });
-
-    it("admits a reading sampled exactly at boot (strict-before is the boundary)", () => {
+    it("checks ownership without an injected resolver", () => {
       const { node } = seedNode();
-      persistFrozen(node.id, "2026-08-07T08:05:00.000Z");
-      bootAtByNode.set(node.id, "2026-08-07T08:05:00.000Z");
-      const result = genStore.getForNode(node.id, "dev-impl@test-rig");
-      expect(result.availability).toBe("known");
-    });
-
-    // NOTE-2: absent tenure = UNKNOWN, never treat unknown as stale. Gate goes inert; the reading
-    // still faces session_mismatch + freshness, but is not rejected as prior-gen.
-    it("leaves the gate inert when boot time is UNKNOWN (absent tenure)", () => {
-      const { node } = seedNode();
-      persistFrozen(node.id, "2026-08-07T08:00:00.000Z");
-      bootAtByNode.set(node.id, null);
-      const result = genStore.getForNode(node.id, "dev-impl@test-rig");
-      expect(result.availability).toBe("known");
-    });
-
-    it("applies the same guard in the batch path (getForNodes)", () => {
-      const { node } = seedNode();
-      persistFrozen(node.id, "2026-08-07T08:00:00.000Z");
-      bootAtByNode.set(node.id, "2026-08-07T08:05:00.000Z");
-      const results = genStore.getForNodes([{ nodeId: node.id, currentSessionName: "dev-impl@test-rig" }]);
-      expect(results.get(node.id)?.reason).toBe("stale_generation");
-    });
-
-    it("never gates when no resolver is wired (opt-in)", () => {
-      const plain = new ContextUsageStore(db, { stateDir: "/tmp/openrig-test" });
-      const { node } = seedNode();
-      plain.persist(node.id, plain.normalizeSample({
-        ...VALID_SIDECAR, session_name: "dev-impl@test-rig", sampled_at: "2026-08-07T08:00:00.000Z",
-      }));
-      const result = plain.getForNode(node.id, "dev-impl@test-rig");
-      expect(result.availability).toBe("known");
+      store.persist(node.id, store.normalizeSample({ ...VALID_SIDECAR, occupant_generation: "retired-generation" }));
+      expect(store.getForNode(node.id, "dev-impl@test-rig")).toMatchObject({ availability: "unknown", reason: "stale_generation" });
     });
   });
 });

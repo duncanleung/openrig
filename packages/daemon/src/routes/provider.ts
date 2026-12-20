@@ -1,11 +1,35 @@
+import { OCCUPANT_GENERATION_HEADER, runtimeSwitchCustodyRefusal } from "./runtime-switch-custody.js";
+import { SeatStatusService } from "../domain/seat-status-service.js";
+import fs from "node:fs";
+import path from "node:path";
 import { Hono, type Context } from "hono";
 import { getSelfHostId, LOCAL_HOST_ID } from "../domain/hosts/fanout-contract.js";
 import { loadHostRegistry } from "../domain/hosts/hosts-registry-reader.js";
-import type { ProviderService } from "../domain/provider/provider-service.js";
+import type { ClaudeSeatRelaunch, ProviderService, SeatRestart } from "../domain/provider/provider-service.js";
+import type { RigRepository } from "../domain/rig-repository.js";
+import type { SnapshotCapture } from "../domain/snapshot-capture.js";
+import { carriesDownSeatResumeSources, type SnapshotRepository } from "../domain/snapshot-repository.js";
+import type { RestoreOrchestrator } from "../domain/restore-orchestrator.js";
+import type { TmuxAdapter } from "../adapters/tmux.js";
+import { periodicCarryIsCurrent, snapshotLaunchOutcome } from "../domain/restore-orchestrator.js";
+import type { SessionRegistry } from "../domain/session-registry.js";
+import { resolveActiveSnapshotSession } from "../domain/active-occupant.js";
+import { followCurrentSeatSession } from "../domain/rehydrate-eligibility.js";
+import { readClaudeSeatTokenRef } from "../domain/claude-seat-token.js";
+import { claudeTokenStepSessionProblem } from "../domain/seat-launch-environment.js";
+import { NativePermissionStore } from "../domain/native-permission-store.js";
+import type { NodeBinding } from "../domain/runtime-adapter.js";
+import type { EventBus } from "../domain/event-bus.js";
+import { processArgv, verifyClaudePaneRuntime, type NativeProcessLister } from "../domain/native-process-lineage.js";
+import { emittedEffortFromArgv, readSeatEffort, type LaunchEffortSelection } from "../domain/seat-effort.js";
 import type { ProviderKind } from "../domain/provider/provider-types.js";
+import { accountRefUses, ProviderAccountRefsRepository, readAccountRefInput, type AccountRefProvider } from "../domain/provider/provider-account-refs.js";
+import type { PlanCheck } from "../domain/provider/assignment-plan.js";
 import { checkMoveReport, credentialRefusal, findCredential, MOVE_REPORT_TAG, readMoveReport, renderMoveReport, type MoveReport } from "../domain/provider/subscription-move-report.js";
 import { QueueRepositoryError, type QueueRepository } from "../domain/queue-repository.js";
-import { requireSenderIdentity, resolveRecordedProvenance } from "./require-sender-identity.js";
+import { requireSenderIdentity, transportSenderSession } from "./require-sender-identity.js";
+import { resolveQueueWriterProvenance } from "./queue-writer-runtime.js";
+import { seatLifecycleService, runtimeSwitchService } from "./seat.js";
 import {
   readUsageAcrossHosts,
   selectUsageHosts,
@@ -30,6 +54,197 @@ export interface ProviderRoutesOptions {
   };
 }
 
+/** The seat's in-place restart for this request, built only when used: precheck and switch act on the Codex home the
+ *  running seat uses, and the restart keeps its conversation and launch settings. */
+/** The same dry run `rig provider switch --account-home --dry-run` uses: every gate, nothing started or stored. */
+function successorDryRun(c: Context): (seat: string, home: string) => Promise<PlanCheck> {
+  return async (seat, home) => {
+    try {
+      const result = await runtimeSwitchService(c).setRuntime({ seatRef: seat, runtime: "codex", accountHome: home, reason: "assignment plan", dryRun: true });
+      return result.ok ? { safe: true } : { safe: false, reasons: [result.code], message: result.message };
+    } catch (err) {
+      return { safe: false, reasons: ["successor_not_checked"], message: `The account-home dry run couldn't run (${err instanceof Error ? err.message : String(err)}), so the move wasn't checked.` };
+    }
+  };
+}
+
+function seatRestartOf(c: Context): SeatRestart {
+  return {
+    // A provider switch restarts a Codex seat for its home's account; a Claude seat is refused as not_codex, as before #3766.
+    plan: (seat, nodeId) => seatLifecycleService(c).restartInPlace({ seatRef: seat, plan: true, codexOnly: true, ...(nodeId !== undefined ? { nodeId } : {}) }),
+    run: (seat, reason, nodeId) => seatLifecycleService(c).restartInPlace({ seatRef: seat, reason, codexOnly: true, ...(nodeId !== undefined ? { nodeId } : {}) }),
+  };
+}
+
+/** A Claude seat's relaunch for this request, by restore's own resume path in the seat's own pane: a snapshot, then only
+ *  that seat launched from it, its process ended in place and the pane kept, all under the seat's lifecycle lease. */
+function claudeSeatOf(c: Context): ClaudeSeatRelaunch {
+  const rigRepo = c.get("rigRepo" as never) as RigRepository;
+  return {
+    seat: (seat) => {
+      if (!rigRepo) return null;
+      const row = rigRepo.db.prepare(`SELECT n.id, n.rig_id, n.logical_id, n.runtime, r.name, s.status, b.tmux_pane FROM sessions s
+        JOIN nodes n ON n.id = s.node_id JOIN rigs r ON r.id = n.rig_id LEFT JOIN bindings b ON b.node_id = n.id
+        WHERE s.session_name = ? ORDER BY s.id DESC LIMIT 1`)
+        .get(seat) as { id: string; rig_id: string; logical_id: string; runtime: string | null; name: string; status: string; tmux_pane: string | null } | undefined;
+      if (row) return row.runtime === "claude-code"
+        ? { nodeId: row.id, rigId: row.rig_id, rigName: row.name, logicalId: row.logical_id, running: row.status === "running", pane: row.tmux_pane ?? null } : null;
+      // A seat that has never launched has no session row: the seat-ref resolver finds its node by its canonical name
+      // (active rigs only; a name more than one seat has resolves to none).
+      const resolved = new SeatStatusService({ rigRepo }).getStatus(seat);
+      if (!resolved.ok || resolved.status.runtime !== "claude-code") return null;
+      const node = rigRepo.db.prepare("SELECT n.id, n.rig_id, n.logical_id, r.name FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.rig_id = ? AND n.logical_id = ?")
+        .get(resolved.status.rig_id, resolved.status.logical_id) as { id: string; rig_id: string; logical_id: string; name: string } | undefined;
+      if (!node || rigRepo.db.prepare("SELECT 1 FROM sessions WHERE node_id = ? LIMIT 1").get(node.id)) return null;
+      return { nodeId: node.id, rigId: node.rig_id, rigName: node.name, logicalId: node.logical_id, running: false, pane: null, pristine: true };
+    },
+    tokenRef: (nodeId) => readClaudeSeatTokenRef(rigRepo.db, nodeId),
+    setTokenRef: (nodeId, ref) => { rigRepo.setNodeClaudeTokenRef(nodeId, ref); },
+    saveFirstLaunchTokenRef: (nodeId, ref, audit) => {
+      const eventBus = c.get("eventBus" as never) as EventBus | undefined;
+      let persisted: ReturnType<EventBus["persistWithinTransaction"]> | null = null;
+      const saved = rigRepo.db.transaction((): { ok: true } | { ok: false; code: "seat_launched" | "seat_changed"; message: string } => {
+        const node = rigRepo.db.prepare("SELECT rig_id, logical_id, runtime FROM nodes WHERE id = ?").get(nodeId) as { rig_id: string; logical_id: string; runtime: string | null } | undefined;
+        if (node?.runtime !== "claude-code") return { ok: false, code: "seat_changed", message: "The seat is no longer this Claude seat." };
+        if (rigRepo.db.prepare("SELECT 1 FROM sessions WHERE node_id = ? LIMIT 1").get(nodeId)) {
+          return { ok: false, code: "seat_launched", message: "The seat launched after this switch checked it, so its first launch already chose its login. Run the switch again for the launched seat." };
+        }
+        const from = readClaudeSeatTokenRef(rigRepo.db, nodeId);
+        if (!rigRepo.setNodeClaudeTokenRef(nodeId, ref)) return { ok: false, code: "seat_changed", message: "The seat's reference couldn't be saved on this daemon's database." };
+        if (eventBus) persisted = eventBus.persistWithinTransaction({ type: "node.claude_token_ref_changed", rigId: node.rig_id, nodeId,
+          logicalId: node.logical_id, from: from?.label ?? null, to: ref?.label ?? null, tokenFile: ref?.tokenFile ?? null,
+          credential: ref ? ref.kind === "api-key" ? "api_key" : "subscription_token" : "stored_login", operator: audit.requestedBy, effect: "first_launch" });
+        return { ok: true };
+      })();
+      if (persisted && eventBus) eventBus.notifySubscribers(persisted);
+      return saved;
+    },
+    snapshot: (rigId, nodeId) => {
+      const capture = c.get("snapshotCapture" as never) as SnapshotCapture | undefined;
+      if (!capture) return { snapshotId: "(none)", resumes: false, why: "can't be taken: this daemon has no snapshot capture" };
+      const snapshot = capture.captureSnapshot(rigId, "provider-switch");
+      const outcome = snapshotLaunchOutcome(snapshot.data, nodeId, "claude-code", "claude-code", false,
+        rigRepo.getRig(rigId)?.nodes.find(node => node.id === nodeId)?.restorePolicy);
+      if (outcome.kind !== "resume") return { snapshotId: snapshot.id, resumes: false, why: outcome.why };
+      const occupant = resolveActiveSnapshotSession(snapshot.data, nodeId);
+      return { snapshotId: snapshot.id, resumes: true, conversation: occupant.kind === "resolved" ? occupant.session.resumeToken ?? null : null };
+    },
+    nextLaunch: (rigId, nodeId) => {
+      const snapshots = c.get("snapshotRepo" as never) as SnapshotRepository | undefined;
+      if (!snapshots) return { snapshotId: null, resumes: false, why: "can't be read: this daemon has no snapshot store" };
+      // The selection and decision a plain `rig launch <rig> <seat>` makes (restore-orchestrator launchSingleNode), with its
+      // automatic periodic carry and the carry's launch-time eligibility.
+      const selected = snapshots.selectRestoreUsable(rigId);
+      if (!selected.ok) return { snapshotId: null, resumes: false, why: `has no usable snapshot (${selected.message})` };
+      const { snapshot, selection } = selected;
+      const carry = carriesDownSeatResumeSources(snapshot.kind) && selection.mode === "automatic";
+      const node = rigRepo.getRig(rigId)?.nodes.find(current => current.id === nodeId);
+      // A seat with no pod: its plain launch is a node launch, which restores nothing (routes/sessions.ts). Only
+      // `--snapshot-id` reaches restore, as an explicit selection that neither follows the seat's current conversation nor
+      // uses the periodic carry. So its forecast is what naming this snapshot resumes, and the switch prints that launch.
+      if (node && !node.podId) {
+        const named = snapshotLaunchOutcome(snapshot.data, nodeId, "claude-code", "claude-code", false, node.restorePolicy);
+        const occupant = resolveActiveSnapshotSession(snapshot.data, nodeId);
+        if (named.kind === "resume" && occupant.kind === "resolved") {
+          return { snapshotId: snapshot.id, resumes: true, via: "snapshot", conversation: occupant.session.resumeToken ?? null };
+        }
+        // Only the periodic carry would resume it (a pod seat's plain launch's case, with the same conditions), and no launch of
+        // a seat with no pod uses the carry: the switch saves the reference, as before, and promises no launch.
+        const carried = carry && occupant.kind === "none" ? snapshot.data.periodicResumeSourcesByNode?.[nodeId] : undefined;
+        const registry = c.get("sessionRegistry" as never) as SessionRegistry | undefined;
+        if (carried?.nodeId === nodeId && registry
+          && snapshotLaunchOutcome(snapshot.data, nodeId, "claude-code", "claude-code", true, node.restorePolicy).kind === "resume"
+          && periodicCarryIsCurrent(rigRepo.db, registry.getSessionsForRig(rigId), rigId, nodeId, carried, node.runtime,
+            snapshot.data.nodes.find((n) => n.id === nodeId)?.runtime, node.restorePolicy)) {
+          return { snapshotId: snapshot.id, resumes: false, saveOnly: true,
+            why: "holds this seat's conversation only for the periodic carry, which no launch of a seat with no pod uses" };
+        }
+        return { snapshotId: snapshot.id, resumes: false, why:`${named.kind === "resume" ? "names no single occupant for this seat" : named.why}, `
+          + "and this seat has no pod: only a launch with --snapshot-id restores it, which doesn't follow a newer conversation or use the periodic carry" };
+      }
+      const sessionRegistry = c.get("sessionRegistry" as never) as SessionRegistry | undefined;
+      // The seat's current session, when the snapshot's choice predates it, as the launch follows it.
+      if (sessionRegistry && selection.mode === "automatic" && (node?.restorePolicy ?? "resume_if_possible") === "resume_if_possible") {
+        const captured = resolveActiveSnapshotSession(snapshot.data, nodeId);
+        const carriedSource = carry && captured.kind === "none" ? snapshot.data.periodicResumeSourcesByNode?.[nodeId] : undefined;
+        if (captured.kind !== "ambiguous" && !(carriedSource && carriedSource.nodeId !== nodeId)) {
+          const source = captured.kind === "resolved" ? captured.session : carriedSource?.nodeId === nodeId ? carriedSource : null;
+          const follow = followCurrentSeatSession(rigRepo.db, sessionRegistry.getSessionsForRig(rigId), rigId, nodeId,
+            source?.id ?? null, "claude-code", source?.resumeToken);
+          if (follow.kind === "resume") return { snapshotId: snapshot.id, resumes: true, via: "current-conversation", conversation: follow.session.resumeToken ?? null };
+          if (follow.kind === "decide") return { snapshotId: snapshot.id, resumes: false, why: `stops for a decision: ${follow.error(node?.logicalId ?? nodeId, "rig seat launch --fresh")}` };
+        }
+      }
+      const outcome = snapshotLaunchOutcome(snapshot.data, nodeId, "claude-code", "claude-code", carry, node?.restorePolicy);
+      if (outcome.kind !== "resume") return { snapshotId: snapshot.id, resumes: false, why: outcome.why };
+      const occupant = resolveActiveSnapshotSession(snapshot.data, nodeId);
+      if (occupant.kind === "resolved") return { snapshotId: snapshot.id, resumes: true, via: "snapshot", conversation: occupant.session.resumeToken ?? null };
+      const carried = snapshot.data.periodicResumeSourcesByNode?.[nodeId];
+      const sessions = c.get("sessionRegistry" as never) as SessionRegistry | undefined;
+      if (!carried || !sessions || !periodicCarryIsCurrent(rigRepo.db, sessions.getSessionsForRig(rigId), rigId, nodeId, carried,
+        node?.runtime, snapshot.data.nodes.find((n) => n.id === nodeId)?.runtime, node?.restorePolicy)) {
+        return { snapshotId: snapshot.id, resumes: false, why: "carries a periodic resume source that is no longer this seat's current resumable session" };
+      }
+      return { snapshotId: snapshot.id, resumes: true, via: "periodic-carry", conversation: carried.resumeToken ?? null };
+    },
+    effortChange: async (nodeId, pane) => {
+      const tmux = c.get("tmuxAdapter" as never) as TmuxAdapter | undefined;
+      const saved = readSeatEffort(rigRepo.db, nodeId);
+      if (!tmux || !saved) return null;
+      const listProcesses = c.get("listProcesses" as never) as NativeProcessLister | undefined;
+      const running = await verifyClaudePaneRuntime({ target: pane, tmux, ...(listProcesses ? { listProcesses } : {}) });
+      if (!running) return null;
+      const emitted = emittedEffortFromArgv("claude-code", processArgv(running.process.command));
+      // A switch's relaunch is restore's resume from a snapshot taken now: its effort is the seat's explicit choice, else
+      // its saved resolution (restore's latest-wins precedence on the same two values).
+      return { running: emitted.flag === "present" ? emitted.value : null, relaunch: saved.effective, relaunchIsSeatChoice: saved.source === "seat_choice" };
+    },
+    exclusive: (nodeId, fn) => {
+      const guard = (c.get("tmuxAdapter" as never) as TmuxAdapter | undefined)?.deliveryGuard;
+      return guard ? guard.lifecycle([nodeId], fn) : fn();
+    },
+    tokenStepProblem: async (seat, nodeId) => {
+      // Only the classic launch reads the tmux session's identity before it stages the token step. A relaunch whose binding
+      // carries a Claude permission mode takes the managed launch, which stages the step from the seat's recorded binding
+      // and doesn't read the session, so there's nothing to forecast for it. The binding is built as the relaunch builds it:
+      // restore's posture for the seat, then the seat's permission choice (StartupOrchestrator's apply). A choice that can't
+      // be read leaves it to the relaunch, as an unreadable session does.
+      const row = rigRepo.db.prepare("SELECT n.rig_id, b.tmux_session FROM nodes n LEFT JOIN bindings b ON b.node_id = n.id WHERE n.id = ?")
+        .get(nodeId) as { rig_id: string; tmux_session: string | null } | undefined;
+      const restore = c.get("restoreOrchestrator" as never) as Pick<RestoreOrchestrator, "resolveRestorePosture"> | undefined;
+      try {
+        const launchPosture = row && restore?.resolveRestorePosture ? restore.resolveRestorePosture(nodeId, row.rig_id) : undefined;
+        const planned = new NativePermissionStore(rigRepo.db).apply({ nodeId, ...(launchPosture ? { launchPosture } : {}) } as NodeBinding, "claude-code");
+        if (planned.permissionMode !== undefined) return null;
+      } catch { return { unchecked: true }; }
+      // No tmux adapter reads as unchecked: the relaunch's own launch decides.
+      const tmux = c.get("tmuxAdapter" as never) as TmuxAdapter | undefined;
+      // The session the relaunch's launch reads: the seat's bound one, which is its own name.
+      return claudeTokenStepSessionProblem(tmux, row?.tmux_session ?? seat, nodeId);
+    },
+    relaunchInPane: async (rigId, logicalId, snapshotId, relaunchOpts) => {
+      const restore = c.get("restoreOrchestrator" as never) as RestoreOrchestrator | undefined;
+      if (!restore) return { ok: false, effect: "none", code: "restore_unavailable", message: "This daemon has no restore orchestrator." };
+      const adapters = (c.get("runtimeAdapters" as never) as Record<string, import("../domain/runtime-adapter.js").RuntimeAdapter> | undefined) ?? {};
+      // The effort restore's launch selected, and why, heard on every relaunch.
+      const heard: { effort?: LaunchEffortSelection } = {};
+      const result = await restore.launchSingleNode(rigId, logicalId, { snapshotId, adapters, fsOps: { exists: (p: string) => fs.existsSync(p) }, keepPane: true, keepClaudeLaunch: true,
+        onLaunchEffort: (selected: LaunchEffortSelection) => { heard.effort = selected; },
+        ...(relaunchOpts?.effort ? { keepEffort: relaunchOpts.effort } : {}) });
+      const effort = heard.effort ? { effort: heard.effort } : {};
+      // A refusal of the whole launch (no usable snapshot, no such seat) comes before anything is touched.
+      if (!result.ok) return { ok: false, effect: "none", code: result.code ?? "launch_failed", message: result.message ?? "The seat wasn't launched from the snapshot.", warnings: result.warnings ?? [] };
+      const node = result.launched?.find((n) => n.logicalId === logicalId);
+      if (node?.status === "resumed") return { ok: true, status: "resumed", warnings: result.warnings ?? [], ...effort };
+      // Restore stops for a decision, or leaves an attached CLI alone, before it touches the seat; a launch that failed
+      // before its takeover stopped anything left it as this attempt found it too.
+      const untouched = node?.nothingStopped === true || (!node?.launchStarted && (node?.status === "awaiting-decision" || node?.status === "left_attached"));
+      return { ok: false, effect: untouched ? "none" : "unknown", code: node?.status ?? "not_launched", message: node?.error ?? "The seat wasn't launched from the snapshot.", warnings: result.warnings ?? [], ...effort };
+    },
+  };
+}
+
+/** Expose provider views and switches, delegating isolated account homes to the successor-first runtime switch service. */
 export function providerRoutes(opts: ProviderRoutesOptions = {}): Hono {
   const router = new Hono();
   // Refresh legs across hosts live as long as these routes: overlapping requests join a running leg, and the last
@@ -90,7 +305,17 @@ export function providerRoutes(opts: ProviderRoutesOptions = {}): Hono {
     if (provider !== "codex" && provider !== "claude") {
       return c.json({ error: `usage windows can be refreshed for codex or claude (got ${String(provider)})` }, 400);
     }
-    const result = await svc.refreshUsage(provider);
+    const token = (raw as Record<string, unknown> | null)?.["claudeToken"];
+    if (token !== undefined) {
+      const t = token as Record<string, unknown> | null;
+      if (provider !== "claude" || !t || typeof t !== "object" || Array.isArray(t) ||
+        Object.keys(t).some(key => key !== "label" && key !== "tokenFile") ||
+        typeof t.label !== "string" || !t.label.trim() || t.label.length > 120 || /[\x00-\x1f\x7f]/.test(t.label) ||
+        typeof t.tokenFile !== "string" || !path.isAbsolute(t.tokenFile) || t.tokenFile.length > 4096 || /[\x00-\x1f\x7f]/.test(t.tokenFile) || findCredential(t)) {
+        return c.json({ error: "invalid_claude_token_selection", message: "select Claude with a non-secret label and absolute token-file reference; never send token contents" }, 400);
+      }
+    }
+    const result = await svc.refreshUsage(provider, token === undefined ? undefined : { label: String((token as Record<string, unknown>).label), tokenFile: path.normalize(String((token as Record<string, unknown>).tokenFile)) });
     if ("disabled" in result) {
       return c.json({
         error: "usage_windows_disabled",
@@ -197,6 +422,98 @@ export function providerRoutes(opts: ProviderRoutesOptions = {}): Hono {
     return c.json({ accounts }, 200);
   });
 
+  // #3625: the accounts this daemon knows by label, each a reference local to this host (a Claude token or API-key file,
+  // or a Codex home and saved login). Separate from /accounts, which is what the read model observed: a label here is
+  // the operator's name for a reference, not proof of any login.
+  const accountRefsOf = (c: Context): ProviderAccountRefsRepository | null => {
+    const rigRepo = c.get("rigRepo" as never) as RigRepository | undefined;
+    return rigRepo ? new ProviderAccountRefsRepository(rigRepo.db, { uses: accountRefUses(rigRepo.db) }) : null;
+  };
+
+  router.get("/account-refs", (c) => {
+    const refs = accountRefsOf(c);
+    if (!refs) return c.json({ error: "account_refs_unavailable" }, unavailable);
+    const provider = c.req.query("provider");
+    if (!okProvider(provider)) return c.json({ error: `invalid provider: ${provider}` }, 400);
+    return c.json({ accounts: refs.list(provider as AccountRefProvider | undefined) }, 200);
+  });
+
+  router.post("/account-refs", async (c) => {
+    const refs = accountRefsOf(c);
+    if (!refs) return c.json({ error: "account_refs_unavailable" }, unavailable);
+    let raw: unknown;
+    try {
+      raw = await c.req.json();
+    } catch {
+      return c.json({ error: "invalid JSON body" }, 400);
+    }
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return c.json({ error: "body must be a JSON object" }, 400);
+    const input = readAccountRefInput(raw as Record<string, unknown>);
+    if ("problem" in input) return c.json({ ok: false, code: "invalid_reference", message: `${input.problem}. Nothing was stored.` }, 400);
+    const result = refs.add(input);
+    return c.json(result, result.ok ? 201 : result.code === "duplicate_label" ? 409 : 400);
+  });
+
+  router.delete("/account-refs/:provider/:label", (c) => {
+    const refs = accountRefsOf(c);
+    if (!refs) return c.json({ error: "account_refs_unavailable" }, unavailable);
+    const provider = c.req.param("provider");
+    if (!VALID_PROVIDERS.has(provider)) return c.json({ error: `invalid provider: ${provider}` }, 400);
+    const result = refs.remove(provider as AccountRefProvider, c.req.param("label"));
+    return c.json(result, result.ok ? 200 : 404);
+  });
+
+  // #3625: the plan for moving a rig's seats of one provider to an account by label. Read only; applying arrives later.
+  router.get("/assignment-plan", async (c) => {
+    const svc = svcOf(c);
+    if (!svc?.assignmentPlan) return c.json({ error: "provider_service_unavailable" }, unavailable);
+    const rig = c.req.query("rig"), provider = c.req.query("provider"), label = c.req.query("account"), accountHome = c.req.query("accountHome");
+    if (!rig?.trim() || !label?.trim()) return c.json({ error: "rig and account are required" }, 400);
+    if (provider === undefined || !VALID_PROVIDERS.has(provider)) return c.json({ error: "provider must be claude or codex" }, 400);
+    if (accountHome !== undefined && (provider !== "codex" || !path.isAbsolute(accountHome) || /[\0\n\r]/.test(accountHome))) {
+      return c.json({ error: "accountHome is a prepared Codex home: an absolute path, with provider codex" }, 400);
+    }
+    const result = await svc.assignmentPlan({ rig, provider: provider as AccountRefProvider, label, includeOverrides: c.req.query("includeOverrides") === "1",
+      ...(accountHome !== undefined ? { accountHome } : {}), daemon: getSelfHostId() ?? LOCAL_HOST_ID }, seatRestartOf(c), claudeSeatOf(c),
+    successorDryRun(c));
+    return c.json(result, result.ok ? 200 : result.code === "reference_unusable" || result.code === "rig_ambiguous" ? 409 : 404);
+  });
+
+  // #3625 slice 3: apply the plan the person saw (named by its digest), one seat at a time. 200 with each seat's result
+  // once it's done; 409 with nothing changed when the plan changed or another apply is running on the rig.
+  router.post("/assignment-apply", async (c) => {
+    const svc = svcOf(c);
+    if (!svc?.applyAssignment) return c.json({ error: "provider_service_unavailable" }, unavailable);
+    const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+    if (body === null || typeof body !== "object" || Array.isArray(body)) return c.json({ error: "body must be a JSON object" }, 400);
+    const { rig, provider, account, plan, accountHome, includeOverrides } = body;
+    if (typeof rig !== "string" || !rig.trim() || typeof account !== "string" || !account.trim()) return c.json({ error: "rig and account are required" }, 400);
+    if (typeof provider !== "string" || !VALID_PROVIDERS.has(provider)) return c.json({ error: "provider must be claude or codex" }, 400);
+    if (typeof plan !== "string" || !/^[0-9a-f]{12}$/.test(plan)) return c.json({ error: "plan is the digest the plan showed (12 hex characters)" }, 400);
+    if (includeOverrides !== undefined && typeof includeOverrides !== "boolean") return c.json({ error: "includeOverrides must be true or false" }, 400);
+    if (accountHome !== undefined && (typeof accountHome !== "string" || provider !== "codex" || !path.isAbsolute(accountHome) || /[\0\n\r]/.test(accountHome))) {
+      return c.json({ error: "accountHome is a prepared Codex home: an absolute path, with provider codex" }, 400);
+    }
+    const rigRepo = c.get("rigRepo" as never) as RigRepository | undefined;
+    if (accountHome !== undefined && rigRepo) {
+      // A move to a prepared home is a runtime switch: the same custody rule as rig provider switch --account-home.
+      const custody = runtimeSwitchCustodyRefusal(rigRepo.db, transportSenderSession(c), c.req.header(OCCUPANT_GENERATION_HEADER));
+      if (custody) return c.json(custody.body, custody.status);
+    }
+    const reason = `rig provider assign ${rig} --provider ${provider} --account ${account}`;
+    const result = await svc.applyAssignment({ rig, provider: provider as AccountRefProvider, label: account, includeOverrides: includeOverrides === true,
+      ...(accountHome !== undefined ? { accountHome } : {}), daemon: getSelfHostId() ?? LOCAL_HOST_ID, digest: plan,
+      requestedBy: transportSenderSession(c) ?? null }, {
+      seatRestart: seatRestartOf(c), claudeSeat: claudeSeatOf(c), successorCheck: successorDryRun(c),
+      successor: async (seat, home) => {
+        const r = await runtimeSwitchService(c).setRuntime({ seatRef: seat, runtime: "codex", accountHome: home, reason, requestedBy: transportSenderSession(c) ?? null });
+        return r.ok ? { ok: true, changed: r.changed, ...("recoveryPending" in r ? { recoveryPending: r.recoveryPending } : {}), ...("confirmation" in r ? { confirmation: r.confirmation } : {}) }
+          : { ok: false, code: r.code, message: r.message, ...(r.guidance ? { guidance: r.guidance } : {}), ...(r.recoveryPending ? { recoveryPending: true } : {}) };
+      },
+    });
+    return c.json(result, result.ok ? 200 : result.code === "unknown_account" || result.code === "unknown_rig" ? 404 : 409);
+  });
+
   router.get("/bindings", async (c) => {
     const svc = svcOf(c);
     if (!svc) return c.json({ error: "provider_service_unavailable" }, unavailable);
@@ -206,10 +523,14 @@ export function providerRoutes(opts: ProviderRoutesOptions = {}): Hono {
     if (filterErr) return c.json({ error: filterErr }, 400);
     const model = await svc.getReadModel();
     const providerOf = new Map(model.accounts.map((a) => [a.accountId, a.provider]));
+    // A seat's provider is its runtime's; a row without one (an older collector) falls back to its account's.
+    const seatProvider = (b: (typeof model.bindings)[number]) =>
+      b.runtime === "claude-code" ? "claude" : b.runtime === "codex" ? "codex"
+        : b.runtime === undefined && b.accountId !== null ? providerOf.get(b.accountId) : undefined;
     const bindings = model.bindings.filter(
       (b) =>
         (account === undefined || b.accountId === account) &&
-        (provider === undefined || (b.accountId !== null && providerOf.get(b.accountId) === provider)),
+        (provider === undefined || seatProvider(b) === provider),
     );
     return c.json({ bindings }, 200);
   });
@@ -237,13 +558,13 @@ export function providerRoutes(opts: ProviderRoutesOptions = {}): Hono {
     if (!seat || !seat.trim() || !toAccount || !toAccount.trim()) {
       return c.json({ error: "seat and toAccount are required" }, 400);
     }
+    // A Claude seat's own token file, or `storedLogin=1` for its config dir's stored login.
+    const tokenFile = c.req.query("storedLogin") === "1" ? null : c.req.query("tokenFile");
     // An unsafe verdict is a valid 200 response, not an error.
-    return c.json(await svc.precheck({ seat, toAccount }), 200);
+    return c.json(await svc.precheck({ seat, toAccount, ...(tokenFile !== undefined ? { tokenFile } : {}), ...(c.req.query("apiKeyFile") !== undefined ? { apiKeyFile: c.req.query("apiKeyFile") } : {}) }, seatRestartOf(c), claudeSeatOf(c)), 200);
   });
 
   router.post("/switch", async (c) => {
-    const svc = svcOf(c);
-    if (!svc) return c.json({ error: "provider_service_unavailable" }, unavailable);
     let raw: unknown;
     try {
       raw = await c.req.json();
@@ -255,8 +576,16 @@ export function providerRoutes(opts: ProviderRoutesOptions = {}): Hono {
       return c.json({ error: "body must be a JSON object" }, 400);
     }
     const body = raw as Record<string, unknown>;
+    if (body["apiKeyFile"] !== undefined && (body["accountHome"] !== undefined || body["clearAccountHome"] === true)) {
+      return c.json({ error: "apiKeyFile cannot be combined with accountHome or clearAccountHome; switch credentials in place separately" }, 400);
+    }
     const seat = body["seat"];
-    const toAccount = body["toAccount"];
+    const clearAccountHome = body["clearAccountHome"] === true;
+    if (body["clearAccountHome"] !== undefined && typeof body["clearAccountHome"] !== "boolean") return c.json({ error: "clearAccountHome must be true or false" }, 400);
+    if (clearAccountHome && (body["toAccount"] !== undefined || body["accountHome"] !== undefined || body["tokenFile"] !== undefined)) {
+      return c.json({ error: "clearAccountHome cannot select an account or token" }, 400);
+    }
+    const toAccount = body["toAccount"] ?? (clearAccountHome ? "default" : undefined);
     const forceUnsafe = body["forceUnsafe"] ?? false;
     if (typeof seat !== "string" || seat.trim() === "" || typeof toAccount !== "string" || toAccount.trim() === "") {
       return c.json({ error: "seat and toAccount are required" }, 400);
@@ -264,8 +593,41 @@ export function providerRoutes(opts: ProviderRoutesOptions = {}): Hono {
     if (typeof forceUnsafe !== "boolean") {
       return c.json({ error: "forceUnsafe must be a boolean" }, 400);
     }
+    if (body["accountHome"] !== undefined || clearAccountHome) {
+      if ((body["tokenFile"] !== undefined && typeof body["tokenFile"] !== "string") || (!clearAccountHome && typeof body["accountHome"] !== "string") || typeof body["reason"] !== "string" ||
+          (body["model"] !== undefined && typeof body["model"] !== "string") ||
+          (body["codexConfigProfile"] !== undefined && typeof body["codexConfigProfile"] !== "string") ||
+          (body["dryRun"] !== undefined && typeof body["dryRun"] !== "boolean")) {
+        return c.json({ ok: false, code: "invalid_runtime_settings", message: "Account-home switching needs a path and reason, with optional model/profile and a Claude token-file reference." }, 400);
+      }
+      const rigRepo = c.get("rigRepo" as never) as RigRepository;
+      const custody = runtimeSwitchCustodyRefusal(rigRepo.db, transportSenderSession(c), c.req.header(OCCUPANT_GENERATION_HEADER));
+      if (custody) return c.json(custody.body, custody.status);
+      const resolved = new SeatStatusService({ rigRepo }).getStatus(seat);
+      if (!resolved.ok) return c.json(resolved, 404);
+      const result = await runtimeSwitchService(c).setRuntime({ seatRef: seat, runtime: resolved.status.runtime ?? "",
+        ...(clearAccountHome ? { clearAccountHome: true } : { accountHome: body["accountHome"] as string }), reason: body["reason"], dryRun: body["dryRun"] === true,
+        ...(typeof body["tokenFile"] === "string" ? { accountToken: { label: toAccount, tokenFile: body["tokenFile"] } } : {}),
+        requestedBy: transportSenderSession(c) ?? null,
+        ...(typeof body["model"] === "string" ? { model: body["model"] } : {}),
+        ...(typeof body["codexConfigProfile"] === "string" ? { codexConfigProfile: body["codexConfigProfile"] } : {}),
+      });
+      return c.json(result, result.ok ? "recoveryPending" in result && result.recoveryPending ? 202 : 200
+        : result.code === "invalid_runtime_settings" ? 400 : 409);
+    }
+    const tokenFile = body["tokenFile"];
+    if (tokenFile !== undefined && tokenFile !== null && typeof tokenFile !== "string") {
+      return c.json({ error: "tokenFile must be a path, or null for the stored login" }, 400);
+    }
+    const svc = svcOf(c);
+    if (!svc) return c.json({ error: "provider_service_unavailable" }, unavailable);
+    const apiKeyFile = body["apiKeyFile"];
+    if (apiKeyFile !== undefined && (typeof apiKeyFile !== "string" || tokenFile !== undefined)) {
+      return c.json({ error: "apiKeyFile must be a path and cannot be combined with tokenFile" }, 400);
+    }
     // Business outcome (incl. failed_safely / rebind_in_progress) is an explicit 200 payload.
-    return c.json(await svc.switchAccount({ seat, toAccount, forceUnsafe }), 200);
+    return c.json(await svc.switchAccount({ seat, toAccount, forceUnsafe, ...(tokenFile !== undefined ? { tokenFile } : {}), ...(typeof apiKeyFile === "string" ? { apiKeyFile } : {}),
+      requestedBy: transportSenderSession(c) ?? null }, seatRestartOf(c), claudeSeatOf(c)), 200);
   });
 
   // Slice 18 — subscription move reports: queue items tagged subscription-move, filed by the agent that moved a Codex
@@ -335,7 +697,7 @@ export function providerRoutes(opts: ProviderRoutesOptions = {}): Hono {
         tags: [MOVE_REPORT_TAG],
         // A report to a person's seat follows the queue's rule for human-routed items: it names its evidence.
         ...(typeof body.evidenceRef === "string" && body.evidenceRef.trim() ? { evidenceRef: body.evidenceRef.trim() } : {}),
-        identityProvenance: resolveRecordedProvenance(c, identity),
+        ...resolveQueueWriterProvenance(c, identity),
       });
       return c.json({ qitemId: item.qitemId, report: check.report }, 201);
     } catch (error) {

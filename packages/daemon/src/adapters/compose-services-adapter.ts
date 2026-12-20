@@ -1,4 +1,6 @@
 import { connect } from "node:net";
+import http from "node:http";
+import https from "node:https";
 import type { ExecFn } from "./tmux.js";
 
 // -- Result types --
@@ -54,6 +56,17 @@ function formatExecError(err: unknown): string {
   return String(err);
 }
 
+/** Docker's own words when its Compose v2 plugin is missing: plain `docker` reads Compose's `-f` as its own flag ("unknown
+ *  shorthand flag: 'f'"), or doesn't know `compose` at all. So every compose command fails. */
+const COMPOSE_MISSING_SIGNS = /unknown shorthand flag: 'f'|'compose' is not a docker command/;
+
+/** What a person sees when the Compose check fails. The check's own diagnostic is the cause as far as it's known: a missing
+ *  plugin is the usual one, not the only one. */
+export function composeMissingMessage(detail: string): string {
+  const reason = detail.replace(/\.+$/, "");
+  return `Service bundles need Docker Compose v2, and \`docker compose version\` failed${reason ? `: ${reason}` : ""}. Make sure this Docker has its Compose v2 plugin.`;
+}
+
 // -- Adapter --
 
 /**
@@ -65,6 +78,36 @@ export class ComposeServicesAdapter {
 
   constructor(exec: ExecFn) {
     this.exec = exec;
+  }
+
+  /** Whether Docker Compose v2 is available to this Docker. */
+  async composeAvailable(): Promise<{ ok: true } | { ok: false; message: string }> {
+    try {
+      await this.exec("docker compose version 2>&1");
+      return { ok: true };
+    } catch (err) {
+      // Docker's own reason: not the exec's "Command failed" header, nor Docker's pointer to its help after it.
+      const reason = formatExecError(err).split("\n").map((line) => line.trim())
+        .find((line) => line && !line.startsWith("Command failed") && !/^See '.*--help'/.test(line));
+      return { ok: false, message: composeMissingMessage(reason ?? "") };
+    }
+  }
+
+  /** Whether a failed compose command failed because Compose v2 is missing. Only Docker's own words for that lead to the
+   *  check; any other failure is reported as it came, with no further commands. */
+  private async composeMissingBehind(err: unknown): Promise<{ ok: true } | { ok: false; message: string }> {
+    return COMPOSE_MISSING_SIGNS.test(formatExecError(err)) ? this.composeAvailable() : { ok: true };
+  }
+
+  /** The containers Docker has for a Compose project, read with plain `docker` (no Compose plugin needed); null when Docker
+   *  can't be read. */
+  async projectContainers(projectName: string): Promise<string[] | null> {
+    try {
+      const out = await this.exec(`docker ps -aq --filter ${sq(`label=com.docker.compose.project=${projectName}`)} 2>&1`);
+      return out.split(/\s+/).filter(Boolean);
+    } catch {
+      return null;
+    }
   }
 
   /** Start services with docker compose up -d. Readiness is handled by services-readiness, not --wait. */
@@ -79,7 +122,8 @@ export class ComposeServicesAdapter {
       await this.exec(cmd);
       return { ok: true };
     } catch (err) {
-      return { ok: false, code: "compose_up_failed", message: formatExecError(err) };
+      const compose = await this.composeMissingBehind(err);
+      return { ok: false, code: "compose_up_failed", message: compose.ok ? formatExecError(err) : `${compose.message}\n${formatExecError(err)}` };
     }
   }
 
@@ -101,7 +145,11 @@ export class ComposeServicesAdapter {
       await this.exec(cmd);
       return { ok: true };
     } catch (err) {
-      return { ok: false, code: "compose_down_failed", message: formatExecError(err) };
+      // Without Compose v2 nothing of this project could have started through it. When plain Docker confirms the project
+      // has no containers, there's nothing to take down; otherwise say what's missing.
+      const compose = await this.composeMissingBehind(err);
+      if (!compose.ok && (await this.projectContainers(opts.projectName))?.length === 0) return { ok: true };
+      return { ok: false, code: "compose_down_failed", message: compose.ok ? formatExecError(err) : `${compose.message}\n${formatExecError(err)}` };
     }
   }
 
@@ -168,16 +216,52 @@ export class ComposeServicesAdapter {
   }
 
   /** Probe an HTTP wait target. Any 2xx or 3xx response passes this target;
-   * redirects are not followed. This proves the server answered, not application readiness. */
+   * redirects are not followed (Node's request never follows them). The probe
+   * answers at the response headers: the server answered, not application
+   * readiness. A URL with no scheme is tried as `http://`, and credentials in
+   * the URL are sent as basic auth, as curl did. Certificates and proxies follow
+   * Node (its own trust store, `NODE_EXTRA_CA_CERTS`), not curl's config files,
+   * and the timeout is exact milliseconds. */
   async probeHttp(url: string, timeoutMs: number = 5000): Promise<boolean> {
+    const target = /^[a-z][a-z0-9+.-]*:\/\//i.test(url) ? url : `http://${url}`;
+    let parsed: URL;
     try {
-      const cmd = `curl -sf -o /dev/null -w '%{http_code}' --max-time ${Math.ceil(timeoutMs / 1000)} ${sq(url)} 2>/dev/null`;
-      const output = await this.exec(cmd);
-      const code = parseInt(output.trim(), 10);
-      return code >= 200 && code < 400;
+      parsed = new URL(target);
     } catch {
       return false;
     }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      let timer: NodeJS.Timeout | undefined;
+      const done = (value: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) clearTimeout(timer);
+        resolve(value);
+      };
+      try {
+        const transport = parsed.protocol === "https:" ? https : http;
+        const request = transport.request(parsed, { method: "GET" }, (response) => {
+          const status = response.statusCode ?? 0;
+          // Settle first, then drop the socket on every status: an unread body
+          // would hold the connection until timeout or GC, and a late error
+          // from the destroy must not flip an already-decided answer.
+          done(status >= 200 && status < 400);
+          response.destroy();
+        });
+        timer = setTimeout(() => {
+          // Destroying an already-closed request need not emit another event.
+          done(false);
+          request.destroy();
+        }, timeoutMs);
+        request.on("error", () => done(false));
+        request.on("close", () => done(false));
+        request.end();
+      } catch {
+        done(false);
+      }
+    });
   }
 
   /** Probe a TCP wait target. Returns true if the port is open. */

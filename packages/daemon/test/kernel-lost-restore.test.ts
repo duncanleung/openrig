@@ -7,11 +7,12 @@ import { Hono } from "hono";
 import { noServerTerminal } from "./helpers/no-server-terminal.js";
 import { kernelStatusRoutes } from "../src/routes/kernel-status.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type Database from "better-sqlite3";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
+import { BootstrapRepository } from "../src/domain/bootstrap-repository.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -25,6 +26,8 @@ import { restoreExistingRigUnattended } from "../src/domain/existing-rig-restore
 import type { RestoreOrchestrator } from "../src/domain/restore-orchestrator.js";
 import type { BootstrapOrchestrator } from "../src/domain/bootstrap-orchestrator.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
+import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
+import type { ProcessTableRow } from "../src/domain/process-table.js";
 
 const SEATS = ["kernel.operator", "kernel.advisor"];
 const dbs: Database.Database[] = [];
@@ -56,7 +59,7 @@ function host(claimed = false) {
   const rig = rigRepo.createRig("kernel");
   db.prepare("INSERT INTO pods (id, rig_id, label) VALUES (?, ?, ?)").run("kernel-pod", rig.id, "Kernel");
   const nodes = SEATS.map((logicalId) => {
-    const node = rigRepo.addNode(rig.id, logicalId, { runtime: "claude-code", podId: "kernel-pod" });
+    const node = rigRepo.addNode(rig.id, logicalId, { runtime: "claude-code", podId: "kernel-pod", cwd: "/workspace/stored" });
     const name = `${logicalId.replace(".", "-")}@kernel`;
     const session = claimed ? sessionRegistry.registerClaimedSession(node.id, name) : sessionRegistry.registerSession(node.id, name);
     sessionRegistry.updateStatus(session.id, "running");
@@ -77,14 +80,17 @@ function host(claimed = false) {
   const reboot = () => live.clear();
   /** What `rig down kernel` does. */
   const down = () => new RigTeardownOrchestrator({ db, rigRepo, sessionRegistry, eventBus, snapshotCapture, tmuxAdapter: tmux }).teardown(rig.id);
-  /** What daemon start does: reconcile every rig, then boot the kernel. */
-  const reconcile = async () => {
-    const reconciler = new Reconciler({ db, sessionRegistry, eventBus, tmuxAdapter: tmux });
-    for (const r of rigRepo.listRigs()) await reconciler.reconcile(r.id);
+  /** What daemon start does: reconcile every rig, then boot the kernel with the sessions that reconcile detached. */
+  const reconcile = async (readProcesses?: () => Promise<ProcessTableRow[]>) => {
+    const reconciler = new Reconciler({ db, sessionRegistry, eventBus, tmuxAdapter: tmux, ...(readProcesses ? { readProcesses } : {}) });
+    const detached = new Set<string>();
+    for (const r of rigRepo.listRigs()) for (const id of (await reconciler.reconcile(r.id)).detachedSessionIds) detached.add(id);
+    return detached;
   };
-  const daemonStart = async (restoreLostKernel?: (rigId: string) => Promise<{ errors: string[] }>) => {
-    await reconcile();
+  const daemonStart = async (restoreLostKernel?: (rigId: string) => Promise<{ errors: string[] }>, readProcesses?: () => Promise<ProcessTableRow[]>) => {
+    const detachedAtStart = await reconcile(readProcesses);
     return bootKernelIfNeeded({
+      detachedAtStart,
       rigRepo, sessionRegistry, eventBus,
       bootstrapOrchestrator: bootstrap as unknown as BootstrapOrchestrator,
       specsDir, cwdOverride: specsDir,
@@ -97,7 +103,7 @@ function host(claimed = false) {
   const statuses = () => (db.prepare(
     "SELECT status FROM sessions WHERE node_id IN (SELECT id FROM nodes WHERE rig_id = ?) ORDER BY created_at, id",
   ).all(rig.id) as Array<{ status: string }>).map((row) => row.status);
-  return { db, rigRepo, sessionRegistry, eventBus, tmux, snapshotRepo, snapshotCapture, rig, nodes, live, reboot, down, reconcile, daemonStart, statuses, bootstrap };
+  return { db, rigRepo, sessionRegistry, eventBus, tmux, snapshotRepo, snapshotCapture, rig, nodes, live, reboot, down, reconcile, daemonStart, statuses, bootstrap, specsDir };
 }
 
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -105,6 +111,9 @@ const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
 describe("daemon start with an existing kernel rig", () => {
   it("restores a kernel a reboot left down", async () => {
     const h = host();
+    const history = new BootstrapRepository(h.db);
+    const run = history.createRun("rig_spec", join(h.specsDir, "rigs/launch/kernel/rig-claude-only.yaml"));
+    history.updateRunStatus(run.id, "completed", { rigId: h.rig.id });
     h.reboot();
     const restore = vi.fn(async () => ({ errors: [] }));
     const tracker = await h.daemonStart(restore);
@@ -112,6 +121,70 @@ describe("daemon start with an existing kernel rig", () => {
     expect(restore).toHaveBeenCalledTimes(1);
     expect(restore).toHaveBeenCalledWith(h.rig.id);
     expect(tracker.getStatus().kernelState).toBe("booting");
+    expect(tracker.getStatus().variant).toBe("rig-claude-only.yaml");
+    expect(h.bootstrap.bootstrap).not.toHaveBeenCalled();
+    // An existing kernel comes back where it was created: no new kernel folder, and each seat's directory unchanged.
+    expect(h.rigRepo.getRig(h.rig.id)!.nodes.map((node) => node.cwd)).toEqual(["/workspace/stored", "/workspace/stored"]);
+    expect(existsSync(join(h.specsDir, "kernel"))).toBe(false);
+  });
+
+  it("doesn't bring back a kernel that was already down before this start, or its old conversations", async () => {
+    const h = host();
+    h.reboot();
+    // An earlier start (here a --no-kernel one) found it down and left it: detached and still bound.
+    process.env.OPENRIG_NO_KERNEL = "1";
+    await h.daemonStart();
+    delete process.env.OPENRIG_NO_KERNEL;
+    expect(h.statuses()).toEqual(["detached", "detached"]);
+    for (const { node, name } of h.nodes) expect(h.sessionRegistry.getBindingForNode(node.id)?.tmuxSession).toBe(name);
+    // A later start with the restore wired: its reconcile detaches nothing, so the kernel stays down.
+    const restore = vi.fn(async () => ({ errors: [] }));
+    const tracker = await h.daemonStart(restore);
+    expect(restore).not.toHaveBeenCalled();
+    // The person is told why it stayed down and how to bring it back.
+    expect(tracker.getStatus()).toMatchObject({
+      kernelState: "skipped",
+      detail: "kernel rig already managed; it was already down before this daemon start, so it was not restored. Bring it back with: rig up kernel --existing",
+    });
+    expect(classifyManagedKernel(h.rigRepo, h.sessionRegistry, await h.reconcile())).toEqual({ kind: "stale" });
+    expect(h.bootstrap.bootstrap).not.toHaveBeenCalled();
+    expect(h.statuses()).toEqual(["detached", "detached"]);
+  });
+
+  it("restores a kernel this start found down, even with a seat an earlier start had already found down", async () => {
+    const h = host();
+    h.live.delete(h.nodes[1]!.name);
+    process.env.OPENRIG_NO_KERNEL = "1";
+    await h.daemonStart();
+    delete process.env.OPENRIG_NO_KERNEL;
+    expect([...h.statuses()].sort()).toEqual(["detached", "running"]);
+    h.reboot();
+    const restore = vi.fn(async () => ({ errors: [] }));
+    await h.daemonStart(restore);
+    expect(restore).toHaveBeenCalledWith(h.rig.id);
+  });
+
+  it("doesn't restore a kernel whose seats still run on a tmux server this daemon can't see", async () => {
+    const h = host();
+    // The seats' processes, as the identity reconciler last recorded them, are still running; this daemon's tmux server
+    // (it didn't inherit the seats' TMUX) shows none of their sessions.
+    const observedAt = new Date();
+    const started = new Date(observedAt.getTime() - 60_000);
+    const lstart = (d: Date) => `${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][d.getDay()]} `
+      + `${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][d.getMonth()]} `
+      + `${String(d.getDate()).padStart(2, " ")} ${[d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, "0")).join(":")} ${d.getFullYear()}`;
+    h.nodes.forEach(({ node, name }, i) => new SeatIdentityStore(h.db).upsert({
+      nodeId: node.id, verdict: "verified", evidenceSource: null, reason: null,
+      evidence: { registeredPane: `%${i}`, observedPid: 5000 + i, observedPanePid: 5000 + i, observedCommand: "claude", matchedLayer: 1 },
+      sessionName: name, observedAt: observedAt.toISOString(),
+    }));
+    const processes = async () => h.nodes.map((_, i): ProcessTableRow =>
+      ({ pid: 5000 + i, ppid: 900, pgid: 5000 + i, tpgid: -1, executableName: "claude", startedAt: lstart(started), command: "claude" }));
+    h.reboot();
+    const restore = vi.fn(async () => ({ errors: [] }));
+    await h.daemonStart(restore, processes);
+    expect(h.statuses()).toEqual(["running", "running"]);
+    expect(restore).not.toHaveBeenCalled();
     expect(h.bootstrap.bootstrap).not.toHaveBeenCalled();
   });
 
@@ -148,6 +221,9 @@ describe("daemon start with an existing kernel rig", () => {
 
   it("a kernel stopped with `rig down kernel` stays stopped across daemon restarts", async () => {
     const h = host();
+    const history = new BootstrapRepository(h.db);
+    const run = history.createRun("rig_spec", join(h.specsDir, "rigs/launch/kernel/rig-claude-only.yaml"));
+    history.updateRunStatus(run.id, "completed", { rigId: h.rig.id });
     const down = await h.down();
     expect(down.errors).toEqual([]);
     expect(h.statuses()).toEqual(["exited", "exited"]);
@@ -155,7 +231,9 @@ describe("daemon start with an existing kernel rig", () => {
     for (let restart = 0; restart < 3; restart++) {
       if (restart === 1) h.reboot();
       const tracker = await h.daemonStart(restore);
-      expect(tracker.getStatus()).toMatchObject({ kernelState: "skipped", detail: "kernel rig already managed" });
+      expect(tracker.getStatus()).toMatchObject({
+        kernelState: "skipped", detail: "kernel rig already managed", variant: "rig-claude-only.yaml",
+      });
     }
     expect(restore).not.toHaveBeenCalled();
     expect(h.bootstrap.bootstrap).not.toHaveBeenCalled();
@@ -198,20 +276,80 @@ describe("daemon start with an existing kernel rig", () => {
 
   it("OPENRIG_NO_KERNEL=1 never restores one", async () => {
     const h = host();
+    const history = new BootstrapRepository(h.db);
+    const run = history.createRun("rig_spec", join(h.specsDir, "rigs/launch/kernel/rig-codex-only.yaml"));
+    history.updateRunStatus(run.id, "completed", { rigId: h.rig.id });
     h.reboot();
     process.env.OPENRIG_NO_KERNEL = "1";
     const restore = vi.fn(async () => ({ errors: [] }));
     const tracker = await h.daemonStart(restore);
-    expect(tracker.getStatus()).toMatchObject({ kernelState: "skipped", detail: "OPENRIG_NO_KERNEL=1" });
+    expect(tracker.getStatus()).toMatchObject({ kernelState: "skipped", detail: "OPENRIG_NO_KERNEL=1", variant: "rig-codex-only.yaml" });
     expect(restore).not.toHaveBeenCalled();
+  });
+
+  // A kernel brought back after this daemon started (`rig up kernel --existing`) is reported from its seats, like one that was
+  // running at start: kernel_state doesn't stay `skipped`, and the "bring it back" hint doesn't outlive the restore.
+  const bringBack = (h: ReturnType<typeof host>) => {
+    for (const { node, name } of h.nodes) {
+      const session = h.sessionRegistry.registerSession(node.id, name);
+      h.sessionRegistry.updateStatus(session.id, "running");
+      h.sessionRegistry.updateStartupStatus(session.id, "ready");
+      h.live.add(name);
+    }
+  };
+
+  it("a kernel that was already down at start follows its seats once it is brought back", async () => {
+    const h = host();
+    h.reboot();
+    process.env.OPENRIG_NO_KERNEL = "1";
+    await h.daemonStart();
+    delete process.env.OPENRIG_NO_KERNEL;
+    const tracker = await h.daemonStart(vi.fn(async () => ({ errors: [] })));
+    expect(tracker.getStatus().kernelState).toBe("skipped");
+    bringBack(h);
+    expect(tracker.getStatus()).toMatchObject({ kernelState: "ready", detail: "kernel rig already managed" });
+  });
+
+  it("a kernel stopped with `rig down kernel` before this start follows its seats once it is brought back", async () => {
+    const h = host();
+    await h.down();
+    const tracker = await h.daemonStart(vi.fn(async () => ({ errors: [] })));
+    expect(tracker.getStatus().kernelState).toBe("skipped");
+    bringBack(h);
+    expect(tracker.getStatus().kernelState).toBe("ready");
+  });
+
+  it("a kernel brought back with no seat ready yet still reads skipped", async () => {
+    const h = host();
+    await h.down();
+    const tracker = await h.daemonStart(vi.fn(async () => ({ errors: [] })));
+    for (const { node, name } of h.nodes) {
+      const session = h.sessionRegistry.registerSession(node.id, name);
+      h.sessionRegistry.updateStatus(session.id, "running");
+      h.live.add(name);
+    }
+    expect(tracker.getStatus().kernelState).toBe("skipped");
   });
 
   it("a running kernel is left alone and reported from its seats", async () => {
     const h = host();
+    // Its current seats are Claude-only, but the original selection is still the dual-runtime template.
+    const history = new BootstrapRepository(h.db);
+    const run = history.createRun("rig_spec", join(h.specsDir, "rigs/launch/kernel/rig.yaml"));
+    history.updateRunStatus(run.id, "completed", { rigId: h.rig.id });
     const restore = vi.fn(async () => ({ errors: [] }));
     const tracker = await h.daemonStart(restore);
     expect(restore).not.toHaveBeenCalled();
-    expect(tracker.getStatus()).toMatchObject({ kernelState: "ready", detail: "kernel rig already managed" });
+    expect(tracker.getStatus()).toMatchObject({ kernelState: "ready", detail: "kernel rig already managed", variant: "rig.yaml" });
+    const app = new Hono();
+    app.use("*", async (c, next) => { c.set("kernelBootTracker" as never, tracker); await next(); });
+    app.route("/api/kernel", kernelStatusRoutes);
+    const response = await app.request("/api/kernel/status");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      variant: "rig.yaml",
+      agents: h.nodes.map(({ name }) => expect.objectContaining({ session_name: name, runtime: "claude-code" })),
+    });
   });
 
   it("a running kernel with no seat ready stays skipped rather than reporting a new failure", async () => {
@@ -265,12 +403,14 @@ describe("classifyManagedKernel", () => {
     const h = host();
     await h.down();
     // A later occupant of each seat, lost to a reboot, outranks the stopped one before it.
+    const lost = new Set<string>();
     for (const { node, name } of h.nodes) {
       const next = h.sessionRegistry.registerSession(node.id, name);
       h.sessionRegistry.updateStatus(next.id, "detached");
       h.sessionRegistry.updateBinding(node.id, { tmuxSession: name });
+      lost.add(next.id);
     }
-    const managed = classifyManagedKernel(h.rigRepo, h.sessionRegistry);
+    const managed = classifyManagedKernel(h.rigRepo, h.sessionRegistry, lost);
     expect(managed.kind).toBe("lost");
     expect("seats" in managed ? [...managed.seats].sort() : []).toEqual([...SEATS].sort());
   });

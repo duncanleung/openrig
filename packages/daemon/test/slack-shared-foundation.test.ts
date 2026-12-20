@@ -2,11 +2,8 @@
 // rig's representative or a configured seat; a person's top-level message becomes the root its answer
 // lands under; the hub relays a channel another machine owns, keeps a failed relay and retries it;
 // the receiving route takes a relayed envelope; and every post names the machine it comes from.
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { Hono } from "hono";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { resolveRigRepresentative } from "../src/domain/queue-owner.js";
 import { resolveInboundChannelDestination, setChannelMapEntry, validateChannelMap } from "../src/domain/gateway/slack/channel-map.js";
 import { makeThreadRouteResolver } from "../src/domain/gateway/slack/thread-routing.js";
@@ -17,6 +14,7 @@ import { DEFAULT_CONFIG, staticReadiness } from "../src/domain/gateway/slack/con
 import { buildOutboundMessage } from "../src/domain/gateway/slack/message.js";
 import { attributionFromSession } from "../src/domain/gateway/slack/message.js";
 import { gatewayRoutes } from "../src/routes/gateway.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function memFs(): StateFsOps {
   const files = new Map<string, string>();
@@ -32,8 +30,7 @@ const clock = () => new Date("2026-10-18T08:00:00Z");
 
 describe("a rig's representative", () => {
   function topology() {
-    const db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     db.prepare("INSERT INTO rigs (id, name) VALUES ('rig-w', 'workshop')").run();
     db.prepare("INSERT INTO nodes (id, rig_id, logical_id) VALUES ('n-lead', 'rig-w', 'orch.lead')").run();
     db.prepare("INSERT INTO nodes (id, rig_id, logical_id) VALUES ('n-build', 'rig-w', 'dev.build')").run();
@@ -164,6 +161,31 @@ describe("the hub relays a channel another machine owns", () => {
     return { r, rows, forwardDeadLetter };
   }
   const message = (channel: string): SocketEnvelope => ({ envelope_id: "e1", type: "events_api", payload: { event: { type: "message", user: "U1", text: "hi", ts: "700.1", channel } } });
+
+  it("counts only pending live and retry relay attempts, including failed sends", async () => {
+    let finish!: (result: { ok: false; error: string } | { ok: true }) => void;
+    const h = hub(() => new Promise((resolve) => { finish = resolve; }));
+    const live = handleEnvelope(message("C0VPS04"), () => {}, h.r);
+    await vi.waitFor(() => expect(h.r.getRelayAttemptsInFlight()).toBe(1));
+    expect(h.forwardDeadLetter.readAll()).toHaveLength(0);
+    finish({ ok: false, error: "synthetic failure" });
+    await live;
+    expect(h.r.getRelayAttemptsInFlight()).toBe(0);
+    expect(h.forwardDeadLetter.readAll()).toHaveLength(1);
+    const retry = h.r.retryDeadLetters();
+    await vi.waitFor(() => expect(h.r.getRelayAttemptsInFlight()).toBe(1));
+    expect(h.forwardDeadLetter.readAll()).toHaveLength(1);
+    finish({ ok: true });
+    await retry;
+    expect(h.r.getRelayAttemptsInFlight()).toBe(0);
+    expect(h.forwardDeadLetter.readAll()).toHaveLength(0);
+  });
+
+  it("clears the attempt count when the transport throws", async () => {
+    const h = hub(async () => { throw new Error("synthetic error"); });
+    await expect(h.r.forwardEnvelope("vps04", message("C0VPS04"))).rejects.toThrow("synthetic error");
+    expect(h.r.getRelayAttemptsInFlight()).toBe(0);
+  });
 
   it("sends a message, a reaction and a click for that channel there, untouched, and handles nothing here", async () => {
     const sent: Array<[string, SocketEnvelope]> = [];
@@ -327,12 +349,12 @@ describe("each post names its machine", () => {
 
   it("adds the machine after a seat sender, once", () => {
     const local = buildOutboundMessage(q, { sourceLabel: "openrig", attribution: attributionFromSession("operator-agent@kernel"), machine: "vps04" });
-    expect(local.text).toContain("from operator-agent@kernel on vps04");
+    expect(local.text).toContain("From operator-agent@kernel on vps04");
     const remote = buildOutboundMessage(q, { sourceLabel: "openrig", attribution: attributionFromSession("operator-agent@kernel@vps05"), machine: "vps04" });
-    expect(remote.text).toContain("from operator-agent@kernel@vps05");
+    expect(remote.text).toContain("From operator-agent@kernel@vps05");
     expect(remote.text).not.toContain(" on vps04");
     const unchanged = buildOutboundMessage(q, { sourceLabel: "openrig", attribution: attributionFromSession("operator-agent@kernel") });
-    expect(unchanged.text).toContain("from operator-agent@kernel");
+    expect(unchanged.text).toContain("From operator-agent@kernel");
     expect(unchanged.text).not.toContain(" on ");
   });
 });

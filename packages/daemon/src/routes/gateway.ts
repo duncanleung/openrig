@@ -9,21 +9,31 @@
 
 import { connectionsProjection } from "../domain/gateway/connections-projection.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
-import { Hono } from "hono";
+import { Hono, type MiddlewareHandler } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { HTTPException } from "hono/http-exception";
 import path from "node:path";
 import type { QueueRepository } from "../domain/queue-repository.js";
 import { loadConfig, saveConfig } from "../domain/gateway/slack/config.js";
 import { SeenStore } from "../domain/gateway/slack/state-store.js";
 import { makeQueuePorts, seedBacklogAsHistory } from "../domain/gateway/slack/queue-access.js";
+import { postOpenAsks } from "../domain/gateway/slack/open-asks.js";
 import { DispatchBuffer } from "../domain/gateway/dispatch-buffer.js";
-import { OPENRIG_HOME } from "../openrig-compat.js";
+import { OPENRIG_HOME, getOpenRigHome } from "../openrig-compat.js";
 import { loadHumanRegistry } from "../domain/gateway/human-registry.js";
+import { participantsJsonView, sharedChannelAddresses } from "../domain/gateway/participants.js";
+import { resolvePrimaryRelayBinding, type RelayPayloadCarry } from "../domain/gateway/relay-outbound.js";
 import { resolveSecret } from "../domain/gateway/slack/secrets.js";
 import { resolveHumanDeliveryReadiness, type HumanDeliveryReadiness } from "../domain/gateway/human-readiness.js";
+import {
+  RELAY_INBOUND_MAX_BODY_BYTES,
+  isDirectLoopbackPeer,
+  type RelayInboundHandler,
+} from "../domain/gateway/relay-inbound.js";
 import { requireSenderIdentity } from "./require-sender-identity.js";
 import { runChannelOperation } from "../domain/gateway/channel-operations.js";
 import { buildSlackAppManifest } from "../domain/gateway/slack/manifest.js";
+import { listPublicChannels, listUsers, type FetchImpl } from "../domain/gateway/slack/slack-api.js";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
 import type Database from "better-sqlite3";
 import { HumanQuietStore, QuietWindowError, parseDailyRule, resolveUntil } from "../domain/gateway/human-quiet-windows.js";
@@ -35,8 +45,10 @@ import { armModeScheduledEnd } from "../domain/policies/mode-scheduled-end.js";
 interface SubsystemHandle {
   restart: () => void;
   status: () => Record<string, unknown>;
+  dispatch?: (op: string, entityBindingRef: string, payload: unknown, opts?: { decisionId?: string }) => { ok: true; decisionId: string } | { ok: false; error: string };
   connectorStatus?: () => Record<string, unknown>;
   acceptForwarded?: (env: unknown) => Promise<{ status: string; reason?: string } | null>;
+  releaseOutboundKey?: (key: string) => void;
 }
 
 export function gatewayRoutes(opts: {
@@ -45,10 +57,102 @@ export function gatewayRoutes(opts: {
   /** The daemon's auth bearer (OPENRIG_AUTH_BEARER_TOKEN, the one `rig host pair` issues); a relay from a
    *  shared app's hub must carry it. Null: no bearer configured, so the route trusts the bind (loopback or tailnet). */
   relayBearerToken?: string | null;
+  /** Concrete local relay inbound handler (`POST /api/gateway/relay/inbound`). */
+  relayInboundHandler?: RelayInboundHandler;
   /** The clock quiet hours are resolved against (tests inject one). */
   now?: () => Date;
+  /** The Slack directory reads' fetch and secret environment (tests inject both). */
+  slack?: { fetchImpl?: FetchImpl; env?: NodeJS.ProcessEnv };
 } = {}): Hono {
   const app = new Hono();
+  const requireLoopbackPeer: MiddlewareHandler = async (c, next) => {
+    const remoteAddress = (
+      c.env as { incoming?: { socket?: { remoteAddress?: string | null } } } | undefined
+    )?.incoming?.socket?.remoteAddress;
+    if (!isDirectLoopbackPeer(remoteAddress)) {
+      return c.json(
+        {
+          error: "loopback_peer_required",
+          message: "Relay requests must originate from a direct local loopback TCP peer.",
+        },
+        403,
+      );
+    }
+    return next();
+  };
+  const resolveRelayHandler = (c: { get: (key: never) => unknown }): RelayInboundHandler | undefined =>
+    opts.relayInboundHandler ?? (c.get("relayInboundHandler" as never) as RelayInboundHandler | undefined);
+
+  app.post(
+    "/relay/inbound",
+    requireLoopbackPeer,
+    bodyLimit({
+      maxSize: RELAY_INBOUND_MAX_BODY_BYTES,
+      onError: (c) =>
+        c.json(
+          {
+            error: "payload_too_large",
+            message: `relay inbound payload exceeds ${RELAY_INBOUND_MAX_BODY_BYTES} bytes`,
+          },
+          413,
+        ),
+    }),
+    async (c) => {
+      const handler = resolveRelayHandler(c);
+      if (!handler) {
+        return c.json(
+          {
+            error: "relay_inbound_unavailable",
+            message: "Relay inbound handler is not configured on this daemon.",
+          },
+          503,
+        );
+      }
+
+      const rawBody = await c.req.text();
+      const result = await handler.handle({
+        authorizationHeader: c.req.header("Authorization") ?? c.req.header("authorization"),
+        rawBody,
+      });
+      return c.json(result.body, result.status as never);
+    },
+  );
+
+  app.get("/relay/outbox", requireLoopbackPeer, async (c) => {
+    const handler = resolveRelayHandler(c);
+    if (!handler?.listOutbox) {
+      return c.json({ error: "relay_outbox_unavailable", message: "Relay outbox handler is not configured on this daemon." }, 503);
+    }
+    const result = await handler.listOutbox({
+      authorizationHeader: c.req.header("Authorization") ?? c.req.header("authorization"),
+      limitParam: c.req.query("limit"),
+    });
+    return c.json(result.body, result.status as never);
+  });
+
+  app.post(
+    "/relay/outbox/ack",
+    requireLoopbackPeer,
+    bodyLimit({
+      maxSize: RELAY_INBOUND_MAX_BODY_BYTES,
+      onError: (c) =>
+        c.json({ error: "payload_too_large", message: `relay outbox ack payload exceeds ${RELAY_INBOUND_MAX_BODY_BYTES} bytes` }, 413),
+    }),
+    async (c) => {
+      const handler = resolveRelayHandler(c);
+      if (!handler?.ackOutbox) {
+        return c.json({ error: "relay_outbox_unavailable", message: "Relay outbox handler is not configured on this daemon." }, 503);
+      }
+      const subsystem = c.get("gatewaySubsystem" as never) as SubsystemHandle | undefined;
+      const rawBody = await c.req.text();
+      const result = await handler.ackOutbox({
+        authorizationHeader: c.req.header("Authorization") ?? c.req.header("authorization"),
+        rawBody,
+        releaseOutboundKey: (key: string) => subsystem?.releaseOutboundKey?.(key),
+      });
+      return c.json(result.body, result.status as never);
+    },
+  );
 
   // A shared Slack app across machines: the hub relays an event or click for a channel this machine
   // owns, and it runs through this machine's own inbound router. 503 keeps it in the hub's retry.
@@ -68,8 +172,13 @@ export function gatewayRoutes(opts: {
     const subsystem = c.get("gatewaySubsystem" as never) as SubsystemHandle | undefined;
     let status: Record<string, unknown> | null = null;
     try { status = subsystem?.status() ?? null; } catch { /* unavailable is preserved */ }
-    return c.json(connectionsProjection(opts.home ?? OPENRIG_HOME, status,
+    return c.json(connectionsProjection(opts.home ?? getOpenRigHome(), status,
       c.get("settingsStore" as never) as SettingsStore | undefined));
+  });
+
+  app.get("/participants", (c) => {
+    const result = participantsJsonView(opts.home ?? getOpenRigHome(), c.req.query("organization"));
+    return result.ok ? c.json(result) : c.json({ error: "human_registry_unavailable", message: result.error }, 503);
   });
 
   // OPR.0.6.0.5 — read-only: the same manifest `rig slack manifest` prints. No config, no secrets.
@@ -81,6 +190,37 @@ export function gatewayRoutes(opts: {
 
   app.get("/slack/manifest", (c) => c.json(buildSlackAppManifest()));
 
+  // A client fills a channel map or registers a person by choosing from Slack: one live page per request, read with the
+  // configured bot token, which never leaves the daemon. Listing needs a resolvable token, not inbound delivery.
+  for (const kind of ["channels", "users"] as const) {
+    app.get(`/slack/${kind}`, async (c) => {
+      const cfg = loadConfig(opts.home ?? OPENRIG_HOME);
+      const token = resolveSecret("SLACK_BOT_TOKEN", { envFile: cfg.secretsEnvFile ?? undefined, ...(opts.slack?.env ? { env: opts.slack.env } : {}) });
+      if (!token) {
+        return c.json({ error: "slack_not_configured", message: "No Slack bot token is configured. Run rig slack setup, or set SLACK_BOT_TOKEN." }, 503);
+      }
+      const limit = Number.parseInt(c.req.query("limit") ?? "", 10);
+      const page = { cursor: c.req.query("cursor") || undefined, limit: Number.isInteger(limit) && limit > 0 ? Math.min(limit, 200) : 100 };
+      const result = kind === "channels"
+        ? await listPublicChannels(token, page, opts.slack?.fetchImpl)
+        : await listUsers(token, page, opts.slack?.fetchImpl);
+      if (result.ok) return c.json({ ok: true, [kind]: result.items, nextCursor: result.nextCursor });
+      const r = result.result;
+      if (r.error === "missing_scope") {
+        const needed = typeof r.json.needed === "string" ? r.json.needed : null;
+        return c.json({ error: "slack_missing_scope", needed,
+          message: `The Slack app lacks ${needed ?? "a scope"} for this list. Add it to the app and reinstall it.` }, 403);
+      }
+      if (r.status === 429 || r.error === "ratelimited") {
+        if (r.retryAfterSeconds) c.header("Retry-After", String(r.retryAfterSeconds));
+        return c.json({ error: "slack_rate_limited", retryAfterSeconds: r.retryAfterSeconds ?? null }, 429);
+      }
+      // A transport failure's message can quote the request, Authorization header included, so it never goes back.
+      if (r.status === 0) return c.json({ error: "slack_unreachable", message: "Slack couldn't be reached with the configured bot token. Check the token and the network." }, 502);
+      return c.json({ error: "slack_error", slackError: r.error ?? null }, 502);
+    });
+  }
+
   app.get("/human/:entityId/readiness", async (c) => {
     const entityId = c.req.param("entityId");
     const subsystem = c.get("gatewaySubsystem" as never) as SubsystemHandle | undefined;
@@ -89,14 +229,17 @@ export function gatewayRoutes(opts: {
       const readiness = await opts.readiness(entityId, gatewayState);
       return readiness ? c.json({ ok: true, readiness }) : c.json({ error: "human_not_found", entityId }, 404);
     }
-    const home = opts.home ?? OPENRIG_HOME;
+    const home = opts.home ?? getOpenRigHome();
     const registry = loadHumanRegistry(home);
     if (!registry.ok) return c.json({ error: "human_registry_unavailable", message: registry.error }, 503);
     const human = registry.entities.find((candidate) => candidate.entityId === entityId);
     if (!human) return c.json({ error: "human_not_found", entityId }, 404);
     const cfg = loadConfig(home);
     const botToken = resolveSecret("SLACK_BOT_TOKEN", { envFile: cfg.secretsEnvFile ?? undefined });
-    const readiness = await resolveHumanDeliveryReadiness({ human, config: cfg, gatewayState, botToken });
+    const readiness = await resolveHumanDeliveryReadiness(
+      { human, config: cfg, gatewayState, botToken, home },
+      { entities: registry.entities },
+    );
     return c.json({ ok: true, readiness });
   });
 
@@ -256,6 +399,45 @@ export function gatewayRoutes(opts: {
     return { ended, atDesk: modes.current(entityId) === null, unresolved: modes.unresolved(entityId) };
   }));
 
+  // Slack slice 05 (#1679): show the asks still open that enable seeded as history, through ordinary delivery, and say
+  // what became of each. Run after enable; enable itself is unchanged. Recorded like enable, with its actor and reason.
+  // Registered before /slack/:operation, which answers any other operation with 404.
+  app.post("/slack/post-open-asks", async (c) => {
+    const body = (await c.req.json<{ actor?: string; reason?: string; waitSeconds?: number }>().catch(() => ({} as { actor?: string; reason?: string; waitSeconds?: number }))) ?? {};
+    const actor = requireSenderIdentity(c, { verb: "slack post-open-asks", bodyClaim: typeof body.actor === "string" ? body.actor : null });
+    if (!actor.ok) return actor.response;
+    const queueRepo = c.get("queueRepo" as never) as QueueRepository | undefined;
+    const subsystem = c.get("gatewaySubsystem" as never) as SubsystemHandle | undefined;
+    if (!subsystem?.dispatch || !queueRepo) return c.json({ error: "gateway_admin_unavailable" }, 503);
+    const home = opts.home ?? OPENRIG_HOME;
+    const status = subsystem.status();
+    const outboundReady = (status.connector as { outboundReady?: unknown } | undefined)?.outboundReady === true;
+    if (!loadConfig(home).enabled || status.state !== "active" || !outboundReady) {
+      return c.json({ error: "slack_not_posting", message: loadConfig(home).enabled
+        ? "Slack is enabled here but can't post yet (rig slack status says why), so no ask was shown."
+        : "Slack isn't enabled on this machine, so no ask was shown. Run rig slack enable first, then this." }, 409);
+    }
+    const registry = loadHumanRegistry(home);
+    if (!registry.ok) return c.json({ error: "human_registry_unavailable", message: `Can't tell whose asks are open: ${registry.error}` }, 503);
+    const waitSeconds = typeof body.waitSeconds === "number" && body.waitSeconds >= 0 ? Math.min(body.waitSeconds, 60) : 10;
+    const pending = adminTail.then(() => runChannelOperation({
+      action: "post-open-asks", subject: "slack", actor: actor.session, provenance: actor.provenance,
+      reason: (typeof body.reason === "string" && body.reason.trim()) || "show the asks still open after enable",
+      before: { enabled: true, active: true },
+      run: async () => {
+        const value = await postOpenAsks({
+          queueRepo, home, loadHumanRegistry: () => registry, minimumLevelThatPosts: loadConfig(home).minimumLevelThatPosts,
+          dispatch: (op, ref, payload, o) => subsystem.dispatch!(op, ref, payload, o), actor: actor.session, waitMs: waitSeconds * 1000,
+        });
+        return { value, after: { enabled: loadConfig(home).enabled, active: subsystem.status().state === "active" },
+          effect: value.asks.some((a) => a.reshown) ? "applied" as const : "no-op" as const };
+      },
+    }, home));
+    adminTail = pending.catch(() => undefined);
+    const result = await pending;
+    return c.json({ ok: true, ...result.value, receipt: result.receipt });
+  });
+
   app.post("/slack/:operation", async (c) => {
     const operation = c.req.param("operation");
     if (operation !== "enable" && operation !== "disable") return c.notFound();
@@ -289,10 +471,28 @@ export function gatewayRoutes(opts: {
                 "Register a human with rig gateway human add, or repair and re-project the existing human registry before enabling delivery.",
             }, 503) });
             const seen = new SeenStore(path.join(home, "state", "slack-outbound-seen.jsonl"));
+            const slackOnlyRegistry = {
+              ...registry,
+              entities: registry.entities.filter((entity) =>
+                entity.connectorBindings.some((b) => b.role === "primary" && b.kind === "slack"),
+              ),
+            };
+            const dispatchBuffer = new DispatchBuffer(home);
             value = await seedBacklogAsHistory({
-              queue: makeQueuePorts(queueRepo!, { loadHumanRegistry: () => registry }), seen,
+              queue: makeQueuePorts(queueRepo!, {
+                loadHumanRegistry: () => slackOnlyRegistry,
+                sharedChannels: () => sharedChannelAddresses(home),
+              }),
+              seen,
               filter: { minimumLevel: cfg.minimumLevelThatPosts },
-              buffer: new DispatchBuffer(home),
+              buffer: {
+                pending: () =>
+                  dispatchBuffer.pending().filter((d) => {
+                    const p = (d.payload ?? {}) as RelayPayloadCarry;
+                    if (p.relayConnectorRef || p.relayEnvelope) return false;
+                    return resolvePrimaryRelayBinding(p.destinationSession ?? d.entityBindingRef, registry) === null;
+                  }),
+              },
             });
           } else value.onlineStatus = "slack connector disabled";
           saveConfig({ ...cfg, enabled }, home);

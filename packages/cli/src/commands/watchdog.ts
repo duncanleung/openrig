@@ -29,6 +29,9 @@ async function withClient<T>(
   return fn(client);
 }
 
+/** The daemon's watchdog job states (its `WATCHDOG_JOB_STATES`). */
+const WATCHDOG_JOB_STATES = ["active", "stopped", "terminal"];
+
 function printResult(json: boolean, body: unknown, status: number): void {
   if (json) {
     console.log(JSON.stringify(body));
@@ -65,6 +68,8 @@ function compactWatchdogJob(job: Record<string, unknown>): Record<string, unknow
     registeredAt: job.registeredAt,
     terminalReason: job.terminalReason,
     bindingState: job.bindingState,
+    // A job whose stored spec the daemon can't use: kept in the compact list, since it's what needs fixing.
+    ...(job.invalid !== undefined ? { invalid: job.invalid } : {}),
   };
 }
 
@@ -85,7 +90,7 @@ export function watchdogCommand(depsOverride?: WatchdogDeps): Command {
       "Context transcripts measured 113K–153K tokens/MB. The margin is the protection " +
       "because prompt-bound consumers act only at turn boundaries",
     )
-    .option("--spec <path>", "Path to YAML spec file (optional for context-usage-threshold)")
+    .option("--spec <path>", "YAML spec file (required except for context-usage-threshold)")
     .requiredOption("--policy <policy>", "Policy name (one of: periodic-reminder, artifact-pool-ready, edge-artifact-required, workflow-keepalive, idle-gate-qitem, context-usage-threshold)")
     .requiredOption("--target-session <session>", "Canonical <member>@<rig> target")
     .requiredOption("--interval-seconds <n>", "Evaluation interval (positive integer)")
@@ -93,14 +98,50 @@ export function watchdogCommand(depsOverride?: WatchdogDeps): Command {
     .option("--threshold-bytes <n>", "(context-usage-threshold) transcript byte threshold")
     .option("--threshold-mb <n>", "(context-usage-threshold) transcript threshold in decimal MB")
     .option("--threshold-tokens <n>", "(context-usage-threshold) sampled-context token threshold; triggers from the seat's own usage sample")
-    .option("--threshold-percent <n>", "(context-usage-threshold) percent of the seat's context window; triggers from the seat's own usage sample")
+    .option("--threshold-percent <n>", "(context-usage-threshold) percent of the seat's context window; triggers from the seat's own usage sample; samples without a percentage, including current Pi samples, cannot trigger it (use --threshold-tokens)")
+    .option("--threshold-compactions <n>", "(context-usage-threshold) fire once per occupant when its own observed compactions since its launch reach n (a count of what the daemon observed, a lower bound; Claude and Pi, unknown for others)")
+    .option("--threshold-floor-tokens <n>", "(context-usage-threshold) fire once per occupant when the first context reading after its latest own compaction reaches n absolute tokens (unknown until that reading exists)")
     .option("--watched-file <path>", "(context-usage-threshold) explicit transcript file; recorded context path is the fallback")
     .option("--requires-job <jobId>", "(context-usage-threshold) require this earlier job's receipt for the same occupant")
     .option("--message <text>", "(context-usage-threshold) message delivered when the threshold fires")
     .option("--active-wake-interval-seconds <n>", "(pool-ready-specific) wake-up cadence when actionable artifacts exist")
     .option("--scan-interval-seconds <n>", "(pool-ready-specific) artifact pool scan cadence")
     .option("--json", "JSON output for agents")
-    .addHelpText("after", "\nTranscript density varies by session shape; do not tune a context threshold near the context wall.\n\nThe returned job id can be attached to a deliberate park with: rig queue block <qitemId> --on <blocker> --continuation <what-resumes> --wake-watchdog <jobId>")
+    .addHelpText("after", `
+Recurring reminder for an agent (not a person's one-shot queue watch):
+  Save periodic-reminder.yaml:
+    policy: periodic-reminder
+    target:
+      session: worker@my-team
+    message: "Finish the current action, then check the pending work."
+
+  rig watchdog register --spec periodic-reminder.yaml --policy periodic-reminder \\
+    --target-session worker@my-team --interval-seconds 600 \\
+    --registered-by coordinator@my-team
+
+All five flags above are required for periodic-reminder. At registration,
+--policy selects the policy; a YAML policy field is not the selector.
+YAML target.session takes precedence over --target-session; keep them aligned.
+Put the reminder message in YAML. --message is only a context-usage-threshold shortcut.
+For a person's one-shot watch, use rig queue block --wake-after instead.
+
+Transcript density varies by session shape; do not tune a context threshold near the context wall.
+
+Count and floor watches (context-usage-threshold; off unless you register one):
+  rig watchdog register --policy context-usage-threshold --target-session worker@my-team \\
+    --interval-seconds 300 --registered-by coordinator@my-team --threshold-compactions 3
+  --threshold-compactions N: the watched seat's current occupant has had N compactions the daemon observed (its own, since
+    its launch; a lower bound, and unknown for runtimes that don't report them). --threshold-floor-tokens N: the first
+    context reading after its latest compaction is N absolute tokens or more (may include restore work; unknown until
+    that reading exists). Each acts once per occupant (a notice not yet delivered is tried again on each scan), sends a notice and, if the spec
+    declares a continuity_action, runs that first, and is armed again for the next occupant after a handover. Register it from the owner or orchestrator
+    seat: a watch registered by the watched seat itself ends at that seat's handover.
+    A seat adopted or attached without a recorded OpenRig launch (never launched or handed over by OpenRig) has no launch to count
+    from: the watch tells it so once per occupant and does not act (an OpenRig launch followed by an adoption counts from that launch).
+    A watch registered after N is already reached fires on its first scan. Registering again makes a new watch with no
+    memory of the old one's notice, and rig watchdog update changes a watch's message and interval, not its unit or its spec.
+
+The returned job id can be attached to a deliberate park with: rig queue block <qitemId> --on <blocker> --continuation <what-resumes> --wake-watchdog <jobId>`)
     .action(async (opts: {
       spec?: string;
       policy: string;
@@ -113,6 +154,8 @@ export function watchdogCommand(depsOverride?: WatchdogDeps): Command {
       thresholdMb?: string;
       thresholdTokens?: string;
       thresholdPercent?: string;
+      thresholdCompactions?: string;
+      thresholdFloorTokens?: string;
       watchedFile?: string;
       requiresJob?: string;
       message?: string;
@@ -129,10 +172,11 @@ export function watchdogCommand(depsOverride?: WatchdogDeps): Command {
       const byteFlagCount =
         Number(opts.thresholdBytes !== undefined) + Number(opts.thresholdMb !== undefined);
       const unitFlagCount =
-        Number(opts.thresholdTokens !== undefined) + Number(opts.thresholdPercent !== undefined);
+        Number(opts.thresholdTokens !== undefined) + Number(opts.thresholdPercent !== undefined) +
+        Number(opts.thresholdCompactions !== undefined) + Number(opts.thresholdFloorTokens !== undefined);
       if (byteFlagCount + unitFlagCount > 1) {
         console.error(
-          "Use only one of --threshold-bytes, --threshold-mb, --threshold-tokens, or --threshold-percent",
+          "Use only one of --threshold-bytes, --threshold-mb, --threshold-tokens, --threshold-percent, --threshold-compactions, or --threshold-floor-tokens",
         );
         process.exitCode = 1;
         return;
@@ -175,15 +219,29 @@ export function watchdogCommand(depsOverride?: WatchdogDeps): Command {
         process.exitCode = 1;
         return;
       }
+      const thresholdCompactions = opts.thresholdCompactions !== undefined ? Number(opts.thresholdCompactions) : undefined;
+      if (isContextUsageThreshold && thresholdCompactions !== undefined && (!Number.isSafeInteger(thresholdCompactions) || thresholdCompactions <= 0)) {
+        console.error("--threshold-compactions must be a positive whole number of compactions");
+        process.exitCode = 1;
+        return;
+      }
+      const thresholdFloorTokens = opts.thresholdFloorTokens !== undefined ? Number(opts.thresholdFloorTokens) : undefined;
+      if (isContextUsageThreshold && thresholdFloorTokens !== undefined && (!Number.isSafeInteger(thresholdFloorTokens) || thresholdFloorTokens <= 0)) {
+        console.error("--threshold-floor-tokens must be a positive whole number of tokens");
+        process.exitCode = 1;
+        return;
+      }
       if (
         isContextUsageThreshold &&
         !opts.spec &&
         thresholdBytes === undefined &&
         thresholdTokens === undefined &&
-        thresholdPercent === undefined
+        thresholdPercent === undefined &&
+        thresholdCompactions === undefined &&
+        thresholdFloorTokens === undefined
       ) {
         console.error(
-          "Context threshold requires one of --threshold-bytes, --threshold-mb, --threshold-tokens, or --threshold-percent when --spec is omitted",
+          "Context threshold requires one of --threshold-bytes, --threshold-mb, --threshold-tokens, --threshold-percent, --threshold-compactions, or --threshold-floor-tokens when --spec is omitted",
         );
         process.exitCode = 1;
         return;
@@ -208,7 +266,11 @@ export function watchdogCommand(depsOverride?: WatchdogDeps): Command {
             ? [`  threshold_bytes: ${thresholdBytes}`]
             : thresholdTokens !== undefined
               ? [`  threshold_tokens: ${thresholdTokens}`]
-              : [`  threshold_percent: ${thresholdPercent}`]),
+              : thresholdCompactions !== undefined
+                ? [`  threshold_compactions: ${thresholdCompactions}`]
+                : thresholdFloorTokens !== undefined
+                  ? [`  threshold_floor_tokens: ${thresholdFloorTokens}`]
+                  : [`  threshold_percent: ${thresholdPercent}`]),
           ...(watchedFilePath ? [`  watched_file: ${JSON.stringify(watchedFilePath)}`] : []),
           ...(opts.requiresJob ? [`  requires: ${JSON.stringify(opts.requiresJob)}`] : []),
           "",
@@ -233,6 +295,8 @@ export function watchdogCommand(depsOverride?: WatchdogDeps): Command {
           thresholdBytes,
           thresholdTokens,
           thresholdPercent,
+          thresholdCompactions,
+          thresholdFloorTokens,
           requiresJobId: opts.requiresJob,
           registeredBySession: opts.registeredBy,
         });
@@ -246,22 +310,45 @@ export function watchdogCommand(depsOverride?: WatchdogDeps): Command {
     .option("-a, --all", "Include stopped and terminal history")
     .option("--full", "Show complete per-job fields")
     .option("--limit <n>", "Result limit (default: 100 unless --full)", positiveIntArg)
+    .option("--state <states>", "Only jobs in these states (active, stopped, terminal; comma-separated), chosen by the daemon")
+    .option("--target <session>", "Only jobs that target this session, chosen by the daemon")
     .option("--json", "JSON output for agents (compact unless --full)")
     .addHelpText("after", `
 Default: active jobs, compact fields, at most 100 records.
 Use --all for stopped/terminal history and --full for complete per-job fields.
-The pre-0.5.8 complete array remains available with: rig watchdog list --all --full`)
-    .action(async (opts: { all?: boolean; full?: boolean; limit?: number; json?: boolean }) => {
+--state and --target are applied by the daemon, so only the matching jobs are sent; the default asks it for active jobs.
+The pre-0.5.8 complete array remains available with: rig watchdog list --all --full
+The HTTP API also pages: GET /api/watchdog/list?state=&target=&limit=&after= returns { jobs, nextAfter }.`)
+    .action(async (opts: { all?: boolean; full?: boolean; limit?: number; state?: string; target?: string; json?: boolean }) => {
+      // The daemon filters, so only matching jobs are sent: the default asks for active ones, and --all with no filter
+      // keeps the complete array. A daemon from before filtering ignores the query and sends every job, which is
+      // filtered here the same way. An empty --state filters no state, as on the daemon.
+      const states = opts.state ?? (opts.all ? undefined : "active");
+      const wanted = states?.split(",").map((s) => s.trim()).filter(Boolean);
+      // A state name that matches no job gets the daemon's own answer here, before asking, so an older daemon (which
+      // ignores the query) can't turn a misspelling into an empty list.
+      const unknown = (wanted ?? []).filter((s) => !WATCHDOG_JOB_STATES.includes(s));
+      if (unknown.length > 0) {
+        printResult(opts.json ?? false,
+          { error: "state_invalid", message: "state must be one of active, stopped or terminal", states: unknown }, 400);
+        return;
+      }
+      const stateFilter = wanted !== undefined && wanted.length > 0 ? wanted : undefined;
       const deps = getDeps();
       await withClient(deps, async (client) => {
-        const res = await client.get<unknown>("/api/watchdog/list");
-        if (res.status >= 400 || !Array.isArray(res.data)) {
+        const query = new URLSearchParams();
+        if (states !== undefined) query.set("state", states);
+        if (opts.target !== undefined) query.set("target", opts.target);
+        const qs = query.toString();
+        const res = await client.get<unknown>(`/api/watchdog/list${qs ? `?${qs}` : ""}`);
+        const page = isRecord(res.data) && Array.isArray(res.data.jobs) ? res.data.jobs : res.data;
+        if (res.status >= 400 || !Array.isArray(page)) {
           printResult(opts.json ?? false, res.data, res.status);
           return;
         }
-        const byState = opts.all
-          ? res.data
-          : res.data.filter((job) => isRecord(job) && job.state === "active");
+        const byState = page.filter((job) => isRecord(job)
+          && (stateFilter === undefined || stateFilter.includes(String(job.state)))
+          && (opts.target === undefined || job.targetSession === opts.target));
         const limit = opts.limit ?? (opts.full ? undefined : 100);
         if (limit !== undefined && byState.length > limit) {
           console.error(
@@ -297,7 +384,7 @@ The pre-0.5.8 complete array remains available with: rig watchdog list --all --f
 
   cmd
     .command("status <jobId>")
-    .description("Show one watchdog job + recent evaluation history")
+    .description("Show one watchdog job + recent evaluation history + its quiet count since the daemon started")
     .option("--json", "JSON output for agents")
     .action(async (jobId: string, opts: { json?: boolean }) => {
       const deps = getDeps();
@@ -309,7 +396,7 @@ The pre-0.5.8 complete array remains available with: rig watchdog list --all --f
 
   cmd
     .command("stop <jobId>")
-    .description("Stop a watchdog job (operator-stopped; scheduler skips it)")
+    .description("Stop a watchdog job (operator-stopped; scheduler skips it). A stopped job stays stopped and can't be turned back on from the CLI (update refuses it). For a seat-pool job, registering the same target again adds a new active job beside the stopped one, which runs the pool until a daemon start retires it (the stopped job wins)")
     .option("--reason <text>", "Stop reason (free-form; recorded in terminal_reason)")
     .option("--json", "JSON output for agents")
     .action(async (jobId: string, opts: { reason?: string; json?: boolean }) => {

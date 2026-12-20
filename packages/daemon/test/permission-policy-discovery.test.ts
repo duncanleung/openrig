@@ -76,7 +76,7 @@ function collisionFsOps(): AgentResolverFsOps {
   };
 }
 
-function rigYaml(opts: { name?: string; rigPolicy?: string; memberPolicy?: string } = {}): string {
+function rigYaml(opts: { name?: string; rigPolicy?: string; memberPolicy?: string; runtime?: string } = {}): string {
   const rigPolicy = opts.rigPolicy ? `permission_policy: ${opts.rigPolicy}\n` : "";
   const memberPolicy = opts.memberPolicy ? `        permission_policy: ${opts.memberPolicy}\n` : "";
   return `version: "0.2"
@@ -86,7 +86,7 @@ ${rigPolicy}pods:
     label: Dev
     members:
       - id: impl
-        runtime: claude-code
+        runtime: ${opts.runtime ?? "claude-code"}
         agent_ref: local:agents/impl
         profile: default
 ${memberPolicy}        cwd: .
@@ -96,6 +96,21 @@ edges: []
 }
 
 const policyLines = (warnings: string[]) => warnings.filter((warning) => warning.includes("permission_policy"));
+// These fixtures' Claude seats select no plugins, so a launch also says each one starts without OpenRig's operating skills
+// (the openrig-core plugin), among the member checks before the policy lines. rigspec-preflight.test.ts pins its text.
+const noCoreLine = (id: string) => expect.stringMatching(new RegExp(`^${id.replace(".", "\\.")}: this Claude Code seat starts without OpenRig's operating skills, `));
+// A team Claude Code or Codex seat with no policy gets its own line saying it launches with the team default; the absent
+// line above it stays as ruled.
+const teamDefaultLine = (id: string) => `${id}: no permission policy, so this seat launches at the floor with the team default's`
+  + " allowances, unless it has its own permission mode, Codex envelope or named Codex profile";
+// A config-surface policy's line says it's recorded but its rules aren't applied, and what the seat launches with:
+// the team default's allowances for standard or open, and none for any other. A kernel seat never gets the team default.
+const notApplied = (ref: string, kernel = false) => !kernel && (ref === "builtin:standard" || ref === "builtin:open")
+  ? `; ${ref} is recorded, but its rules aren't applied at launch: this seat launches at the floor with the team default's allowances,`
+    + " unless it has its own permission choice, rules or named Codex profile (the applying-a-permission-policy skill applies more per seat)"
+  : `; ${ref} is recorded, but its rules aren't applied at launch: unless the seat has an explicit native permission mode, Codex envelope`
+    + " or named Codex profile, it launches at the floor without the team default's allowances until its rules are applied per seat"
+    + " (the applying-a-permission-policy skill)";
 
 function createTestApp(...args: Parameters<typeof createBaseTestApp>) {
   const setup = createBaseTestApp(...args);
@@ -149,6 +164,64 @@ describe("Seam C permission-policy discovery", () => {
     expect(policyLines(result.warnings)).toEqual([
       "dev.impl: permission_policy absent; launch_posture=floor",
     ]);
+    // A newly created Claude team records native Auto; the policy floor is a separate fact.
+    expect(result.warnings).toContain("dev.impl: new Claude team default selects native Auto (--permission-mode auto), unless the seat already has its own permission choice");
+    expect(result.warnings).not.toContain(teamDefaultLine("dev.impl"));
+  });
+
+  it("does not preview Auto over declared rules or an existing team", async () => {
+    const withRules = rigYaml().replace("        cwd: .", '        claude_permissions: { allow: ["Read"] }\n        cwd: .');
+    for (const input of [
+      { rigSpecYaml: withRules },
+      { rigSpecYaml: rigYaml(), rigNameOverride: "existing-team" },
+      { rigSpecYaml: rigYaml({ runtime: "codex" }) },
+      { rigSpecYaml: rigYaml({ name: "kernel" }) },
+      { rigSpecYaml: rigYaml({ memberPolicy: "none" }) },
+    ]) {
+      const result = await rigPreflight({ ...input, rigRoot: RIG_ROOT, fsOps: fsOps() });
+      expect(result.ready).toBe(true);
+      expect(result.warnings.join("\n")).not.toContain("new Claude team default selects native Auto");
+    }
+  });
+
+  it("says a team Codex seat with no policy launches with the team default, and gives a recorded none or a kernel seat no such line", async () => {
+    const codex = await rigPreflight({ rigSpecYaml: rigYaml({ runtime: "codex" }), rigRoot: RIG_ROOT, fsOps: fsOps() });
+    expect(codex.warnings).toContain(teamDefaultLine("dev.impl"));
+    expect(policyLines(codex.warnings)).toEqual(["dev.impl: permission_policy absent; launch_posture=floor"]);
+
+    // A recorded none keeps its meaning: an explicit floor, without the team default.
+    const none = await rigPreflight({ rigSpecYaml: rigYaml({ memberPolicy: "none" }), rigRoot: RIG_ROOT, fsOps: fsOps() });
+    expect(none.warnings).not.toContain(teamDefaultLine("dev.impl"));
+
+    // A recorded standard says so on its own policy line.
+    const standard = await rigPreflight({ rigSpecYaml: rigYaml({ rigPolicy: "builtin:standard" }), rigRoot: RIG_ROOT, fsOps: fsOps() });
+    expect(standard.warnings).not.toContain(teamDefaultLine("dev.impl"));
+
+    // Kernel seats launch with the kernel's own defaults, not the team default.
+    const kernel = await rigPreflight({ rigSpecYaml: rigYaml({ name: "kernel" }), rigRoot: RIG_ROOT, fsOps: fsOps() });
+    expect(policyLines(kernel.warnings)).toEqual(["dev.impl: permission_policy absent; launch_posture=floor"]);
+    expect(kernel.warnings).not.toContain(teamDefaultLine("dev.impl"));
+  });
+
+  it("decides kernel from the rig the seats join, not the template's name, for both notes", async () => {
+    const standardLine = (kernel: boolean) =>
+      'dev.impl: permission_policy ref="builtin:standard" origin=builtin launch_posture=floor' + notApplied("builtin:standard", kernel);
+
+    // A team template appended to the kernel rig: its seats are kernel seats, with no team default.
+    const intoKernel = await rigPreflight({ rigSpecYaml: rigYaml(), rigRoot: RIG_ROOT, fsOps: fsOps(), rigNameOverride: "kernel" });
+    expect(policyLines(intoKernel.warnings)).toEqual(["dev.impl: permission_policy absent; launch_posture=floor"]);
+    expect(intoKernel.warnings).not.toContain(teamDefaultLine("dev.impl"));
+    const standardIntoKernel = await rigPreflight({
+      rigSpecYaml: rigYaml({ rigPolicy: "builtin:standard" }), rigRoot: RIG_ROOT, fsOps: fsOps(), rigNameOverride: "kernel" });
+    expect(policyLines(standardIntoKernel.warnings)).toEqual([standardLine(true)]);
+
+    // The reverse: a template named kernel appended to a team rig: its seats are team seats, with the team default.
+    const intoTeam = await rigPreflight({
+      rigSpecYaml: rigYaml({ name: "kernel" }), rigRoot: RIG_ROOT, fsOps: fsOps(), rigNameOverride: "policy-discovery" });
+    expect(intoTeam.warnings).toContain(teamDefaultLine("dev.impl"));
+    const standardIntoTeam = await rigPreflight({
+      rigSpecYaml: rigYaml({ name: "kernel", rigPolicy: "builtin:standard" }), rigRoot: RIG_ROOT, fsOps: fsOps(), rigNameOverride: "policy-discovery" });
+    expect(policyLines(standardIntoTeam.warnings)).toEqual([standardLine(false)]);
   });
 
   it("carries policy discovery and existing preflight advisories through materialize in order", async () => {
@@ -201,6 +274,7 @@ describe("Seam C permission-policy discovery", () => {
         // preflight advisories (collision) are the FLOOR (first); the restacked permission-policy
         // discovery warning is APPENDED after. Supersedes the 4.8 lineage's original policy-first order.
         'dev.impl: base/import collision in skills on "shared"',
+        noCoreLine("dev.impl"),
         'dev.impl: permission_policy ref="builtin:yolo" origin=builtin launch_posture=full_bypass',
         // OPR.0.7.0.13: this Claude seat's profile skill goes to its own storage, so the version limit is named.
         expect.stringMatching(/^dev-impl@[^:]+: team_skills_need_claude_2\.1\.280: /),
@@ -243,6 +317,7 @@ describe("Seam C permission-policy discovery", () => {
         // preflight advisories (collision) are the FLOOR (first); the restacked permission-policy
         // discovery warning is APPENDED after. Supersedes the 4.8 lineage's original policy-first order.
         'dev.impl: base/import collision in skills on "shared"',
+        noCoreLine("dev.impl"),
         'dev.impl: permission_policy ref="builtin:yolo" origin=builtin launch_posture=full_bypass',
         // OPR.0.7.0.13: this Claude seat's profile skill goes to its own storage, so the version limit is named.
         expect.stringMatching(/^dev-impl@[^:]+: team_skills_need_claude_2\.1\.280: /),
@@ -316,8 +391,10 @@ describe("Seam C permission-policy discovery", () => {
       expect(materialized.ok).toBe(true);
       if (!materialized.ok) return;
       expect(materialized.result.warnings).toEqual([
+        noCoreLine("dev.impl"),
+        noCoreLine("dev.override"),
         'dev.impl: permission_policy ref="policies/operator-full.md" origin=custom launch_posture=full_bypass',
-        'dev.override: permission_policy ref="builtin:standard" origin=builtin launch_posture=floor',
+        'dev.override: permission_policy ref="builtin:standard" origin=builtin launch_posture=floor' + notApplied("builtin:standard"),
       ]);
 
       const launched = await setup.podInstantiator.launchValidatedSpec(
@@ -459,6 +536,7 @@ describe("Seam C permission-policy discovery", () => {
 
       expect(inheritedResponse.status).toBe(201);
       expect(inheritedBody.result.warnings).toEqual([
+        noCoreLine("dev.late"),
         'dev.late: permission_policy ref="policies/operator-full.md" origin=custom launch_posture=full_bypass',
         "later launch warning",
       ]);
@@ -483,7 +561,8 @@ describe("Seam C permission-policy discovery", () => {
 
       expect(overrideResponse.status).toBe(201);
       expect(overrideBody.result.warnings).toEqual([
-        'dev.override: permission_policy ref="builtin:standard" origin=builtin launch_posture=floor',
+        noCoreLine("dev.override"),
+        'dev.override: permission_policy ref="builtin:standard" origin=builtin launch_posture=floor' + notApplied("builtin:standard"),
         "later launch warning",
       ]);
       expect(bindings[1]?.launchPosture).toBe("floor");
@@ -524,7 +603,7 @@ describe("Seam C permission-policy discovery", () => {
         "dev.impl: permission_policy absent; launch_posture=floor",
       ]);
       expect(policyLines(attached.result.warnings ?? [])).toEqual([
-        'dev.impl: permission_policy ref="builtin:locked" origin=builtin launch_posture=floor',
+        'dev.impl: permission_policy ref="builtin:locked" origin=builtin launch_posture=floor' + notApplied("builtin:locked"),
       ]);
     } finally {
       db.close();
@@ -576,7 +655,7 @@ describe("Seam C permission-policy discovery", () => {
     });
     expect(valid.ready).toBe(true);
     expect(policyLines(valid.warnings)).toEqual([
-      'dev.impl: permission_policy ref="builtin:standard" origin=builtin launch_posture=floor',
+      'dev.impl: permission_policy ref="builtin:standard" origin=builtin launch_posture=floor' + notApplied("builtin:standard"),
     ]);
   });
 });

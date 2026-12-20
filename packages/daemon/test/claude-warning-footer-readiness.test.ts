@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type Database from "better-sqlite3";
 import { classifyPaneActivity, SessionTransport } from "../src/domain/session-transport.js";
 import { SeatStructuralActivityService } from "../src/domain/seat-structural-activity-service.js";
@@ -75,6 +75,13 @@ describe("Claude composer below noninteractive status warnings", () => {
     expect(classifyPaneActivity(content).state).not.toBe("agent_idle");
     const service = new SeatStructuralActivityService({ capturePaneContent: async () => content });
     expect((await service.pollSeat("seat@rig"))?.state).not.toBe("agent_idle");
+  });
+
+  it("keeps a multiline draft with an empty first line out of idle", async () => {
+    const content = pane([], "❯ \n  second line of draft");
+    expect(classifyPaneActivity(content, { runtime: "claude-code" }).state).toBe("unknown");
+    const service = new SeatStructuralActivityService({ capturePaneContent: async () => content });
+    expect((await service.pollSeat("seat@rig"))?.state).toBe("unknown");
   });
 
   it("does not confuse completed prompt history with a current draft", () => {
@@ -203,7 +210,19 @@ const modeBars = [
 // Claude seats; reported as the last line on another seat) below the mode bar.
 const updateBanner = "Update available! Run: mise upgrade claude";
 const clearHint = "new task? /clear to save 324.1k tokens";
-const warningSets = [[update], [focus], [weekly], [update, focus], [updateBanner], [clearHint], [update, updateBanner]];
+// Constructed from the known one-line text: Claude word wrap and tmux cell wrap.
+const wrappedClearHints = [
+  ["new task? /clear to save", "324.1k tokens"],
+  ["new task? /clear to save 324.", "1k tokens"],
+];
+// Claude's footer once it has installed an update, in both spellings seen: "/restart to apply" on a Claude seat
+// (2026-10-30) and "Restart to apply" in startup-submit-confirmation's screen.
+const installedSlash = "✔ Update installed · /restart to apply";
+const installedWord = "✔ Update installed · Restart to apply";
+// Claude 2.1.319's wording, on its own row under the footer in a 49-column pane (#2605).
+const installedUpdate = "✔ Update installed · Restart to update";
+const warningSets = [[update], [focus], [weekly], [update, focus], [updateBanner], [clearHint], [update, updateBanner],
+  [installedSlash], [installedWord], [installedUpdate], [update, installedSlash], ...wrappedClearHints];
 // Native, from a Claude seat running a hook mid-turn (2026-10-05): the timer follows a hook label.
 const hookRow = "✽ Sketching… (running PostToolUse hook · 3m 12s · ↓ 7.9k tokens)";
 function modePane(hint: string, trailers: string[], composer = "❯\u00a0", before = "● Ready.\n\n✻ Crunched for 2s") {
@@ -271,11 +290,34 @@ describe("#808: Claude permission-mode footers below status warnings", () => {
     expect(classifyPaneActivity(reported.replace("Update available! Run: mise upgrade claude", clearHint)))
       .toMatchObject({ state: "agent_idle", reason: "idle_prompt", evidence: "❯" });
   });
+
+  it.each([
+    ["new task? /clear to save", "324.1k tokens remaining"],
+    ["new task? /clear to save", "", "324.1k tokens"],
+    ["Continue?", "324.1k tokens"],
+  ])("keeps an unrecognized two-row suffix unknown: %s", (...trailers) => {
+    expect(classifyPaneActivity(modePane(modeBars[3][1], trailers), { runtime: "claude-code" }).state).toBe("unknown");
+  });
+
+  // The installed-update footer last, as a Claude seat showed it (2026-10-30): an empty prompt under it read unknown,
+  // so managed compaction never saw the idle seat. Only the exact line is a status line; a near miss stays unknown.
+  it.each([installedSlash, installedWord, installedUpdate])("reads an empty prompt under the installed-update footer as idle: %s", footer => {
+    const content = modePane("⏵⏵ auto mode on (shift+tab to cycle)", [footer]);
+    for (const options of [{ runtime: "claude-code" }, {}]) {
+      expect(classifyPaneActivity(content, options)).toMatchObject({ state: "agent_idle", reason: "idle_prompt", evidence: "❯" });
+      for (const nearMiss of [`${footer} now`, footer.replace("✔ ", ""), footer.replace("installed", "downloaded")]) {
+        expect(classifyPaneActivity(content.replace(footer, nearMiss), options).state).toBe("unknown");
+      }
+    }
+  });
 });
 
 describe("first guarded Claude send with retained warning-shaped composer", () => {
   let db: Database.Database | undefined;
-  afterEach(() => { db?.close(); db = undefined; });
+  // These cases test readiness, not capture speed. Only the poll/paste sleep advances
+  // the deadline and its race timer, so runner load cannot discard a valid observation.
+  beforeEach(() => { vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] }); });
+  afterEach(() => { vi.useRealTimers(); db?.close(); db = undefined; });
 
   function setup(content: string, event = "SessionStart", ageMs = 16_000, priorGeneration = false) {
     db = createFullTestDb();
@@ -315,7 +357,7 @@ describe("first guarded Claude send with retained warning-shaped composer", () =
       sendText, sendKeys,
     } as unknown as TmuxAdapter;
     const transport = new SessionTransport({ db, rigRepo: repo, sessionRegistry: registry,
-      tmuxAdapter: tmux, agentActivityStore: store, now: () => now, sleep: async () => undefined, waitForIdlePollMs: 1 });
+      tmuxAdapter: tmux, agentActivityStore: store, now: () => now, sleep: async ms => { await vi.advanceTimersByTimeAsync(ms); }, waitForIdlePollMs: 1 });
     return { transport, store, name, sendText, sendKeys };
   }
 
@@ -380,6 +422,14 @@ describe("first guarded Claude send with retained warning-shaped composer", () =
     expect(result).toMatchObject({ ok: true, sent: true, activity: { state: "idle", evidenceSource: "pane_heuristic" } });
     expect(f.sendText).toHaveBeenCalledTimes(1);
     expect(f.sendKeys).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([[], ["/rc failed"]].map(indicator => ({ indicator })))("explicit wait sends once past a wrapped /clear hint with $indicator below it", async ({ indicator }) => {
+    const f = setup(modePane(modeBars[3][1], [...wrappedClearHints[0]!, ...indicator]));
+    const result = await f.transport.send(f.name, "ordinary marker", { waitForIdleMs: 200 });
+    expect(result).toMatchObject({ ok: true, sent: true, activity: { state: "idle", evidenceSource: "pane_heuristic" } });
+    expect(f.sendText).toHaveBeenCalledTimes(1);
+    expect(f.sendKeys).toHaveBeenCalledExactlyOnceWith(f.name, ["Enter"]);
   });
 
   it.each(modeBars)("#808: explicit wait leaves a draft and current work untouched: %s", async (_name, hint) => {

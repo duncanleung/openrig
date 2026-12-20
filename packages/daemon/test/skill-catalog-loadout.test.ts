@@ -1,7 +1,8 @@
-import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { reconcileSkillLoadout, resolvePluginSkills, resolveSkillLoadout, type SkillLoadout } from "../src/domain/skill-catalog.js";
 
@@ -39,6 +40,188 @@ function commit(root: string): string {
 
 afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+type GitRead = "root" | "status" | "head" | "show" | "projection-root" | "check-ignore" | "ls-files";
+type GitFixtureMode = "normal" | "missing" | "error" | "hang" | "ignore-term";
+
+function treeBytes(root: string): unknown[] {
+  return readdirSync(root).sort().map((name) => {
+    const path = join(root, name), stat = lstatSync(path);
+    return [name, stat.mode, stat.isDirectory() ? treeBytes(path) : readFileSync(path).toString("base64")];
+  });
+}
+
+/** Runs the catalog or projection behind a supervisor so an unbounded sync Git cannot hang Vitest. */
+async function catalogWithSupervisedGit(f: ReturnType<typeof fixture>, mode: GitFixtureMode, site: GitRead, loadout?: SkillLoadout) {
+  const bin = join(f.root, "fake-bin");
+  mkdirSync(bin);
+  const callsPath = join(f.root, "git-calls.jsonl");
+  const pendingPath = join(f.root, "pending-git.json");
+  const realGit = execFileSync("which", ["git"], { encoding: "utf8", timeout: 5000 }).trim();
+  const fakeGit = join(bin, "git");
+  if (mode !== "missing") {
+    writeFileSync(fakeGit, `#!${process.execPath}
+import { appendFileSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+const args = process.argv.slice(2);
+const command = args[2];
+const site = command === "rev-parse" ? args[3] === "HEAD" ? "head"
+  : args[1] === ${JSON.stringify(f.project)} ? "projection-root" : "root" : command;
+const record = { site, args, pid: process.pid, parentPid: process.ppid };
+appendFileSync(${JSON.stringify(callsPath)}, JSON.stringify(record) + "\\n");
+const mode = ${JSON.stringify(mode)};
+if (site === ${JSON.stringify(site)} && (mode === "hang" || mode === "ignore-term")) {
+  writeFileSync(${JSON.stringify(pendingPath)}, JSON.stringify(record));
+  // Git's ordinary status 1 means no match at these two sites. On timeout it means the child's TERM handler exited 1.
+  process.on("SIGTERM", () => {
+    if (mode === "hang") process.exit(site === "check-ignore" || site === "ls-files" ? 1 : 73);
+  });
+  setInterval(() => {}, 1000);
+} else if (site === ${JSON.stringify(site)} && ${JSON.stringify(mode)} === "error") {
+  process.stderr.write("fixture git refused " + site + "\\n");
+  process.exit(73);
+} else {
+  const result = spawnSync(${JSON.stringify(realGit)}, args, { encoding: "utf8", timeout: 5000 });
+  process.stdout.write(result.stdout ?? "");
+  process.stderr.write(result.stderr ?? "");
+  process.exit(result.status ?? 74);
+}
+`);
+    chmodSync(fakeGit, 0o700);
+  }
+  const worker = join(f.root, "catalog-worker.mjs");
+  const catalogModule = fileURLToPath(new URL("../dist/domain/skill-catalog.js", import.meta.url));
+  // The normal package tests import source; this supervised subprocess needs the same checkout's daemon build.
+  expect(existsSync(catalogModule), "build this worktree's daemon before running the supervised catalog cases").toBe(true);
+  const operation = loadout
+    ? `reconcileSkillLoadout(${JSON.stringify({ loadout, runtime: "codex", cwd: f.project, apply: true })})`
+    : `resolveSkillLoadout(${JSON.stringify({ catalogRoot: f.catalog, projectSkills: ["known", "committed-name"] })})`;
+  writeFileSync(worker, `import { reconcileSkillLoadout, resolveSkillLoadout } from ${JSON.stringify(pathToFileURL(catalogModule).href)};
+console.log(JSON.stringify(${operation}));
+`);
+  const env: NodeJS.ProcessEnv = {
+    PATH: bin, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR,
+    XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, XDG_STATE_HOME: process.env.XDG_STATE_HOME,
+    XDG_DATA_HOME: process.env.XDG_DATA_HOME, XDG_CACHE_HOME: process.env.XDG_CACHE_HOME,
+    GIT_CONFIG_NOSYSTEM: "1", LANG: "C", NO_COLOR: "1",
+  };
+  const child = spawn(process.execPath, [worker], { env, stdio: ["ignore", "pipe", "pipe"] });
+  let stdout = "", stderr = "", supervisorExpired = false, cleanupError: string | null = null;
+  child.stdout.on("data", (bytes: Buffer) => { stdout += bytes; });
+  child.stderr.on("data", (bytes: Buffer) => { stderr += bytes; });
+  let emergency: ReturnType<typeof setTimeout> | undefined;
+  const supervisor = setTimeout(() => {
+    supervisorExpired = true;
+    try {
+      const pending = JSON.parse(readFileSync(pendingPath, "utf8")) as { pid: number; parentPid: number; site: string };
+      if (pending.parentPid !== child.pid || pending.site !== site || !Number.isInteger(pending.pid) || pending.pid <= 1) {
+        throw new Error("owned Git child identity did not match the supervised resolver");
+      }
+      // Only the direct fixture child recorded by our fake Git is signalled; its sync parent reaps it normally.
+      process.kill(pending.pid, "SIGKILL");
+    } catch (error) {
+      cleanupError = String(error);
+    }
+    emergency = setTimeout(() => { child.kill("SIGKILL"); }, 5000);
+  }, 15000);
+  let exit: { code: number | null; signal: NodeJS.Signals | null };
+  try {
+    exit = await new Promise((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", (code, signal) => resolve({ code, signal }));
+    });
+  } finally {
+    clearTimeout(supervisor);
+    if (emergency) clearTimeout(emergency);
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  }
+  const calls = existsSync(callsPath)
+    ? readFileSync(callsPath, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { site: string; pid: number })
+    : [];
+  const childrenGone = calls.every(({ pid }) => {
+    try { process.kill(pid, 0); return false; }
+    catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+  });
+  const result: unknown = stdout.trim() ? JSON.parse(stdout) : null;
+  return { ...exit, stdout, stderr, supervisorExpired, cleanupError, childrenGone, calls, result };
+}
+
+describe.skipIf(process.platform === "win32")("catalog Git read deadlines with owned local processes", () => {
+  it("reads the catalog without refreshing stale Git index metadata", () => {
+    const f = fixture(["known"]);
+    writeSkill(f.catalog, "known");
+    commit(f.root);
+    const index = join(f.root, ".git", "index");
+    const before = readFileSync(index);
+    utimesSync(join(f.catalog, "known", "SKILL.md"), 1, 1);
+
+    expect(resolveSkillLoadout({ catalogRoot: f.catalog })).toMatchObject({ ok: true, loadout: { entries: [{ id: "known" }] } });
+    expect(readFileSync(index).equals(before)).toBe(true);
+  });
+
+  it.each([
+    ["normal", "show"], ["missing", "root"],
+    ...(["root", "status", "head", "show"] as const).map((site) => ["error", site] as const),
+    ...(["root", "status", "head", "show"] as const).map((site) => ["hang", site] as const),
+  ] as ReadonlyArray<readonly [GitFixtureMode, GitRead]>)("%s Git at %s finishes before external cleanup and keeps catalog/target state", async (mode, site) => {
+    const f = fixture([]);
+    writeSkill(f.catalog, "known");
+    writeSkill(f.catalog, "folder-alias", "committed-name");
+    const userFile = join(f.project, "operator-note");
+    writeFileSync(userFile, "keep this exact user content\n", { mode: 0o640 });
+    const revision = commit(f.root);
+    writeSkill(f.catalog, "folder-alias", "working-name", "# uncommitted rename\n");
+    const beforeCatalog = treeBytes(f.catalog), beforeTarget = treeBytes(f.project);
+    const beforeStatus = git(f.root, "status", "--porcelain=v1", "--", "skills");
+    const observed = await catalogWithSupervisedGit(f, mode, site);
+    expect(observed.cleanupError).toBeNull();
+    expect(observed.childrenGone, "the fixture Git children must be reaped before deleting scratch").toBe(true);
+    expect(treeBytes(f.catalog)).toEqual(beforeCatalog);
+    expect(treeBytes(f.project)).toEqual(beforeTarget);
+    expect(git(f.root, "status", "--porcelain=v1", "--", "skills")).toBe(beforeStatus);
+    expect(git(f.root, "rev-parse", "HEAD")).toBe(revision);
+    console.info("ISSUE161_GIT_READ", { mode, site, ...observed });
+    // This is a completion/failure contract, not a wall-clock performance assertion or an option-value check.
+    expect(observed.supervisorExpired, "catalog Git must end on its own deadline, before the outside supervisor cleans it up").toBe(false);
+    expect(observed).toMatchObject({ code: 0, signal: null });
+    expect(observed.stderr).toBe(mode === "error" && site !== "show" ? `fixture git refused ${site}\n` : "");
+    if (mode !== "missing") expect(observed.calls.some((call) => call.site === site)).toBe(true);
+    if (mode === "normal") {
+      expect(observed.result).toMatchObject({ ok: true, loadout: { catalogRevision: revision,
+        entries: [{ id: "known" }], skipped: [expect.objectContaining({ id: "committed-name", selectedBy: ["project"] })] } });
+    } else if (site === "show") {
+      // An unreadable committed name stays unknown, rather than pretending the selected old name is clean.
+      expect(observed.result).toMatchObject({ ok: false, errors: [{ code: "selected_skill_missing" }] });
+    } else {
+      expect(observed.result).toMatchObject({ ok: false, errors: [{ code: "catalog_unavailable" }] });
+      if (site === "root") expect(observed.result).toMatchObject({ errors: [expect.objectContaining({ message: expect.stringContaining("not inside a readable Git repository") })] });
+      if (mode === "error" && site !== "root") expect(observed.result).toMatchObject({ errors: [expect.objectContaining({ message: expect.stringContaining(`fixture git refused ${site}`) })] });
+    }
+  }, 30000);
+});
+
+describe.skipIf(process.platform === "win32")("skill projection Git deadlines", () => {
+  it.each(["projection-root", "check-ignore", "ls-files"] as const)("returns a failed projection without changing the checkout when %s ignores SIGTERM", async (site) => {
+    const f = fixture([]);
+    writeSkill(f.catalog, "known");
+    writeFileSync(join(f.project, "operator-note"), "keep this exact user content\n", { mode: 0o640 });
+    commit(f.root);
+    const selected = resolveSkillLoadout({ catalogRoot: f.catalog, projectSkills: ["known"] });
+    if (!selected.ok) throw new Error("expected the fixture catalog to resolve");
+    const before = treeBytes(f.project);
+    const observed = await catalogWithSupervisedGit(f, "ignore-term", site, selected.loadout);
+    expect(observed.calls.some((call) => call.site === site)).toBe(true);
+    expect(observed.cleanupError).toBeNull();
+    expect(observed.childrenGone).toBe(true);
+    expect(observed.supervisorExpired, "the projection must return before the outside supervisor cleans up Git").toBe(false);
+    expect(observed).toMatchObject({
+      code: 0,
+      signal: null,
+      result: { ok: false, applied: false, errors: [{ code: "git_exclusion_failed", message: expect.stringContaining("ETIMEDOUT") }] },
+    });
+    expect(treeBytes(f.project)).toEqual(before);
+  }, 30000);
 });
 
 describe("managed skill catalog and composable loadouts", () => {
@@ -417,7 +600,7 @@ describe("managed skill catalog and composable loadouts", () => {
     expect(git(sibling, "status", "--porcelain=v1", "--untracked-files=all")).toBe(visible);
   });
 
-  it("composes both runtime projections in one Git working tree", () => {
+  it.each([["codex", "claude-code"], ["omp-tui", "codex"], ["omp-tui", "claude-code"]] as const)("composes %s then %s in one Git working tree", (first, second) => {
     const f = fixture([]);
     writeSkill(f.catalog, "managed");
     commit(f.root);
@@ -425,16 +608,16 @@ describe("managed skill catalog and composable loadouts", () => {
     expect(selected.ok).toBe(true);
     if (!selected.ok) return;
 
-    expect(reconcileSkillLoadout({ loadout: selected.loadout, runtime: "codex", cwd: f.project, apply: true }))
+    expect(reconcileSkillLoadout({ loadout: selected.loadout, runtime: first, cwd: f.project, apply: true }))
       .toMatchObject({ ok: true, applied: true });
-    expect(reconcileSkillLoadout({ loadout: selected.loadout, runtime: "claude-code", cwd: f.project, apply: true }))
+    expect(reconcileSkillLoadout({ loadout: selected.loadout, runtime: second, cwd: f.project, apply: true }))
       .toMatchObject({ ok: true, applied: true });
-    expect(reconcileSkillLoadout({ loadout: selected.loadout, runtime: "codex", cwd: f.project, apply: true }))
+    expect(reconcileSkillLoadout({ loadout: selected.loadout, runtime: first, cwd: f.project, apply: true }))
       .toMatchObject({ ok: true, applied: false });
 
     const manifestIgnore = readFileSync(join(f.project, ".openrig", "skill-loadouts", ".gitignore"), "utf8");
-    expect(manifestIgnore).toContain("# BEGIN OpenRig managed skill loadout codex");
-    expect(manifestIgnore).toContain("# BEGIN OpenRig managed skill loadout claude-code");
+    expect(manifestIgnore).toContain("# BEGIN OpenRig managed skill loadout " + first);
+    expect(manifestIgnore).toContain("# BEGIN OpenRig managed skill loadout " + second);
     expect(git(f.root, "status", "--porcelain=v1", "--untracked-files=all")).toBe("");
   });
 
@@ -772,6 +955,24 @@ describe("plugin skills in the managed loadout", () => {
     expect(resolvePluginSkills({ pluginId: "core", pluginRoot: plugin, runtime: "codex", pluginType: "codex" }).entries.map((entry) => entry.id))
       .toEqual(["delegating-work", "queue-handoff"]);
     expect(resolvePluginSkills({ pluginId: "core", pluginRoot: plugin, runtime: "claude-code", pluginType: "codex" }).entries).toEqual([]);
+  });
+
+  it.each(["claude-code", "codex"] as const)("loads a CRLF plugin skill with realistic multiline frontmatter for %s", (runtime) => {
+    const f = fixture([]);
+    const plugin = writePlugin(f.root, [".claude-plugin", ".codex-plugin"], ["applying-a-permission-policy"]);
+    const file = join(plugin, "skills", "applying-a-permission-policy", "SKILL.md");
+    const original = readFileSync(new URL("../assets/plugins/openrig-core/skills/applying-a-permission-policy/SKILL.md", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+    const resolve = () => resolvePluginSkills({ pluginId: "core", pluginRoot: plugin, runtime });
+    writeFileSync(file, original, "utf8");
+    expect(resolve().entries.map((entry) => entry.id)).toEqual(["applying-a-permission-policy"]);
+    writeFileSync(file, original.replace(/\n/g, "\r\n"), "utf8");
+    const crlf = resolve();
+    expect(crlf.warnings).toEqual([]);
+    expect(crlf.entries.map((entry) => entry.id)).toEqual(["applying-a-permission-policy"]);
+    const result = reconcileSkillLoadout({ loadout: loadoutOf(crlf.entries, f.root), runtime, cwd: f.project, topologyOwner: "seat-a", apply: true });
+    expect(result).toMatchObject({ ok: true, applied: true });
+    const harness = runtime === "codex" ? ".agents" : ".claude";
+    expect(readFileSync(join(f.project, harness, "skills", "applying-a-permission-policy", "SKILL.md"), "utf8")).toBe(original.replace(/\n/g, "\r\n"));
   });
 
   it("skips a plugin skill it cannot copy exactly and says why", () => {

@@ -1,11 +1,24 @@
+import { isEscalationTargetRef } from "./escalation-target-ref.js";
+import { validateClaudePermissionRules } from "./claude-permission-rules.js";
+import { validateClaudeAutoMode } from "./claude-auto-mode.js";
+import { validateClaudeMcp, type ClaudeMcp } from "./claude-mcp.js";
+import { isLaunchWrapperRuntime, parseStoredLaunchWrapper, validateLaunchWrapper } from "./launch-wrapper.js";
+import { parseStoredProcessLimits, serializeProcessLimits, validateProcessLimits, type ProcessLimits } from "./process-limits.js";
+import { storedStatuslineThrottle, validateStatuslineThrottle } from "./claude-statusline-throttle.js";
+import { parseStoredPoolBlock, storedPoolText, type SeatPoolNodeBlock, type StoredSeatPool } from "./seat-pool-spec.js";
+import { validateCodexMemberPermissions } from "./codex-member-permissions.js";
 import type Database from "better-sqlite3";
 import { resolveActiveOccupantRow } from "./active-occupant.js";
-import { decodeStoredSnapshotData } from "./snapshot-repository.js";
-import { resolve } from "node:path";
+import { completeOccupantResumeIds, decodeStoredSnapshotData } from "./snapshot-repository.js";
+import { posix, resolve } from "node:path";
 import { ulid } from "ulid";
 import { deriveComposeProjectName } from "./compose-project-name.js";
 import type { ClaudeManagedBlockFile } from "./managed-blocks.js";
 import { mergeSeatEnv, parseStoredSeatEnv, type SeatEnv } from "./seat-env.js";
+import { parseStoredRigWatchdogs } from "./rigspec-watchdogs.js";
+import type { RigSpecWatchdog } from "./types.js";
+import { seatAccountHome, RUNTIME_HOME_VAR, withoutIgnoredRuntimeHomes } from "./seat-runtime-home.js";
+import { claudeSeatTokenRefProblem, parseClaudeSeatTokenRef, type ClaudeSeatTokenRef } from "./claude-seat-token.js";
 import type {
   Rig,
   Node,
@@ -18,9 +31,193 @@ import type {
   Snapshot,
   SnapshotData,
   SessionSourceSpec,
+  NodeLaunchRecipe,
+  SeatSliceMode,
   StartupBlock,
   StartupFile,
 } from "./types.js";
+
+function isValidStoredRecipeLaunchWrapper(value: unknown, runtime: unknown): boolean {
+  if (!isLaunchWrapperRuntime(runtime)) return false;
+  try {
+    validateLaunchWrapper(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isStringRecord(value: unknown): value is Record<string, string> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    && Object.values(value).every((entry) => typeof entry === "string");
+}
+
+function isStoredSessionSource(value: unknown): boolean {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const source = value as Record<string, unknown>;
+  const ref = source.ref;
+  if (ref === null || typeof ref !== "object" || Array.isArray(ref)) return false;
+  const refRecord = ref as Record<string, unknown>;
+  if (source.mode === "fork") {
+    return ["native_id", "artifact_path", "name", "last"].includes(String(refRecord.kind))
+      && (refRecord.value === undefined || typeof refRecord.value === "string");
+  }
+  if (source.mode === "rebuild") {
+    return refRecord.kind === "artifact_set"
+      && Array.isArray(refRecord.value)
+      && refRecord.value.length > 0
+      && refRecord.value.every((entry) => typeof entry === "string" && entry.trim().length > 0);
+  }
+  if (source.mode === "agent_image") {
+    return refRecord.kind === "image_name"
+      && typeof refRecord.value === "string"
+      && refRecord.value.trim().length > 0
+      && (refRecord.version === undefined || typeof refRecord.version === "string");
+  }
+  return false;
+}
+
+function isStoredStartupBlock(value: unknown): boolean {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const startup = value as Record<string, unknown>;
+  if (!Array.isArray(startup.files) || !Array.isArray(startup.actions)) return false;
+  const fileHints = ["auto", "guidance_merge", "skill_install", "send_text"];
+  const phases = ["fresh_start", "restore"];
+  const actionTypes = ["slash_command", "send_text", "startup_proof"];
+  const actionPhases = ["after_files", "after_ready"];
+  return startup.files.every((file) => {
+    if (file === null || typeof file !== "object" || Array.isArray(file)) return false;
+    const entry = file as Record<string, unknown>;
+    return typeof entry.path === "string"
+      && fileHints.includes(String(entry.deliveryHint))
+      && typeof entry.required === "boolean"
+      && Array.isArray(entry.appliesOn)
+      && entry.appliesOn.every((phase) => typeof phase === "string" && phases.includes(phase))
+      && (entry.orientation === undefined || entry.orientation === "role")
+      && (entry.kind === undefined || entry.kind === "file");
+  }) && startup.actions.every((action) => {
+    if (action === null || typeof action !== "object" || Array.isArray(action)) return false;
+    const entry = action as Record<string, unknown>;
+    return actionTypes.includes(String(entry.type))
+      && typeof entry.value === "string"
+      && actionPhases.includes(String(entry.phase))
+      && Array.isArray(entry.appliesOn)
+      && entry.appliesOn.every((phase) => typeof phase === "string" && phases.includes(phase))
+      && typeof entry.idempotent === "boolean"
+      && (entry.builtin === undefined || entry.builtin === "session_identity");
+  });
+}
+
+function isStoredContinuityPolicy(value: unknown): boolean {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const policy = value as Record<string, unknown>;
+  if (typeof policy.enabled !== "boolean") return false;
+  if (policy.syncTriggers !== undefined
+    && (!Array.isArray(policy.syncTriggers) || !policy.syncTriggers.every((entry) => typeof entry === "string"))) return false;
+  for (const field of ["artifacts", "restoreProtocol"] as const) {
+    const nested = policy[field];
+    if (nested !== undefined) {
+      if (nested === null || typeof nested !== "object" || Array.isArray(nested)) return false;
+      if (!Object.values(nested as Record<string, unknown>).every((entry) => typeof entry === "boolean")) return false;
+    }
+  }
+  return true;
+}
+
+function isStoredWorkspace(value: unknown): boolean {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const workspace = value as Record<string, unknown>;
+  if (typeof workspace.workspaceRoot !== "string" || !Array.isArray(workspace.repos)) return false;
+  if (workspace.defaultRepo !== undefined && typeof workspace.defaultRepo !== "string") return false;
+  if (workspace.knowledgeRoot !== undefined && typeof workspace.knowledgeRoot !== "string") return false;
+  return workspace.repos.every((repo) => {
+    if (repo === null || typeof repo !== "object" || Array.isArray(repo)) return false;
+    const entry = repo as Record<string, unknown>;
+    return typeof entry.name === "string" && typeof entry.path === "string" && typeof entry.kind === "string";
+  });
+}
+
+function isStoredServices(value: unknown): boolean {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const services = value as Record<string, unknown>;
+  if (services.kind !== "compose" || typeof services.composeFile !== "string") return false;
+  if (services.projectName !== undefined && typeof services.projectName !== "string") return false;
+  if (services.profiles !== undefined
+    && (!Array.isArray(services.profiles) || !services.profiles.every((entry) => typeof entry === "string"))) return false;
+  if (services.downPolicy !== undefined
+    && !["leave_running", "down", "down_and_volumes"].includes(String(services.downPolicy))) return false;
+  if (services.waitFor !== undefined && !Array.isArray(services.waitFor)) return false;
+  if (services.surfaces !== undefined
+    && (services.surfaces === null || typeof services.surfaces !== "object" || Array.isArray(services.surfaces))) return false;
+  if (services.checkpoints !== undefined && !Array.isArray(services.checkpoints)) return false;
+  return true;
+}
+
+function isStoredRigSpec(value: unknown): value is NodeLaunchRecipe["rigSpec"] {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const spec = value as Record<string, unknown>;
+  if (typeof spec.version !== "string" || typeof spec.name !== "string" || !Array.isArray(spec.pods)) return false;
+  if (spec.cultureFile !== undefined && typeof spec.cultureFile !== "string") return false;
+  if (spec.nonInterruptive !== undefined && typeof spec.nonInterruptive !== "boolean") return false;
+  if (spec.seatSlice !== undefined && spec.seatSlice !== "rig") return false;
+  if (spec.defaultOnboardingPack !== undefined && typeof spec.defaultOnboardingPack !== "boolean") return false;
+  if (spec.permissionPolicy !== undefined && typeof spec.permissionPolicy !== "string") return false;
+  if (spec.env !== undefined && !isStringRecord(spec.env)) return false;
+  if (spec.managedBlocks !== undefined) {
+    if (spec.managedBlocks === null || typeof spec.managedBlocks !== "object" || Array.isArray(spec.managedBlocks)) return false;
+    const managedBlocks = spec.managedBlocks as Record<string, unknown>;
+    if (managedBlocks["claude-code"] !== undefined
+      && !["CLAUDE.md", "CLAUDE.local.md"].includes(String(managedBlocks["claude-code"]))) return false;
+  }
+  if (spec.startup !== undefined && !isStoredStartupBlock(spec.startup)) return false;
+  if (spec.services !== undefined && !isStoredServices(spec.services)) return false;
+  if (spec.workspace !== undefined && !isStoredWorkspace(spec.workspace)) return false;
+  // A seat's recipe holds the seat's own member; another pod may be declared with none (the rig spec allows `members: []`).
+  if (!spec.pods.some((pod) => Array.isArray((pod as { members?: unknown } | null)?.members) && (pod as { members: unknown[] }).members.length > 0)) {
+    return false;
+  }
+  return spec.pods.every((pod) => {
+    if (pod === null || typeof pod !== "object" || Array.isArray(pod)) return false;
+    const candidate = pod as Record<string, unknown>;
+    if (typeof candidate.id !== "string" || typeof candidate.label !== "string" || !Array.isArray(candidate.members)) return false;
+    if (candidate.continuityPolicy !== undefined && !isStoredContinuityPolicy(candidate.continuityPolicy)) return false;
+    if (candidate.startup !== undefined && !isStoredStartupBlock(candidate.startup)) return false;
+    return candidate.members.every((member) => {
+      if (member === null || typeof member !== "object" || Array.isArray(member)) return false;
+      const entry = member as Record<string, unknown>;
+      return typeof entry.id === "string"
+        && typeof entry.agentRef === "string"
+        && typeof entry.profile === "string"
+        && typeof entry.runtime === "string"
+        && typeof entry.cwd === "string"
+        && (entry.label === undefined || typeof entry.label === "string")
+        && (entry.codexConfigProfile === undefined || typeof entry.codexConfigProfile === "string")
+        && (entry.model === undefined || typeof entry.model === "string")
+        && (entry.effort === undefined || typeof entry.effort === "string")
+        && (entry.role === undefined || typeof entry.role === "string")
+        && (entry.advisor === undefined || typeof entry.advisor === "string")
+        && (entry.claudeMcp === undefined || (entry.runtime === "claude-code" && entry.claudeMcp === "none"))
+        && (entry.launchWrapper === undefined || isValidStoredRecipeLaunchWrapper(entry.launchWrapper, entry.runtime))
+        && (entry.agentFile === undefined || typeof entry.agentFile === "string")
+        && (entry.appendSystemPromptFile === undefined || typeof entry.appendSystemPromptFile === "string")
+        && (entry.pluginDirs === undefined
+          || (Array.isArray(entry.pluginDirs) && entry.pluginDirs.every((dir) => typeof dir === "string")))
+        && (entry.pluginChannels === undefined
+          || (Array.isArray(entry.pluginChannels) && entry.pluginChannels.every((channel) => typeof channel === "string")))
+        && (entry.permissionPolicy === undefined || typeof entry.permissionPolicy === "string")
+        && (entry.env === undefined || isStringRecord(entry.env))
+        && (entry.restorePolicy === undefined || typeof entry.restorePolicy === "string")
+        && (entry.keepAlive === undefined || typeof entry.keepAlive === "boolean")
+        && (entry.compactionStrategy === undefined || typeof entry.compactionStrategy === "string")
+        && (entry.mechanic === undefined || typeof entry.mechanic === "string")
+        && (entry.startup === undefined || isStoredStartupBlock(entry.startup))
+        && (entry.sessionSource === undefined || isStoredSessionSource(entry.sessionSource))
+        && (entry.starterRef === undefined
+          || (entry.starterRef !== null && typeof entry.starterRef === "object" && !Array.isArray(entry.starterRef)
+            && typeof (entry.starterRef as Record<string, unknown>).name === "string"));
+    });
+  });
+}
 
 /** A rig's own startup layers: its `culture_file` and rig `startup` block as declared, and the absolute root they resolve against.
  *  `podStartupFiles` holds each pod's declared startup files by pod id, resolved against the same root; a seat added to an
@@ -29,7 +226,12 @@ export interface RigStartupLayers {
   root: string;
   cultureFile?: string;
   startup?: StartupBlock;
+  defaultOnboardingPack?: boolean;
   podStartupFiles?: Record<string, StartupFile[]>;
+  /** Export-only authored actions, never inherited by seats added later. */
+  podStartupActions?: Record<string, StartupBlock["actions"]>;
+  /** Validated declarations for seats created without a first launch. One source per materialization. */
+  materializedSources?: Array<{ root: string; spec: import("./types.js").RigSpec; nodeIds: string[]; cwdOverride?: string }>;
 }
 
 /**
@@ -44,13 +246,16 @@ interface SnapshotRow { id: string; rig_id: string; kind: string; status: string
 /** Shared row → usable-Snapshot mapping (single source of truth for the parse +
  *  the ≥1-resume-token usability rule), used by both the single-rig and the
  *  FS-1 W1.2 all-rigs batched reads so their semantics are byte-identical. */
-function snapshotFromRowIfUsable(row: SnapshotRow): Snapshot | null {
+function snapshotFromRowIfUsable(db: Database.Database, row: SnapshotRow): Snapshot | null {
   let data: SnapshotData;
   try {
     data = decodeStoredSnapshotData(row.data);
   } catch {
     return null;
   }
+  // The same completion a restore's reads apply (#4467): an occupant whose native id was recorded after the snapshot
+  // reads recoverable, as `rig launch` will resume it.
+  completeOccupantResumeIds(db, data);
 
   // OPR.0.5.7.1 — usability is OCCUPANT truth, not any-historical-row truth:
   // a snapshot is usable iff at least one node RESOLVES to an active occupant
@@ -82,7 +287,7 @@ export function findLatestUsableSnapshot(db: Database.Database, rigId: string): 
     "SELECT * FROM snapshots WHERE rig_id = ? ORDER BY created_at DESC, id DESC LIMIT 1"
   ).get(rigId) as SnapshotRow | undefined;
   if (!row) return null;
-  return snapshotFromRowIfUsable(row);
+  return snapshotFromRowIfUsable(db, row);
 }
 
 /**
@@ -103,7 +308,7 @@ export function findLatestUsableSnapshotsForAllRigs(db: Database.Database): Map<
   `).all() as SnapshotRow[];
   const out = new Map<string, Snapshot>();
   for (const row of rows) {
-    const snap = snapshotFromRowIfUsable(row);
+    const snap = snapshotFromRowIfUsable(db, row);
     if (snap) out.set(row.rig_id, snap);
   }
   return out;
@@ -141,6 +346,26 @@ interface NodeOptions {
   codexConfigProfile?: string;
   /** OPR.0.4.8.3 Seam B: per-seat permission_policy REF (builtin:<name> or spec-relative path). */
   permissionPolicy?: string;
+  claudePermissions?: import("./claude-permission-rules.js").ClaudePermissionRules;
+  claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoMode;
+  /** A seat a rig spec materializes (migration 214): with no explicit choice or policy, its Claude launches without a
+   *  permission flag. Direct callers that leave it out create a seat that keeps the acceptEdits floor. */
+  nativePermissionDefault?: boolean;
+  /** A Claude seat's own subscription token file, by reference (spec `claude_token`). */
+  claudeTokenRef?: ClaudeSeatTokenRef;
+  claudeMcp?: ClaudeMcp;
+  launchWrapper?: readonly string[] | null;
+  /** The seat's own process limits (spec `process_limits`); null/absent = none. */
+  processLimits?: ProcessLimits | null;
+  /** #2940: the seat's resolved keep_alive; absent = off. */
+  keepAlive?: boolean;
+  /** #3416 (3): a Claude seat's status line throttle in seconds (spec `statusline_throttle`); null/absent = none. */
+  statuslineThrottle?: number | null;
+  /** #3871: a Claude seat's Remote Control at startup (spec `claude_remote_control`); null/absent = not set. */
+  claudeRemoteControl?: boolean | null;
+  /** #3395: the seat pool block this node is the model of (spec `pool`); null/absent = none. */
+  pool?: SeatPoolNodeBlock | null;
+  codexPermissions?: import("./codex-member-permissions.js").CodexMemberPermissions;
   /** The member's declared launch environment (spec `env:`); not merged with the rig's. */
   env?: SeatEnv;
   cwd?: string;
@@ -160,6 +385,10 @@ interface NodeOptions {
   fallback?: import("./types.js").FallbackSpec;
   /** RIG-186: seat's declared context lifecycle; stored in nodes.context_lifecycle. */
   contextLifecycle?: "elephant" | "goldfish";
+  /** What the agent is for (the resolved spec's summary, else its profile's), kept with the resolved spec above. */
+  agentSummary?: string | null;
+  /** Validated pod-aware source used to rebuild a fresh launch after restart. */
+  launchRecipe?: NodeLaunchRecipe;
 }
 
 export class RigRepository {
@@ -168,6 +397,13 @@ export class RigRepository {
    *  protection arms in the same act that creates the rig. Wired at startup;
    *  optional so repo construction stays dependency-free. */
   onRigCreated?: (rig: Rig) => void;
+  /** #3634 — the same act for archive, unarchive and delete: fired after the row changed, so a daemon-owned
+   *  per-name job follows the rig on every path (routes, instantiator, teardown, lifecycle). */
+  onRigArchived?: (rig: { id: string; name: string }) => void;
+  onRigUnarchived?: (rig: { id: string; name: string }) => void;
+  onRigDeleted?: (rig: { id: string; name: string }) => void;
+  /** #4398: runs in the node delete's transaction, so a hook that throws keeps the node. */
+  onNodeDeleted?: (node: { rigId: string; rigName: string; logicalId: string }) => void;
   constructor(db: Database.Database) {
     this.db = db;
   }
@@ -186,6 +422,28 @@ export class RigRepository {
     );
     this.onRigCreated?.(rig);
     return rig;
+  }
+
+  /** Original built-in kernel template from the rig's latest rig-spec bootstrap, including partial launches.
+   *  Match the verified specs root supplied by daemon startup, not an arbitrary matching path suffix.
+   *  A custom spec or absent history is unknown; do not infer a selection from today's runtime mix. */
+  getKernelVariantFromBootstrap(rigId: string, builtInSpecsDir: string): string | null {
+    const sourceRef = this.getRigSpecBootstrapSource(rigId);
+    if (!sourceRef) return null;
+    const source = posix.normalize(sourceRef.replace(/\\/g, "/"));
+    const root = posix.normalize(builtInSpecsDir.replace(/\\/g, "/"));
+    if (!posix.isAbsolute(root) && !/^[A-Za-z]:\//.test(root)) return null;
+    const directory = root.replace(/\/+$/, "") + "/rigs/launch/kernel/";
+    if (!source.startsWith(directory)) return null;
+    const variant = source.slice(directory.length);
+    return /^rig(?:-claude-only|-codex-only)?\.yaml$/.test(variant) ? variant : null;
+  }
+
+  getRigSpecBootstrapSource(rigId: string): string | null {
+    const row = this.db.prepare(
+      "SELECT source_ref FROM bootstrap_runs WHERE rig_id = ? AND source_kind = 'rig_spec' ORDER BY created_at DESC, rowid DESC LIMIT 1"
+    ).get(rigId) as { source_ref: string } | undefined;
+    return row?.source_ref ?? null;
   }
 
   /** Canonical bundle materialization folder, independent of seats' working directories. */
@@ -236,7 +494,49 @@ export class RigRepository {
     return row?.non_interruptive === 1;
   }
 
+  /** #80: persist the rig's seat grouping (spec `seat_slice`), or null for none. A grouping is never silently dropped:
+   *  without the column it needs a migration. */
+  setRigSeatSlice(rigId: string, mode: SeatSliceMode | null): void {
+    if (!this.hasRigColumn("seat_slice")) {
+      if (mode !== null) throw new Error("Cannot persist seat_slice: database migration is required");
+      return;
+    }
+    this.db.prepare("UPDATE rigs SET seat_slice = ?, updated_at = ? WHERE id = ?").run(mode, new Date().toISOString(), rigId);
+  }
+
+  getRigSeatSlice(rigId: string): SeatSliceMode | null {
+    if (!this.hasRigColumn("seat_slice")) return null;
+    const row = this.db.prepare("SELECT seat_slice FROM rigs WHERE id = ?").get(rigId) as { seat_slice: string | null } | undefined;
+    return row?.seat_slice === "rig" ? "rig" : null;
+  }
+
+  /** #80: the name of the rig whose slice a seat's new scopes go beneath, read at each launch; undefined when the seat's
+   *  rig doesn't group its seats (or the seat is unknown). */
+  getNodeSeatSliceRig(nodeId: string): string | undefined {
+    if (!this.hasRigColumn("seat_slice")) return undefined;
+    const row = this.db.prepare("SELECT r.name AS name, r.seat_slice AS seat_slice FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.id = ?")
+      .get(nodeId) as { name: string; seat_slice: string | null } | undefined;
+    return row?.seat_slice === "rig" ? row.name : undefined;
+  }
+
   /** Persist the rig-level `env:` block from the spec, or null to clear. */
+  /** #4398: the rig's applied `watchdogs:` list; an empty list or null clears it. */
+  setRigWatchdogs(rigId: string, watchdogs: readonly RigSpecWatchdog[] | null): void {
+    if (!this.hasRigColumn("watchdogs_json")) {
+      if (watchdogs && watchdogs.length > 0) throw new Error("Cannot persist watchdogs: database migration is required");
+      return;
+    }
+    this.db.prepare("UPDATE rigs SET watchdogs_json = ?, updated_at = ? WHERE id = ?")
+      .run(watchdogs && watchdogs.length > 0 ? JSON.stringify(watchdogs) : null, new Date().toISOString(), rigId);
+  }
+
+  /** #4398: the rig's applied `watchdogs:` list (empty when none), or the reason the stored list can't be read. */
+  getRigWatchdogs(rigId: string): { list: RigSpecWatchdog[] } | { error: string } {
+    if (!this.hasRigColumn("watchdogs_json")) return { list: [] };
+    const row = this.db.prepare("SELECT watchdogs_json FROM rigs WHERE id = ?").get(rigId) as { watchdogs_json: string | null } | undefined;
+    return parseStoredRigWatchdogs(row?.watchdogs_json);
+  }
+
   setRigEnv(rigId: string, env: SeatEnv | null): void {
     if (!this.hasRigColumn("env_json")) return;
     this.db.prepare("UPDATE rigs SET env_json = ?, updated_at = ? WHERE id = ?")
@@ -251,13 +551,20 @@ export class RigRepository {
   }
 
   /** What a seat's process gets: its rig's `env:` with the member's own `env:` over it. A launch,
-   *  a restore and a handover successor all read this, so they cannot disagree. */
-  getEffectiveSeatEnv(nodeId: string): SeatEnv {
+   *  a restore and a handover successor all read this, so they cannot disagree. A CLAUDE_CONFIG_DIR or
+   *  CODEX_HOME that isn't an absolute path is left out: OpenRig reports it as ignored (seat-runtime-home.ts),
+   *  so the runtime resolves as if the seat declared none. */
+  getEffectiveSeatEnv(nodeId: string, ignoreAccountHome = false): SeatEnv {
     if (!this.hasNodeColumn("env_json")) return {};
     const row = this.db.prepare("SELECT rig_id, env_json FROM nodes WHERE id = ?")
       .get(nodeId) as { rig_id: string; env_json: string | null } | undefined;
     if (!row) return {};
-    return mergeSeatEnv(this.getRigEnv(row.rig_id), parseStoredSeatEnv(row.env_json));
+    const env = withoutIgnoredRuntimeHomes(mergeSeatEnv(this.getRigEnv(row.rig_id), parseStoredSeatEnv(row.env_json)));
+    for (const runtime of ignoreAccountHome ? [] : ["codex", "claude-code", "pi"] as const) {
+      const accountHome = seatAccountHome(this.db, nodeId, runtime);
+      if (accountHome) env[RUNTIME_HOME_VAR[runtime]] = accountHome;
+    }
+    return env;
   }
 
   /** OPR.0.4.8.3 Seam B — persist a rig's attached permission_policy REF (builtin:<name> or a
@@ -284,8 +591,8 @@ export class RigRepository {
       .run(file ?? null, new Date().toISOString(), rigId);
   }
 
-  /** The rig's `culture_file` and rig `startup` block as its spec declared them, and the absolute root their paths
-   *  resolve against (migration 121). A seat added to the rig later reads them back. Null when neither was declared. */
+  /** The rig's authored startup layers and the absolute root their paths resolve against (migration 121).
+   *  A seat added to the rig later reads them back. */
   setRigStartupLayers(rigId: string, layers: RigStartupLayers | null): void {
     if (!this.hasRigColumn("startup_layers_json")) return;
     this.db.prepare("UPDATE rigs SET startup_layers_json = ?, updated_at = ? WHERE id = ?")
@@ -431,6 +738,62 @@ export class RigRepository {
   }
 
   addNode(rigId: string, logicalId: string, opts?: NodeOptions): Node {
+    if (opts?.claudeMcp !== undefined) {
+      if (opts.runtime !== "claude-code") throw new Error("claude_mcp requires a claude-code seat");
+      validateClaudeMcp(opts.claudeMcp);
+      if (!this.db.inTransaction) return this.db.transaction(() => this.addNode(rigId, logicalId, opts))();
+    }
+    if (opts?.launchWrapper !== undefined && opts.launchWrapper !== null) {
+      if (!isLaunchWrapperRuntime(opts.runtime)) throw new Error("launch_wrapper requires a pi, codex, claude-code or supported community-harness seat");
+      validateLaunchWrapper(opts.launchWrapper);
+      if (!this.db.inTransaction) return this.db.transaction(() => this.addNode(rigId, logicalId, opts))();
+    }
+    if (opts?.processLimits) {
+      validateProcessLimits({ tasks_max: opts.processLimits.tasksMax, memory_max: opts.processLimits.memoryMax });
+      // Written atomically with creation: a seat never exists without the limit it was created with.
+      if (!this.db.inTransaction) return this.db.transaction(() => this.addNode(rigId, logicalId, opts))();
+    }
+    // #2940: likewise, a seat never exists without the keep_alive it was declared with.
+    if (opts?.keepAlive && !this.db.inTransaction) return this.db.transaction(() => this.addNode(rigId, logicalId, opts))();
+    if (opts?.statuslineThrottle) {
+      validateStatuslineThrottle(opts.statuslineThrottle, "statusline_throttle");
+      // As with process limits: a seat never exists without the throttle it was created with.
+      if (!this.db.inTransaction) return this.db.transaction(() => this.addNode(rigId, logicalId, opts))();
+    }
+    if (opts?.claudeRemoteControl != null) {
+      if (opts.runtime !== "claude-code") throw new Error("claude_remote_control requires a claude-code seat");
+      // As with the throttle: a seat never exists without the Remote Control choice it was created with.
+      if (!this.db.inTransaction) return this.db.transaction(() => this.addNode(rigId, logicalId, opts))();
+    }
+    if (opts?.pool) {
+      storedPoolText(opts.pool);
+      // As with process limits: a model seat never exists without the pool block it was created with.
+      if (!this.db.inTransaction) return this.db.transaction(() => this.addNode(rigId, logicalId, opts))();
+    }
+    if (opts?.claudePermissions !== undefined) {
+      if (opts.runtime !== "claude-code") throw new Error("claude_permissions requires a claude-code seat");
+      validateClaudePermissionRules(opts.claudePermissions);
+      // Required rule persistence is atomic with creation, including direct repository callers.
+      if (!this.db.inTransaction) return this.db.transaction(() => this.addNode(rigId, logicalId, opts))();
+    }
+    if (opts?.claudeAutoMode !== undefined) {
+      if (opts.runtime !== "claude-code") throw new Error("claude_auto_mode requires a claude-code seat");
+      validateClaudeAutoMode(opts.claudeAutoMode);
+      if (!this.db.inTransaction) return this.db.transaction(() => this.addNode(rigId, logicalId, opts))();
+    }
+    if (opts?.codexPermissions !== undefined) {
+      if (opts.runtime !== "codex") throw new Error("codex_permissions requires a codex seat");
+      validateCodexMemberPermissions(opts.codexPermissions);
+      // The envelope is written atomically with creation, including direct repository callers.
+      if (!this.db.inTransaction) return this.db.transaction(() => this.addNode(rigId, logicalId, opts))();
+    }
+    if (opts?.claudeTokenRef !== undefined) {
+      if (opts.runtime !== "claude-code") throw new Error("claude_token requires a claude-code seat");
+      const problem = claudeSeatTokenRefProblem(opts.claudeTokenRef);
+      if (problem) throw new Error(`claude_token: ${problem}`);
+      // The reference is written atomically with creation, including direct repository callers.
+      if (!this.db.inTransaction) return this.db.transaction(() => this.addNode(rigId, logicalId, opts))();
+    }
     // Same-rig guard for podId
     if (opts?.podId) {
       const pod = this.db.prepare("SELECT rig_id FROM pods WHERE id = ?").get(opts.podId) as { rig_id: string } | undefined;
@@ -527,6 +890,30 @@ export class RigRepository {
         );
     }
 
+    if (opts?.claudeTokenRef !== undefined && !this.setNodeClaudeTokenRef(id, opts.claudeTokenRef)) {
+      throw new Error("claude_token needs the current database schema; the seat wasn't created");
+    }
+
+    if (opts?.nativePermissionDefault && this.hasNodeColumn("native_permission_default")) {
+      this.db.prepare("UPDATE nodes SET native_permission_default = 1 WHERE id = ?").run(id);
+    }
+    if (opts?.claudePermissions !== undefined) {
+      if (opts.runtime !== "claude-code") throw new Error("claude_permissions requires a claude-code seat");
+      this.db.prepare("UPDATE nodes SET claude_permissions_json = ? WHERE id = ?")
+        .run(JSON.stringify(validateClaudePermissionRules(opts.claudePermissions)), id);
+    }
+    if (opts?.claudeAutoMode !== undefined) {
+      if (opts.runtime !== "claude-code") throw new Error("claude_auto_mode requires a claude-code seat");
+      this.db.prepare("UPDATE nodes SET claude_auto_mode_json = ? WHERE id = ?")
+        .run(JSON.stringify(validateClaudeAutoMode(opts.claudeAutoMode)), id);
+    }
+
+    if (opts?.codexPermissions !== undefined) {
+      if (opts.runtime !== "codex") throw new Error("codex_permissions requires a codex seat");
+      this.db.prepare("UPDATE nodes SET codex_permissions_json = ? WHERE id = ?")
+        .run(JSON.stringify(validateCodexMemberPermissions(opts.codexPermissions)), id);
+    }
+
     if (opts?.sessionSource && this.hasNodeColumn("session_source_json")) {
       this.db.prepare("UPDATE nodes SET session_source_json = ? WHERE id = ?")
         .run(JSON.stringify(opts.sessionSource), id);
@@ -541,6 +928,16 @@ export class RigRepository {
         .run(opts.contextLifecycle, id);
     }
     if (opts?.advisor) this.setNodeAdvisor(id, opts.advisor);
+    if (opts?.claudeMcp !== undefined) this.setNodeClaudeMcp(id, opts.claudeMcp);
+    if (opts?.launchWrapper !== undefined && opts.launchWrapper !== null && opts.launchWrapper.length > 0) {
+      this.setNodeLaunchWrapper(id, opts.launchWrapper);
+    }
+    if (opts?.processLimits) this.setNodeProcessLimits(id, opts.processLimits);
+    if (opts?.keepAlive) this.setNodeKeepAlive(id, true);
+    if (opts?.statuslineThrottle) this.setNodeStatuslineThrottle(id, opts.statuslineThrottle);
+    if (opts?.claudeRemoteControl != null) this.setNodeClaudeRemoteControl(id, opts.claudeRemoteControl);
+    if (opts?.agentSummary) this.setNodeAgentSummary(id, opts.agentSummary);
+    if (opts?.pool) this.setNodePool(id, opts.pool);
 
     if (opts?.env && this.hasNodeColumn("env_json")) {
       this.db.prepare("UPDATE nodes SET env_json = ? WHERE id = ?")
@@ -555,11 +952,64 @@ export class RigRepository {
           opts.fallback.swapBack,
           id,
         );
+    if (opts?.launchRecipe && this.hasNodeColumn("launch_recipe_json")) {
+      this.db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?")
+        .run(JSON.stringify(opts.launchRecipe), id);
     }
 
     return this.rowToNode(
       this.db.prepare("SELECT * FROM nodes WHERE id = ?").get(id) as NodeRow
     );
+  }
+
+  /** #2940: keep the seat's launch recipe current with the keep_alive its member declares in the spec applied now
+   *  (undefined: it declares none). The recipe is written when the seat is created, while each applied spec rewrites the
+   *  resolved value; an export reads the member's own declaration from the recipe, so without this a later
+   *  `keep_alive: false` would be exported as nothing and come back on from the agent spec. */
+  setNodeAuthoredKeepAlive(nodeId: string, logicalId: string, keepAlive: boolean | undefined): void {
+    const recipe = this.getNodeLaunchRecipe(nodeId);
+    if (!recipe || !Array.isArray(recipe.rigSpec.pods)) return;
+    const [podId, memberId] = logicalId.split(".");
+    const pods = recipe.rigSpec.pods.filter((pod) => pod && pod.id === podId);
+    const members = pods.length === 1 && Array.isArray(pods[0]!.members) ? pods[0]!.members.filter((member) => member && member.id === memberId) : [];
+    if (members.length !== 1 || members[0]!.keepAlive === keepAlive) return;
+    if (keepAlive === undefined) delete members[0]!.keepAlive;
+    else members[0]!.keepAlive = keepAlive;
+    this.db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify(recipe), nodeId);
+  }
+
+  /** One node, parsed as `getRig` parses it, without reading the rest of its rig. Throws when this node's own stored
+   *  record can't be read, as `getRig` does for it. */
+  getNode(nodeId: string): Node | undefined {
+    const row = this.db.prepare("SELECT * FROM nodes WHERE id = ?").get(nodeId) as NodeRow | undefined;
+    return row ? this.rowToNode(row) : undefined;
+  }
+
+  /** Return the durable source for rebuilding a pod-aware seat, if available. */
+  getNodeLaunchRecipe(nodeId: string): NodeLaunchRecipe | null {
+    if (!this.hasNodeColumn("launch_recipe_json")) return null;
+    const row = this.db.prepare("SELECT launch_recipe_json FROM nodes WHERE id = ?").get(nodeId) as
+      { launch_recipe_json?: string | null } | undefined;
+    if (!row?.launch_recipe_json) return null;
+    try {
+      const recipe = JSON.parse(row.launch_recipe_json) as Partial<NodeLaunchRecipe>;
+      if (recipe.version !== 1 || typeof recipe.rigRoot !== "string" || !recipe.rigSpec) return null;
+      if (!isStoredRigSpec(recipe.rigSpec)) return null;
+      return recipe as NodeLaunchRecipe;
+    } catch {
+      return null;
+    }
+  }
+
+  getNodeInputRoute(nodeId: string): "typed" | "native" {
+    if (!this.hasNodeColumn("input_route")) return "typed";
+    const row = this.db.prepare("SELECT input_route FROM nodes WHERE id=?").get(nodeId) as { input_route: string | null } | undefined;
+    return row?.input_route === "native" ? "native" : "typed";
+  }
+
+  setNodeInputRoute(nodeId: string, route: "typed" | "native"): boolean {
+    if (!["typed", "native"].includes(route)) throw new Error("Invalid input route.");
+    return this.db.prepare("UPDATE nodes SET input_route=? WHERE id=?").run(route, nodeId).changes > 0;
   }
 
   /** S5 (OPR.0.5.4.7) — the first supported nodes.model write (the inventory was insert-only;
@@ -595,6 +1045,21 @@ export class RigRepository {
       .run(choice, nodeId).changes > 0;
   }
 
+  /** Write or clear (null) the registered person who answers this seat's runner permission requests. Returns false when
+   *  the column isn't available or no row matched, so a caller never reports a change from it. */
+  setNodePermissionsTo(nodeId: string, owner: string | null): boolean {
+    if (!this.hasNodeColumn("permissions_to")) return false;
+    return this.db.prepare("UPDATE nodes SET permissions_to = ? WHERE id = ?")
+      .run(owner, nodeId).changes > 0;
+  }
+
+  /** The seat's selected permission answer owner, or null when none is selected or the column isn't available. */
+  getNodePermissionsTo(nodeId: string): string | null {
+    if (!this.hasNodeColumn("permissions_to")) return null;
+    const row = this.db.prepare("SELECT permissions_to FROM nodes WHERE id = ?").get(nodeId) as { permissions_to: string | null } | undefined;
+    return row?.permissions_to ?? null;
+  }
+
   clearNodeEffort(nodeId: string): boolean {
     if (!this.hasNodeColumn("effort")) return false;
     const result = this.db
@@ -603,7 +1068,161 @@ export class RigRepository {
     return result.changes > 0;
   }
 
+  /** A Claude seat's own subscription credential, by reference only; null clears it. */
+  setNodeClaudeTokenRef(nodeId: string, ref: ClaudeSeatTokenRef | null): boolean {
+    if (!this.hasNodeColumn("claude_token_ref")) return false;
+    return this.db.prepare("UPDATE nodes SET claude_token_ref = ? WHERE id = ?")
+      .run(ref ? JSON.stringify({ label: ref.label, tokenFile: ref.tokenFile, ...(ref.kind ? { kind: ref.kind } : {}) }) : null, nodeId).changes > 0;
+  }
+
   /** Persist the resolved Advisor; null removes a previous spec's selection. */
+  setNodeClaudeMcp(nodeId: string, value: ClaudeMcp | null): boolean {
+    if (value !== null) validateClaudeMcp(value);
+    if (!this.hasNodeColumn("claude_mcp")) {
+      if (value !== null) throw new Error("Cannot persist claude_mcp: database migration is required");
+      return false;
+    }
+    return this.db.prepare("UPDATE nodes SET claude_mcp = ? WHERE id = ?").run(value, nodeId).changes > 0;
+  }
+
+  /** Persist or clear (null or []) a seat's launch_wrapper argv prefix. */
+  setNodeLaunchWrapper(nodeId: string, value: readonly string[] | null): boolean {
+    const validated = value === null ? null : validateLaunchWrapper(value);
+    const stored = validated && validated.length > 0 ? JSON.stringify(validated) : null;
+    if (!this.hasNodeColumn("launch_wrapper")) {
+      if (stored !== null) throw new Error("Cannot persist launch_wrapper: database migration is required");
+      return false;
+    }
+    if (value !== null) {
+      const existing = this.db.prepare("SELECT runtime FROM nodes WHERE id = ?").get(nodeId) as { runtime: string | null } | undefined;
+      if (existing && !isLaunchWrapperRuntime(existing.runtime)) {
+        throw new Error("launch_wrapper requires a pi, codex, claude-code or supported community-harness seat");
+      }
+    }
+    return this.db.prepare("UPDATE nodes SET launch_wrapper = ? WHERE id = ?").run(stored, nodeId).changes > 0;
+  }
+
+  /** Persist or clear (null) a seat's process limits (spec `process_limits`, #3253). The terminal reads them as it
+   *  creates the seat's pane, so a re-applied spec must write them before that launch. */
+  setNodeProcessLimits(nodeId: string, value: ProcessLimits | null): boolean {
+    let stored: string | null = null;
+    if (value !== null) {
+      // A value with neither key would store `{}`, which reads back as invalid: null is the only way to clear.
+      const checked = validateProcessLimits({ tasks_max: value.tasksMax, memory_max: value.memoryMax });
+      if (checked.tasksMax === undefined && checked.memoryMax === undefined) {
+        throw new Error("process_limits: tasks_max or memory_max is required (pass null to clear)");
+      }
+      stored = serializeProcessLimits(checked);
+    }
+    if (!this.hasNodeColumn("process_limits")) {
+      if (stored !== null) throw new Error("Cannot persist process_limits: database migration is required");
+      return false;
+    }
+    return this.db.prepare("UPDATE nodes SET process_limits = ? WHERE id = ?").run(stored, nodeId).changes > 0;
+  }
+
+  /** A seat's stored process limits, read at each new launch of its pane; undefined = none. A malformed stored value
+   *  throws: a limit the operator set is never silently dropped. */
+  getNodeProcessLimits(nodeId: string): ProcessLimits | undefined {
+    if (!this.hasNodeColumn("process_limits")) return undefined;
+    const row = this.db.prepare("SELECT process_limits FROM nodes WHERE id = ?").get(nodeId) as
+      { process_limits: string | null } | undefined;
+    return parseStoredProcessLimits(row?.process_limits, `Seat ${nodeId} process_limits`);
+  }
+
+  /** Persist a seat's resolved keep_alive (#2940). Off needs no column: a database without it already treats every seat
+   *  as off; turning it on there throws instead of being dropped. */
+  setNodeKeepAlive(nodeId: string, value: boolean): boolean {
+    if (!this.hasNodeColumn("keep_alive")) {
+      if (value) throw new Error("Cannot persist keep_alive: database migration is required");
+      return false;
+    }
+    return this.db.prepare("UPDATE nodes SET keep_alive = ? WHERE id = ?").run(value ? 1 : 0, nodeId).changes > 0;
+  }
+
+  /** #3416 (3): persist or clear (null) a Claude seat's status line throttle in seconds. Its launches read it. */
+  setNodeStatuslineThrottle(nodeId: string, seconds: number | null): boolean {
+    if (seconds !== null) validateStatuslineThrottle(seconds, "statusline_throttle");
+    if (!this.hasNodeColumn("statusline_throttle_seconds")) {
+      if (seconds !== null) throw new Error("Cannot persist statusline_throttle: database migration is required");
+      return false;
+    }
+    return this.db.prepare("UPDATE nodes SET statusline_throttle_seconds = ? WHERE id = ?").run(seconds, nodeId).changes > 0;
+  }
+
+  /** A seat's status line throttle in seconds, read at each launch; null = none, and a stored value outside the bounds
+   *  reads as none (the launch then collects on every status line run, as without a throttle). */
+  getNodeStatuslineThrottle(nodeId: string): number | null {
+    if (!this.hasNodeColumn("statusline_throttle_seconds")) return null;
+    const row = this.db.prepare("SELECT statusline_throttle_seconds FROM nodes WHERE id = ?").get(nodeId) as
+      { statusline_throttle_seconds: number | null } | undefined;
+    return storedStatuslineThrottle(row?.statusline_throttle_seconds);
+  }
+
+  /** #4273: a seat's own `env:` exactly as stored, read before an edit so nothing in it is dropped: `{}` when it declares
+   *  none (or no longer exists), "unreadable" when the stored value isn't a JSON object of string values, and undefined
+   *  without the column. */
+  readNodeEnv(nodeId: string): SeatEnv | "unreadable" | undefined {
+    if (!this.hasNodeColumn("env_json")) return undefined;
+    const row = this.db.prepare("SELECT env_json FROM nodes WHERE id = ?").get(nodeId) as { env_json: string | null } | undefined;
+    if (!row?.env_json) return {};
+    let value: unknown;
+    try { value = JSON.parse(row.env_json); } catch { return "unreadable"; }
+    if (value === null || typeof value !== "object" || Array.isArray(value)
+      || Object.values(value as Record<string, unknown>).some(entry => typeof entry !== "string")) return "unreadable";
+    return value as SeatEnv;
+  }
+
+  /** #4273: replace a seat's own `env:` (null when it declares none). Its launches, restores and handovers read it. */
+  setNodeEnv(nodeId: string, env: SeatEnv | null): boolean {
+    if (!this.hasNodeColumn("env_json")) return false;
+    return this.db.prepare("UPDATE nodes SET env_json = ? WHERE id = ?").run(env ? JSON.stringify(env) : null, nodeId).changes > 0;
+  }
+
+  /** Set or clear (null) what a seat's agent is for. It follows the resolved spec: written with it at creation and at each
+   *  launch's refresh. A database without the column keeps nothing, and the node reads null. */
+  setNodeAgentSummary(nodeId: string, summary: string | null): boolean {
+    if (!this.hasNodeColumn("agent_summary")) return false;
+    return this.db.prepare("UPDATE nodes SET agent_summary = ? WHERE id = ?").run(summary, nodeId).changes > 0;
+  }
+
+  /** #3871: persist or clear (null) a Claude seat's Remote Control choice. Its launches read it. */
+  setNodeClaudeRemoteControl(nodeId: string, value: boolean | null): boolean {
+    if (!this.hasNodeColumn("claude_remote_control")) {
+      if (value !== null) throw new Error("Cannot persist claude_remote_control: database migration is required");
+      return false;
+    }
+    return this.db.prepare("UPDATE nodes SET claude_remote_control = ? WHERE id = ?")
+      .run(value === null ? null : value ? 1 : 0, nodeId).changes > 0;
+  }
+
+  /** A seat's Remote Control choice, read at each launch and resume; null = not set. */
+  getNodeClaudeRemoteControl(nodeId: string): boolean | null {
+    if (!this.hasNodeColumn("claude_remote_control")) return null;
+    const row = this.db.prepare("SELECT claude_remote_control FROM nodes WHERE id = ?").get(nodeId) as
+      { claude_remote_control: number | null } | undefined;
+    return storedRemoteControl(row?.claude_remote_control);
+  }
+
+  /** #3395: persist or clear (null) the seat pool block of a model seat. A usable block is stored in its spec form;
+   *  one that can't be used is stored as authored, so it holds that pool rather than removing it. */
+  setNodePool(nodeId: string, block: SeatPoolNodeBlock | null): boolean {
+    const stored = block === null ? null : storedPoolText(block);
+    if (!this.hasNodeColumn("pool")) {
+      if (stored !== null) throw new Error("Cannot persist pool: database migration is required");
+      return false;
+    }
+    return this.db.prepare("UPDATE nodes SET pool = ? WHERE id = ?").run(stored, nodeId).changes > 0;
+  }
+
+  /** #3395: a model seat's stored pool block; undefined = none. A block that can't be read comes back as stored, with
+   *  why, and never throws. */
+  getNodePool(nodeId: string): StoredSeatPool | undefined {
+    if (!this.hasNodeColumn("pool")) return undefined;
+    const row = this.db.prepare("SELECT pool FROM nodes WHERE id = ?").get(nodeId) as { pool: string | null } | undefined;
+    return parseStoredPoolBlock(row?.pool);
+  }
+
   setNodeAdvisor(nodeId: string, advisor: string | null): boolean {
     if (!this.hasNodeColumn("advisor")) return false;
     return this.db.prepare("UPDATE nodes SET advisor = ? WHERE id = ?")
@@ -649,11 +1268,14 @@ export class RigRepository {
 
   addEdge(rigId: string, sourceId: string, targetId: string, kind: string): Edge {
     const id = ulid();
-    this.db
-      .prepare(
-        "INSERT INTO edges (id, rig_id, source_id, target_id, kind) VALUES (?, ?, ?, ?, ?)"
-      )
-      .run(id, rigId, sourceId, targetId, kind);
+    const targetRef = kind === "escalates_to" && isEscalationTargetRef(targetId) ? targetId : null;
+    if (targetRef) {
+      this.db.prepare("INSERT INTO edges (id, rig_id, source_id, target_ref, kind) VALUES (?, ?, ?, ?, ?)")
+        .run(id, rigId, sourceId, targetRef, kind);
+    } else {
+      this.db.prepare("INSERT INTO edges (id, rig_id, source_id, target_id, kind) VALUES (?, ?, ?, ?, ?)")
+        .run(id, rigId, sourceId, targetId, kind);
+    }
 
     return this.rowToEdge(
       this.db.prepare("SELECT * FROM edges WHERE id = ?").get(id) as EdgeRow
@@ -738,6 +1360,13 @@ export class RigRepository {
     return rows.map((r) => this.rowToRig(r));
   }
 
+  /** #3634: the names that still have an unarchived row (every name before migration 042). */
+  listUnarchivedRigNames(): string[] {
+    const where = this.hasRigColumn("archived_at") ? " WHERE archived_at IS NULL" : "";
+    const rows = this.db.prepare(`SELECT DISTINCT name FROM rigs${where} ORDER BY name`).all() as Array<{ name: string }>;
+    return rows.map((r) => r.name);
+  }
+
   getRigSummaries(filter?: RigArchiveFilter): Array<{ id: string; name: string; nodeCount: number; latestSnapshotAt: string | null; latestSnapshotId: string | null; hasServices: boolean; archivedAt: string | null }> {
     const cond = archiveWhereClause("r.archived_at", filter);
     const where = cond ? `WHERE ${cond}` : "";
@@ -781,6 +1410,7 @@ export class RigRepository {
     const result = this.db
       .prepare("UPDATE rigs SET archived_at = datetime('now'), updated_at = datetime('now') WHERE id = ? AND archived_at IS NULL")
       .run(rigId);
+    if (result.changes > 0) this.fireRigHook(this.onRigArchived, rigId);
     return result.changes > 0;
   }
 
@@ -789,15 +1419,33 @@ export class RigRepository {
     const result = this.db
       .prepare("UPDATE rigs SET archived_at = NULL, updated_at = datetime('now') WHERE id = ? AND archived_at IS NOT NULL")
       .run(rigId);
+    if (result.changes > 0) this.fireRigHook(this.onRigUnarchived, rigId);
     return result.changes > 0;
   }
 
   deleteRig(rigId: string): void {
-    this.db.prepare("DELETE FROM rigs WHERE id = ?").run(rigId);
+    const rig = this.onRigDeleted
+      ? this.db.prepare("SELECT id, name FROM rigs WHERE id = ?").get(rigId) as { id: string; name: string } | undefined
+      : undefined;
+    const result = this.db.prepare("DELETE FROM rigs WHERE id = ?").run(rigId);
+    if (rig && result.changes > 0) this.onRigDeleted?.(rig);
+  }
+
+  private fireRigHook(hook: ((rig: { id: string; name: string }) => void) | undefined, rigId: string): void {
+    if (!hook) return;
+    const rig = this.db.prepare("SELECT id, name FROM rigs WHERE id = ?").get(rigId) as { id: string; name: string } | undefined;
+    if (rig) hook(rig);
   }
 
   deleteNode(nodeId: string): void {
-    this.db.prepare("DELETE FROM nodes WHERE id = ?").run(nodeId);
+    this.db.transaction(() => {
+      const node = this.onNodeDeleted
+        ? this.db.prepare("SELECT n.rig_id AS rigId, r.name AS rigName, n.logical_id AS logicalId FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.id = ?")
+          .get(nodeId) as { rigId: string; rigName: string; logicalId: string } | undefined
+        : undefined;
+      const result = this.db.prepare("DELETE FROM nodes WHERE id = ?").run(nodeId);
+      if (node && result.changes > 0) this.onNodeDeleted?.(node);
+    })();
   }
 
   setServicesRecord(rigId: string, record: RigServicesRecordInput): RigServicesRecord {
@@ -886,6 +1534,16 @@ export class RigRepository {
   }
 
   private rowToNode(row: NodeRow): Node {
+    const launchWrapper = parseStoredLaunchWrapper(row.launch_wrapper, `Seat ${row.id} launch_wrapper`);
+    // #3253: a malformed stored limit stays local to its seat: the rig read goes on, the node says why, and the stored
+    // value is kept (that seat's launch and status read it as invalid).
+    let processLimits: ProcessLimits | undefined;
+    let processLimitsError: string | undefined;
+    try { processLimits = parseStoredProcessLimits(row.process_limits, `Seat ${row.id} process_limits`); }
+    catch (error) { processLimitsError = (error as Error).message; }
+    if (launchWrapper && !isLaunchWrapperRuntime(row.runtime)) {
+      throw new Error(`Seat ${row.id} launch_wrapper: only valid when runtime is "pi", "omp-tui", "codex", "claude-code" or a supported community harness`);
+    }
     return {
       id: row.id,
       rigId: row.rig_id,
@@ -893,10 +1551,20 @@ export class RigRepository {
       role: row.role,
       runtime: row.runtime,
       model: row.model,
+      inputRoute: row.input_route ?? "typed",
       effort: row.effort ?? null,
       advisor: row.advisor ?? null,
+      claudeMcp: row.claude_mcp ?? null,
+      ...(launchWrapper ? { launchWrapper } : {}),
+      ...(processLimits ? { processLimits } : {}),
+      ...(processLimitsError ? { processLimitsError } : {}),
+      ...(row.keep_alive === 1 ? { keepAlive: true } : {}),
+      ...(storedStatuslineThrottle(row.statusline_throttle_seconds) !== null ? { statuslineThrottle: storedStatuslineThrottle(row.statusline_throttle_seconds) } : {}),
+      ...(storedRemoteControl(row.claude_remote_control) !== null ? { claudeRemoteControl: storedRemoteControl(row.claude_remote_control) } : {}),
       effortChoice: row.effort_choice ?? null,
       codexConfigProfile: row.codex_config_profile ?? null,
+      claudeTokenRef: parseClaudeSeatTokenRef(row.claude_token_ref),
+      ...(row.account_home ? { accountHome: row.account_home } : {}),
       permissionPolicy: row.permission_policy ?? null,
       env: parseStoredSeatEnv(row.env_json),
       cwd: row.cwd,
@@ -937,7 +1605,8 @@ export class RigRepository {
       id: row.id,
       rigId: row.rig_id,
       sourceId: row.source_id,
-      targetId: row.target_id,
+      targetId: row.target_ref ?? row.target_id!,
+      ...(row.target_ref ? { targetRef: row.target_ref } : {}),
       kind: row.kind,
       createdAt: row.created_at,
     };
@@ -988,6 +1657,7 @@ interface RigRow {
 }
 
 interface NodeRow {
+  input_route?: "typed" | "native";
   id: string;
   rig_id: string;
   logical_id: string;
@@ -996,10 +1666,18 @@ interface NodeRow {
   model: string | null;
   effort?: string | null;
   advisor?: string | null;
+  claude_mcp?: ClaudeMcp | null;
+  launch_wrapper?: string | null;
+  process_limits?: string | null;
+  keep_alive?: number;
+  statusline_throttle_seconds?: number | null;
+  claude_remote_control?: number | null;
   effort_choice?: string | null;
   codex_config_profile?: string | null;
+  claude_token_ref?: string | null;
   permission_policy?: string | null;
   env_json?: string | null;
+  account_home?: string | null;
   cwd: string | null;
   surface_hint: string | null;
   workspace: string | null;
@@ -1010,6 +1688,7 @@ interface NodeRow {
   profile: string | null;
   label: string | null;
   session_source_json?: string | null;
+  launch_recipe_json?: string | null;
   resolved_spec_name: string | null;
   resolved_spec_version: string | null;
   resolved_spec_hash: string | null;
@@ -1035,7 +1714,8 @@ interface EdgeRow {
   id: string;
   rig_id: string;
   source_id: string;
-  target_id: string;
+  target_id: string | null;
+  target_ref?: string | null;
   kind: string;
   created_at: string;
 }
@@ -1063,4 +1743,8 @@ interface RigServicesRow {
   latest_receipt_json: string | null;
   created_at: string;
   updated_at: string;
+}
+
+function storedRemoteControl(value: number | null | undefined): boolean | null {
+  return value === 1 ? true : value === 0 ? false : null;
 }

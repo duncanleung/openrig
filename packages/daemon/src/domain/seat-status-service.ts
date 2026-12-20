@@ -1,15 +1,43 @@
+import { claudeAutoModeStatus, type ClaudeAutoModeStatus } from "./claude-auto-mode.js";
+import { readObservedCompactions, type ObservedCompactionsStatus } from "./compaction-observations.js";
+import type { ClaudeCompactionEnforcer, ObservedCompaction } from "./claude-compaction-enforcer.js";
+import path from "node:path";
+import { homedir } from "node:os";
+import { readPlatformEnv } from "./platform-env.js";
 import { TerminalPolicyStore } from "./terminal-policy.js";
 import type { RigRepository } from "./rig-repository.js";
-import { deriveCanonicalFromEntry, getNodeInventory } from "./node-inventory.js";
+import { attachTerminalActivityAndWork, deriveCanonicalFromEntry, getNodeInventory } from "./node-inventory.js";
+import type { SeatActivityService } from "./seat-activity-service.js";
 import { parseSessionName } from "./session-name.js";
 import type { NodeInventoryEntry, RuntimeFallbackView, SeatIdentityVerdict } from "./types.js";
 import { NativePermissionStore, type StoredNativePermissionSelection, type ResolvedSeatPermission } from "./native-permission-store.js";
+import { recordedRunner, resolveCurrentSessionAddress, sessionCommunityRunnerSelect } from "./session-registry.js";
+import type { NodeInventoryEntry, SeatIdentityVerdict } from "./types.js";
+import { isNewTeamAutoDefault, NativePermissionStore, type StoredNativePermissionSelection, type ResolvedSeatPermission } from "./native-permission-store.js";
 import { AppliedLaunchObservationStore, type StoredAppliedLaunchObservation } from "./applied-launch-observation-store.js";
 import { planPermissionAccount, type PermissionAccount } from "./permission-account.js";
+import { seatAccountHome, RUNTIME_HOME_VAR, seatRuntimeHome, type HomeRuntime } from "./seat-runtime-home.js";
+import { claudeSeatTokenFallbackNotice, claudeSeatTokenFileProblem, readClaudeSeatTokenRef } from "./claude-seat-token.js";
+import { unavailablePermissionStop, type PermissionStopStatus } from "./permission-stop-observation.js";
+import { latestClaudePermissionMode, type AgentActivityStore } from "./agent-activity-store.js";
+import { readRefocusRecord, type RefocusRecord } from "./refocus-record.js";
+import { readGuidanceProjection, type GuidanceProjection, type GuidanceSession } from "./guidance-projection.js";
+import { readNodeStartupSnapshot, seatGuidanceFile } from "./restore-guidance.js";
 
 const SEAT_LOOKUP_GUIDANCE = "List seats with: rig ps --nodes";
 
 export interface SeatStatus {
+  inputRoute?: "typed" | "native";
+  /** Latest bounded observation across actors, not aggregate pending state or proof a guard ran.
+   * Completion applies only to the displayed actor; other actors' pending state is unknown. */
+  permission_stop?: PermissionStopStatus;
+  /** #4219: compactions the runtime itself reported, by occupant, with the context size before and after each. Unknown
+   *  (never 0) for a runtime with no confirmed signal. */
+  observed_compactions?: ObservedCompactionsStatus & { managedAttemptContext?: { stage: string; detail: string; counted: false } };
+  compaction?: ObservedCompaction & { owedRestore: ReturnType<ClaudeCompactionEnforcer["getOwedRestore"]> };
+  /** Claude and Codex seats: what OpenRig's own refocus hook has recorded for this seat, from its state files. Evidence
+   *  of what ran, not readiness from configuration. */
+  refocus?: RefocusRecord;
   seat_ref: string;
   rig_id: string;
   rig_name: string;
@@ -19,8 +47,31 @@ export interface SeatStatus {
   runtime: string | null;
   /** Configured cwd for future launches; an existing process can still use its old cwd. */
   launch_cwd: string | null;
+  /** The registered person who answers this seat's runner permission requests; null when no one is chosen. */
+  permissions_to: string | null;
+  /** Whether the seat's newest session was launched as a community runner, the kind that submits permission requests. */
+  runner: boolean;
+  /** #4003: `launched` when OpenRig launched the seat's newest session; `claimed` when it adopted one it didn't launch, which
+   *  stop, restart and clean refuse; null with no session or an unreadable record. */
+  origin: "launched" | "claimed" | null;
   current_occupant: string | null;
+  /** The session record's own status. A pane OpenRig can't confirm as the seat's runtime (a bare shell) keeps it
+   *  `running`; `lifecycle_state` says how the seat reads. */
   session_status: string | null;
+  /** The same capture-free activity projection served by rig ps --nodes. */
+  activityState?: NodeInventoryEntry["activityState"];
+  /** A seat attached from an outside program (`rig attach`): its liveness is unknown to OpenRig, and its own newest queue
+   *  action is the only evidence (node-inventory's externalAttachment). */
+  external_attachment?: NonNullable<NodeInventoryEntry["externalAttachment"]>;
+  standby_stopped?: true;
+  /** The seat's state as `rig ps --nodes` shows it (node-inventory's lifecycleState): `attention_required`, never
+   *  `running`, while startup needs attention or the pane's process identity down-ranks it. */
+  lifecycle_state: NodeInventoryEntry["lifecycleState"];
+  /** Beside the lifecycle, as `rig ps --nodes` reads it (node-inventory's agentLiveness): the current identity check saw a
+   *  shell in the pane's foreground and didn't verify the seat's agent. Absent otherwise. */
+  agent_liveness?: NonNullable<NodeInventoryEntry["agentLiveness"]>;
+  /** Beside the startup status, as `rig ps --nodes` reads it (node-inventory's conversationUnverified, #4443). */
+  conversation_unverified?: NonNullable<NodeInventoryEntry["conversationUnverified"]>;
   session_reason: SeatIdentityVerdict["reason"];
   startup_status: NodeInventoryEntry["startupStatus"];
   occupant_lifecycle: NodeInventoryEntry["occupantLifecycle"];
@@ -29,11 +80,28 @@ export interface SeatStatus {
   previous_occupant: string | null;
   handover_at: string | null;
   restore_outcome: NodeInventoryEntry["restoreOutcome"];
+  /** Claude, Codex and Pi seats: the home (and with it the login) configured for the seat's launches. Configured, not
+   *  proof of which login a running process holds. `ignored` is a declared value that isn't an absolute path;
+   *  `launchWrapper` is present when a wrapper runs around the harness and may override `variable` at launch. */
+  runtime_home?: {
+    variable: "CLAUDE_CONFIG_DIR" | "CODEX_HOME" | "PI_CODING_AGENT_DIR";
+    home: string | null;
+    source: "member" | "rig" | "account-switch" | "daemon" | "native_default";
+    ignored?: { source: "member" | "rig" | "account-switch"; value: string };
+    launchWrapper?: string[];
+    effectiveHome?: "unverified";
+  };
+  /** A Claude seat's own subscription token: its reference (never the value), and whether the file would give Claude the
+   *  token at the next launch. When it wouldn't, Claude starts on the config dir's stored login, and `notice` says so. */
+  claude_token?: { kind?: "api-key"; label: string; token_file: string; file: "readable" | "unusable"; problem?: string; notice?: string };
+  /** A running Claude or Codex seat: OpenRig's blocks in its guidance file, set against when the running agent loaded
+   *  that file. Whether a block could be in the agent's context, never whether the agent read it. */
+  guidance?: GuidanceProjection;
   terminalPolicy: ReturnType<TerminalPolicyStore["account"]> | { state: "unknown"; error: string };
   /** RIG-101: present only while the seat runs on a fallback runtime. */
   runtime_fallback?: RuntimeFallbackView;
   permissions: {
-    selectionState: "explicit" | "inherit" | "unknown";
+    selectionState: "explicit" | "automatic" | "inherit" | "unknown";
     desired: StoredNativePermissionSelection | null;
     lastLaunchArguments: StoredAppliedLaunchObservation | null;
     nativeEffect: "unverified";
@@ -41,6 +109,8 @@ export interface SeatStatus {
     effective?: ResolvedSeatPermission;
     /** The planned account for the next fresh managed launch (permission-account.ts); absent when it can't be read. */
     account?: PermissionAccount;
+    /** A Claude seat's autoMode block, saved against the last launch's; absent when neither has one. */
+    claudeAutoMode?: ClaudeAutoModeStatus;
   };
 }
 
@@ -55,9 +125,23 @@ interface SeatMatch {
 
 export class SeatStatusService {
   private rigRepo: RigRepository;
+  private env: NodeJS.ProcessEnv;
+  private nativeHome: string | undefined;
+  private compactionEnforcer?: Pick<ClaudeCompactionEnforcer, "recoverSeat" | "observedCompaction" | "getOwedRestore">;
+  private activityStore?: Pick<AgentActivityStore, "getPermissionStopForNode">;
+  private seatActivity?: SeatActivityService;
 
-  constructor(deps: { rigRepo: RigRepository }) {
+  constructor(deps: { rigRepo: RigRepository; env?: NodeJS.ProcessEnv; compactionEnforcer?: SeatStatusService["compactionEnforcer"];
+    activityStore?: SeatStatusService["activityStore"]; seatActivity?: SeatActivityService }) {
+    this.activityStore = deps.activityStore;
+    this.seatActivity = deps.seatActivity;
+    this.compactionEnforcer = deps.compactionEnforcer;
     this.rigRepo = deps.rigRepo;
+    this.env = deps.env ?? process.env;
+    // Production startup pins HOME to os.homedir(), rather than the launching
+    // shell's HOME. Explicit test/environment inputs retain their own roots.
+    this.nativeHome = deps.env === undefined ? homedir()
+      : (process.platform === "win32" ? readPlatformEnv(deps.env, "USERPROFILE") : undefined) || readPlatformEnv(deps.env, "HOME");
   }
 
   getStatus(seatRef: string): SeatStatusResult {
@@ -87,7 +171,27 @@ export class SeatStatusService {
     return { ok: true, status: this.projectStatus(ref, matches[0]!.entry) };
   }
 
+  getStatusByNodeId(nodeId: string): SeatStatusResult {
+    const id = nodeId.trim();
+    if (!id) return { ok: false, code: "seat_ref_required", message: "node ID is required", guidance: SEAT_LOOKUP_GUIDANCE };
+    const row = this.rigRepo.db.prepare(`SELECT n.rig_id FROM nodes n JOIN rigs r ON r.id = n.rig_id
+      WHERE n.id = ? AND r.archived_at IS NULL`).get(id) as { rig_id: string } | undefined;
+    const entry = row && this.entriesForRig(row.rig_id).find(candidate => candidate.nodeId === id);
+    if (!entry) return { ok: false, code: "seat_not_found", message: `Node "${id}" not found in an active rig.`, guidance: SEAT_LOOKUP_GUIDANCE };
+    return { ok: true, status: this.projectStatus(entry.canonicalSessionName ?? deriveCanonicalFromEntry(entry) ?? entry.logicalId, entry) };
+  }
+
   private findMatches(ref: string): SeatMatch[] {
+    // A name delivery resolves is the seat delivery reaches. Delivery tries a current binding's exact tmux session first, then
+    // the derived address (session-registry.ts resolveCurrentSessionAddress, used by session-transport's resolveSessions). An
+    // attached tmux session can keep a name whose "@" part isn't its rig (self-attach keeps the session's own name), which the
+    // member@rig parse below can't place. Registration refuses a tmux name that is another seat's address (pod-member@rig),
+    // but not one spelled like another seat's dotted logical id (pod.member@rig): when a seat's tmux session holds that exact
+    // name, this finds that seat, as delivery does, where the parse found the dotted id's owner. A caller that has already
+    // chosen a node reads it by id (getStatusByNodeId) or names it by its address. No single current match leaves the parse
+    // to decide, as before.
+    const current = this.currentSeat(ref);
+    if (current) return [{ entry: current }];
     // OPR.0.4.6.MH1 FR-8: the shared parse contract (greedy first-@ rig).
     const parsed = parseSessionName(ref);
     if (parsed.kind === "canonical") {
@@ -108,13 +212,29 @@ export class SeatStatusService {
     );
   }
 
+  private currentSeat(ref: string): NodeInventoryEntry | null {
+    let current: ReturnType<typeof resolveCurrentSessionAddress>;
+    // A read model without bindings or sessions has no current binding to resolve.
+    try { current = resolveCurrentSessionAddress(this.rigRepo.db, ref); } catch { return null; }
+    if (!current) return null;
+    const row = this.rigRepo.db.prepare(`SELECT n.rig_id FROM nodes n JOIN rigs r ON r.id = n.rig_id
+      WHERE n.id = ? AND r.archived_at IS NULL`).get(current.nodeId) as { rig_id: string } | undefined;
+    return (row && this.entriesForRig(row.rig_id).find((entry) => entry.nodeId === current!.nodeId)) ?? null;
+  }
+
   private entriesForRig(rigId: string): NodeInventoryEntry[] {
-    return getNodeInventory(this.rigRepo.db, rigId);
+    const entries = getNodeInventory(this.rigRepo.db, rigId);
+    return this.seatActivity ? attachTerminalActivityAndWork(entries, { db: this.rigRepo.db, seatActivity: this.seatActivity }) : entries;
   }
 
   private projectStatus(seatRef: string, entry: NodeInventoryEntry): SeatStatus {
     return {
+      permission_stop: this.permissionStopStatus(entry),
+      ...this.compactionStatus(entry),
+      observed_compactions: this.observedCompactions(entry),
+      ...this.refocusStatus(entry),
       seat_ref: seatRef,
+      inputRoute: this.rigRepo.getNodeInputRoute(entry.nodeId),
       rig_id: entry.rigId,
       rig_name: entry.rigName,
       logical_id: entry.logicalId,
@@ -122,8 +242,17 @@ export class SeatStatusService {
       pod_namespace: entry.podNamespace ?? null,
       runtime: entry.runtime,
       launch_cwd: entry.cwd,
+      permissions_to: this.rigRepo.getNodePermissionsTo(entry.nodeId),
+      runner: this.launchedAsRunner(entry.nodeId),
+      origin: this.sessionOrigin(entry.nodeId),
       current_occupant: entry.canonicalSessionName,
       session_status: entry.sessionStatus,
+      ...(entry.externalAttachment ? { external_attachment: entry.externalAttachment } : {}),
+      ...(entry.standbyStopped ? { standby_stopped: true as const } : {}),
+      lifecycle_state: entry.lifecycleState,
+      ...(entry.agentLiveness ? { agent_liveness: entry.agentLiveness } : {}),
+      ...(entry.conversationUnverified ? { conversation_unverified: entry.conversationUnverified } : {}),
+      ...(entry.activityState !== undefined ? { activityState: entry.activityState } : {}),
       session_reason: entry.identityVerdict?.reason ?? null,
       startup_status: entry.startupStatus,
       occupant_lifecycle: entry.occupantLifecycle,
@@ -133,9 +262,104 @@ export class SeatStatusService {
       handover_at: entry.handoverAt,
       restore_outcome: entry.restoreOutcome,
       ...(entry.runtimeFallback ? { runtime_fallback: entry.runtimeFallback } : {}),
+      ...this.runtimeHomeStatus(entry.nodeId, entry.runtime, entry.launchWrapper),
+      ...this.claudeTokenStatus(entry.nodeId, entry.runtime),
+      ...this.guidanceStatus(entry),
       permissions: this.permissionStatus(entry.nodeId, entry.runtime, entry.canonicalSessionName ?? deriveCanonicalFromEntry(entry) ?? seatRef),
       terminalPolicy: this.terminalPolicyStatus(entry.nodeId, entry.runtime),
     };
+  }
+
+  private permissionStopStatus(entry: NodeInventoryEntry): PermissionStopStatus {
+    try {
+      const observed = entry.canonicalSessionName ? this.activityStore?.getPermissionStopForNode(entry.nodeId, entry.canonicalSessionName) : undefined;
+      return entry.occupantLifecycle === "active" && entry.sessionStatus === "running" ? observed ?? unavailablePermissionStop()
+        : unavailablePermissionStop();
+    }
+    catch { return unavailablePermissionStop(); }
+  }
+
+  private refocusStatus(entry: NodeInventoryEntry): Pick<SeatStatus, "refocus"> {
+    if ((entry.runtime !== "claude-code" && entry.runtime !== "codex") || !entry.canonicalSessionName) return {};
+    // The same home the hook resolves (refocus.cjs).
+    const home = this.env.OPENRIG_HOME || path.join(this.env.HOME || "/tmp", ".openrig");
+    return { refocus: readRefocusRecord(home, entry.canonicalSessionName, entry.resumeToken ?? null) };
+  }
+
+  private guidanceStatus(entry: NodeInventoryEntry): Pick<SeatStatus, "guidance"> {
+    if ((entry.runtime !== "claude-code" && entry.runtime !== "codex") || entry.sessionStatus !== "running" || !entry.cwd) return {};
+    const db = this.rigRepo.db;
+    let recorded: string | null = null;
+    try { recorded = readNodeStartupSnapshot(db, entry.nodeId)?.guidanceFile ?? null; } catch { /* the runtime's default file */ }
+    const file = seatGuidanceFile(entry.runtime, entry.cwd, this.rigRepo.getRigClaudeManagedBlockFile(entry.rigId), recorded);
+    if (!file) return {};
+    let session: GuidanceSession | null = null;
+    try {
+      const row = db.prepare("SELECT origin, created_at, startup_completed_at FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1")
+        .get(entry.nodeId) as { origin: string; created_at: string | null; startup_completed_at: string | null } | undefined;
+      if (row && (row.origin === "claimed" || row.origin === "launched")) session = { origin: row.origin, createdAt: row.created_at, startupCompletedAt: row.startup_completed_at };
+    } catch { /* no session to place the blocks against: they read unknown */ }
+    return { guidance: readGuidanceProjection({ db, file, runtime: entry.runtime, session }) };
+  }
+
+  /** The count is only what the runtime reported. A managed attempt or its pre-compact step shows a compaction was asked for
+   *  or prepared, not that it happened: it rides beside the count as context and is never counted. */
+  private observedCompactions(entry: NodeInventoryEntry): ObservedCompactionsStatus & { managedAttemptContext?: { stage: string; detail: string; counted: false } } {
+    const observed = readObservedCompactions(this.rigRepo.db, entry.nodeId, entry.runtime);
+    const managed = this.compactionStatus(entry).compaction;
+    return managed ? { ...observed, managedAttemptContext: { stage: managed.stage, detail: managed.detail, counted: false } } : observed;
+  }
+
+  private compactionStatus(entry: NodeInventoryEntry): Pick<SeatStatus, "compaction"> {
+    const enforcer = this.compactionEnforcer, session = entry.canonicalSessionName;
+    if (!enforcer || entry.runtime !== "claude-code" || !session) return {};
+    enforcer.recoverSeat({ sessionName: session, cwd: entry.cwd, runtime: entry.runtime });
+    const observed = enforcer.observedCompaction(session);
+    return observed ? { compaction: { ...observed, owedRestore: enforcer.getOwedRestore(session) } } : {};
+  }
+
+  /** #4003: whether OpenRig launched the seat's newest session, or adopted one it didn't launch (stop, restart and clean
+   *  refuse those); null with no session, or when the record can't be read. */
+  private sessionOrigin(nodeId: string): "launched" | "claimed" | null {
+    try {
+      const row = this.rigRepo.db.prepare("SELECT origin FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1")
+        .get(nodeId) as { origin: string | null } | undefined;
+      return row?.origin === "claimed" || row?.origin === "launched" ? row.origin : null;
+    } catch { return null; }
+  }
+
+  private launchedAsRunner(nodeId: string): boolean {
+    const db = this.rigRepo.db;
+    const row = db.prepare(`SELECT ${sessionCommunityRunnerSelect(db)} AS community_runner FROM sessions s WHERE s.node_id = ? ORDER BY s.id DESC LIMIT 1`)
+      .get(nodeId) as { community_runner: number | null } | undefined;
+    return recordedRunner(row?.community_runner);
+  }
+
+  private runtimeHomeStatus(nodeId: string, runtime: string | null, launchWrapper?: readonly string[]): Pick<SeatStatus, "runtime_home"> {
+    if (!runtime || !Object.hasOwn(RUNTIME_HOME_VAR, runtime)) return {};
+    const variable = RUNTIME_HOME_VAR[runtime as HomeRuntime];
+    const own = seatRuntimeHome(this.rigRepo.db, nodeId, runtime as HomeRuntime);
+    const ignored = own.ignored ? { ignored: own.ignored } : {};
+    const wrapper = launchWrapper?.length ? { launchWrapper: [...launchWrapper], effectiveHome: "unverified" as const } : {};
+    if (own.home && own.source) return { runtime_home: { variable, home: own.home, source: own.source, ...wrapper } };
+    // The daemon's explicit value, as its launches pass it on; else the runtime's native default under HOME.
+    const daemon = runtime === "pi" ? undefined : readPlatformEnv(this.env, variable);
+    if (daemon) return { runtime_home: { variable, home: daemon, source: "daemon", ...ignored, ...wrapper } };
+    const home = this.nativeHome;
+    // Unconfigured Pi uses its managed seat directory, not the operator's ~/.pi/agent login.
+    const native = home && runtime !== "pi" ? path.join(home, runtime === "codex" ? ".codex" : ".claude") : null;
+    return { runtime_home: { variable, home: native, source: "native_default", ...ignored, ...wrapper } };
+  }
+
+  /** Report a Claude token's stored reference and file availability without reading its value or verifying the login. */
+  private claudeTokenStatus(nodeId: string, runtime: string | null): Pick<SeatStatus, "claude_token"> {
+    if (runtime !== "claude-code") return {};
+    const ref = readClaudeSeatTokenRef(this.rigRepo.db, nodeId);
+    if (!ref) return {};
+    const problem = claudeSeatTokenFileProblem(ref);
+    return { claude_token: { ...(ref.kind ? { kind: ref.kind } : {}), label: ref.label, token_file: ref.tokenFile, file: problem ? "unusable" : "readable",
+      ...(problem ? { problem, notice: seatAccountHome(this.rigRepo.db, nodeId, "claude-code")
+        ? "The selected account token is unusable; no agent will start." : claudeSeatTokenFallbackNotice(ref, problem) } : {}) } };
   }
 
   private terminalPolicyStatus(nodeId: string, runtime: string | null): SeatStatus["terminalPolicy"] {
@@ -145,14 +369,27 @@ export class SeatStatusService {
 
   private permissionStatus(nodeId: string, runtime: string | null | undefined, seat: string): SeatStatus["permissions"] {
     const lastLaunchArguments = new AppliedLaunchObservationStore(this.rigRepo.db).readCurrent(nodeId);
-    try {
-      const store = new NativePermissionStore(this.rigRepo.db);
-      const desired = store.read(nodeId);
-      const effective = runtime ? store.resolve(nodeId, runtime) : undefined;
-      const account = planPermissionAccount(this.rigRepo.db, nodeId, seat, runtime ?? null);
-      return { selectionState: desired ? "explicit" : "inherit", desired, lastLaunchArguments, nativeEffect: "unverified", ...(effective ? { effective } : {}), account };
-    } catch (error) {
-      return { selectionState: "unknown", desired: null, lastLaunchArguments, nativeEffect: "unverified", error: (error as Error).message };
-    }
+    // Without a plan, whether the next launch is in auto mode is unknown, not false.
+    const autoModeStatus = (account?: PermissionAccount) => {
+      const status = runtime === "claude-code" ? claudeAutoModeStatus(this.rigRepo.db, nodeId, lastLaunchArguments?.claudeAutoMode,
+        account ? /--permission-mode auto\b/.test(account.nativeArgument ?? "") : undefined) : undefined;
+      return status ? { claudeAutoMode: status } : {};
+    };
+    // Each fact is read on its own, so one that can't be read doesn't hide the others.
+    const store = new NativePermissionStore(this.rigRepo.db);
+    let desired: ReturnType<NativePermissionStore["read"]> | undefined;
+    let effective: ReturnType<NativePermissionStore["resolve"]> | undefined;
+    let account: PermissionAccount | undefined;
+    const errors: string[] = [];
+    try { desired = store.read(nodeId); } catch (error) { errors.push((error as Error).message); }
+    try { if (runtime) effective = store.resolve(nodeId, runtime); } catch (error) { errors.push((error as Error).message); }
+    try { account = planPermissionAccount(this.rigRepo.db, nodeId, seat, runtime ?? null); } catch (error) { errors.push((error as Error).message); }
+    // The mode Claude itself reports from this occupant's hooks: what the seat runs in, not what its launch asked for.
+    const claudeModeNow = runtime === "claude-code" ? latestClaudePermissionMode(this.rigRepo.db, nodeId) : null;
+    return { selectionState: desired === undefined ? "unknown" : isNewTeamAutoDefault(desired) ? "automatic" : desired ? "explicit" : "inherit", desired: desired ?? null, lastLaunchArguments,
+      nativeEffect: "unverified", ...(effective ? { effective } : {}), ...(account ? { account } : {}),
+      ...(claudeModeNow ? { claudeModeNow } : {}),
+      ...(errors.length ? { error: errors.join("; ") } : {}), ...autoModeStatus(account) };
   }
+
 }

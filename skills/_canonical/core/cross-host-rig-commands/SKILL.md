@@ -53,7 +53,15 @@ The registry requires a hosts array, unique non-empty ids and a supported
 transport. SSH needs a non-empty target; user and notes are optional. HTTP needs
 a URL and accepts at most one of bearer_env or bearer_file. Omitting both is
 valid for a tokenless target. A configured but unavailable bearer is a permission
-failure, not anonymous fallback. Host ids also have reserved-name validation;
+failure, not anonymous fallback. The default scoped launch filters the bearer
+variables named by a readable, parseable `hosts.yaml` from inherited values. If
+the registry can't be read or parsed, its bearer variables aren't excluded by
+this filter. With `terminal.inherit_tmux_environment` on, OpenRig skips the
+scoped environment, so credential variables already in tmux's environment can
+reach a seat. For a seat that runs cross-host `rig` commands, point that host's
+entry at a `bearer_file` readable by the process sending the command. Don't put
+the token itself in the seat's `env:`: spec values travel with exports and
+bundles. Host ids also have reserved-name validation;
 use the actual validator's error rather than inventing an alias that collides.
 
 ## Address the intended operation
@@ -76,6 +84,13 @@ queue writes do not follow persisted host selection. The CLI separates the host
 from the canonical seat in the routing envelope. Different queue subcommands
 have different flags: check their help instead of copying a flag from send.
 A local success message alone does not establish remote persistence or pickup.
+
+To follow up on a row another host holds, `queue show`, `list`, `transitions`,
+`update` and `block` take the same explicit --host. The CLI calls that host's
+daemon directly with its bearer, so a write is recorded there as
+`<seat>@<rig>@<this host>`. A blocker, watchdog or row id given with it must
+exist on that host. A claim is made by the destination seat, on the host that
+holds the row.
 
 ## Read failures at the layer that failed
 

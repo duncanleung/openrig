@@ -18,11 +18,12 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { dirname } from "node:path";
+import { basename, dirname } from "node:path";
 import { join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { assertSafeInstallRef, assertTreeHasNoSymlinks, assertDestinationNamespaceContained, validateContextPackManifestForInstall } from "../lib/context-install.js";
@@ -33,6 +34,7 @@ import { enumArg, renderCaughtTransportError } from "../cli-error.js";
 import { getDaemonStatus, getDaemonUrl, startDaemon, statusGuardMessage } from "../daemon-lifecycle.js";
 import { daemonMayAnswer } from "../daemon-reachability.js";
 import { resolveWorkPosition, type WorkInstallPlan } from "../lib/work-install.js";
+import { composeWorlds, worldContentLines, type WorldContent, type WorldWork } from "../lib/world-content.js";
 import {
   reconcileSkillLoadout,
   resolveSkillLoadout,
@@ -42,7 +44,10 @@ import {
 import { realDeps } from "./daemon.js";
 import { prepareDaemonAutoStart } from "../daemon-auto-start.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
+import { resolveRecapSeat, type RigSeat } from "../recap-seat.js";
+import { parseSessionName } from "../session-name.js";
 import type { StatusDeps } from "./status.js";
+import { reconstructionCommand } from "./context-reconstruction.js";
 
 const contextRuntimeArg = enumArg(["claude-code", "claude", "codex"]);
 
@@ -113,13 +118,8 @@ interface PreviewWire {
   missingFiles: Array<{ path: string; role: string }>;
 }
 
-const SAFE_REF_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-
-function assertSafeTopologySegment(kind: "rig" | "seat", value: string): void {
-  if (value === "." || value === ".." || !SAFE_REF_SEGMENT.test(value)) {
-    throw new Error(`unsafe ${kind} segment '${value}' — topology addresses require one bounded path segment`);
-  }
-}
+/** A write the OS refused for this process: a sandboxed seat's writable roots don't include the topology tree. */
+const WRITE_REFUSED_CODES = new Set(["EPERM", "EACCES", "EROFS"]);
 
 function assertLocalGitClient(client: DaemonClient): void {
   if (!["127.0.0.1", "localhost", "[::1]"].includes(new URL(client.baseUrl).hostname)) {
@@ -199,6 +199,7 @@ async function installPackFromUrl(
     // Re-validate the on-disk staged pack, then publish atomically.
     validateContextPackManifestForInstall(join(staging, "manifest.yaml"));
     assertTreeHasNoSymlinks(staging);
+    mkdirSync(dirname(targetDir), { recursive: true });
     renameSync(staging, targetDir);
     return { targetDir, installName };
   } catch (err) {
@@ -256,6 +257,8 @@ Examples:
   rig context trace --rig factory --pod dev --seat dev-qa --name LEARNED.md
 `);
 
+  cmd.addCommand(reconstructionCommand());
+
   const getDeps = (): StatusDeps => depsOverride ?? {
     lifecycleDeps: realDeps(),
     clientFactory: (url: string) => new DaemonClient(url),
@@ -266,13 +269,13 @@ Examples:
     .option("--project <id>", "Exact project id from workspace.yaml")
     .option("--mission <id>", "Exact mission id under the selected project")
     .option("--slice <id>", "Exact slice id under the selected mission")
-    .option("--deliver", "Include the exact content of each extant planned file")
+    .option("--deliver", "Include the exact content of each extant planned file, then each System World and project world's composed fresh context")
     .option("--runtime <runtime>", "Inspect skills for claude-code (alias: claude) or codex", contextRuntimeArg)
     .option("--cwd <path>", "Agent working directory that receives skill projections (default: current directory)")
     .option("--topology <ids>", "Comma-separated topology/profile skill identities")
     .option("--apply-skills", "Reconcile selected skills into the runtime harness directory")
     .option("--json", "JSON output")
-    .action((opts: { project?: string; mission?: string; slice?: string; deliver?: boolean; runtime?: string; cwd?: string; topology?: string; applySkills?: boolean; json?: boolean }) => {
+    .action(async (opts: { project?: string; mission?: string; slice?: string; deliver?: boolean; runtime?: string; cwd?: string; topology?: string; applySkills?: boolean; json?: boolean }) => {
       if (opts.applySkills && opts.runtime === undefined) {
         console.error("invalid_runtime: --apply-skills requires --runtime claude-code (alias: claude) or codex");
         process.exitCode = 1;
@@ -341,6 +344,10 @@ Examples:
         });
         if (!skillProjection.ok) process.exitCode = 1;
       }
+      // --deliver also loads each selected world's content: the System World's refs (none when it's disabled, the
+      // replacement's when it's replaced), then the project's install.worlds. A world that couldn't be delivered is named.
+      const worldContent = opts.deliver ? await deliverWorlds(result, opts.runtime) : undefined;
+      if (worldContent?.some((world) => world.error)) process.exitCode = 1;
       if (opts.json) {
         const output = opts.deliver
           ? {
@@ -348,6 +355,7 @@ Examples:
               pieces: result.pieces.map((piece) => piece.exists
                 ? { ...piece, content: readFileSync(piece.path, "utf8") }
                 : piece),
+              worldContent,
               ...(skillLoadout ? { skillLoadout, skillProjection } : {}),
             }
           : { ...result, ...(skillLoadout ? { skillLoadout, skillProjection } : {}) };
@@ -363,6 +371,7 @@ Examples:
           console.log(`=== ${planned.altitude} ${planned.address} ===`);
           console.log(readFileSync(planned.path, "utf8"));
         }
+        for (const line of worldContentLines(worldContent ?? [])) console.log(line);
         printWorkInstallSelectors(result, (opts.topology ?? "").split(",").map((id) => id.trim()).filter(Boolean));
         if (skillProjection) {
           for (const receipt of skillProjection.receipts) {
@@ -423,6 +432,78 @@ Examples:
       const gm = statusGuardMessage(status); throw new Error(`${gm.fact} ${gm.action}`);
     }
     return deps.clientFactory(getDaemonUrl(status));
+  }
+
+  /** Each selected world's composed fresh context, for `work-install --deliver`. Never starts the daemon: when it isn't
+   *  answering, every world is named as not delivered with the reason. */
+  async function deliverWorlds(result: WorkInstallPlan, runtimeOpt: string | undefined): Promise<WorldContent[]> {
+    const selections = [
+      ...result.systemWorld.context.map((selection) => ({ selection, from: "system" as const })),
+      ...(result.worlds ?? []).map((selection) => ({ selection, from: "project" as const })),
+    ];
+    if (selections.length === 0) return [];
+    const requested = runtimeOpt ?? process.env["OPENRIG_RUNTIME"];
+    const runtime = requested === "codex" ? "codex" : "claude";
+    let client: DaemonClient;
+    try {
+      client = await getClient();
+    } catch (err) {
+      const reason = `OpenRig isn't answering (${(err as Error).message})`;
+      return selections.map(({ selection, from }) => ({ ref: selection.ref, from, profile: null, pieces: [], error: reason }));
+    }
+    const sessionName = readOpenRigEnv("OPENRIG_SESSION_NAME", "RIGGED_SESSION_NAME")?.trim();
+    const own = sessionName ? parseSessionName(sessionName) : undefined;
+    const work = selectedWork(result);
+    return composeWorlds({
+      client,
+      selections,
+      runtime,
+      ...(own?.kind === "canonical" ? { seat: { rig: own.rig, seat: own.member } } : {}),
+      ...(work ? { work } : {}),
+      resolveRef: async (ref) => (await resolvePack(client, ref)).relativePath,
+    });
+  }
+
+  /** The selected mission and slice, for a world profile that composes them. The profile route reads them only from the
+   *  default workspace's own missions folder (`<workspace.root>/missions/<mission>/slices/<slice>`, with
+   *  workspace.slices_root set to it), so a mission elsewhere, or a mission without a slice, is named as the limit. */
+  function selectedWork(result: WorkInstallPlan): WorldWork | undefined {
+    const position = result.position;
+    if (!position.missionRoot) return undefined;
+    if (!position.sliceRoot) return { limit: "the profile route needs a slice as well as the mission; pass --slice" };
+    const store = new ConfigStore();
+    const real = (path: string) => { try { return realpathSync(path); } catch { return resolve(path); } };
+    const workspaceRoot = real(String(store.resolveWithSource("workspace.root").value));
+    const slicesRoot = real(String(store.resolveWithSource("workspace.slices_root").value));
+    const missionRoot = real(position.missionRoot);
+    const sliceRoot = real(position.sliceRoot);
+    const readable = real(position.projectRoot) === workspaceRoot && slicesRoot === join(workspaceRoot, "missions")
+      && dirname(missionRoot) === slicesRoot && dirname(sliceRoot) === join(missionRoot, "slices");
+    return readable
+      ? { mission: basename(missionRoot), slice: basename(sliceRoot) }
+      : { limit: `the profile route reads missions only under ${join(workspaceRoot, "missions")}, and the selected mission is at ${missionRoot}` };
+  }
+
+  /** A rig's seats as the daemon records them, for mapping a recap's --seat by identity. Never starts the daemon. */
+  async function rigSeats(rig: string): Promise<RigSeat[] | { unavailable: string }> {
+    try {
+      const client = await getClient();
+      const rigs = await client.get<Array<{ rigId: string; name: string }>>("/api/ps");
+      if (rigs.status !== 200 || !Array.isArray(rigs.data)) return { unavailable: `the daemon's rig list returned HTTP ${rigs.status}` };
+      const ids = rigs.data.filter((entry) => entry.name === rig).map((entry) => entry.rigId);
+      if (ids.length !== 1) return { unavailable: ids.length ? `${ids.length} rigs are named ${rig}` : `the daemon has no rig named ${rig}` };
+      const nodes = await client.get<Array<{ logicalId: string; podNamespace?: string | null; canonicalSessionName: string | null }>>(
+        `/api/rigs/${encodeURIComponent(ids[0]!)}/nodes`);
+      if (nodes.status !== 200 || !Array.isArray(nodes.data)) return { unavailable: `the daemon's seat list returned HTTP ${nodes.status}` };
+      return nodes.data.flatMap((node) => {
+        const session = node.canonicalSessionName ? parseSessionName(node.canonicalSessionName) : undefined;
+        if (session?.kind !== "canonical") return [];
+        const pod = node.podNamespace;
+        return [{ logicalId: node.logicalId, member: pod && node.logicalId.startsWith(`${pod}.`) ? node.logicalId.slice(pod.length + 1) : node.logicalId, folder: session.member }];
+      });
+    } catch (err) {
+      return { unavailable: (err as Error).message };
+    }
   }
 
   // OPR.0.5.3.6 — the productized chain-file trace. Daemon-independent by
@@ -681,6 +762,7 @@ Examples:
   // library verb — nothing here sends to a seat. Naming rig/seat (or mission)
   // is the caller's explicit grant of read access to that directory subtree.
   cmd.command("profile")
+    .description("Compose a context pack's atoms into the profile for one --situation and print it")
     .argument("<name-or-ref>", "Context pack name or path-like ref (its manifest must declare atoms)")
     .requiredOption("--situation <situation>", "fresh | handover | post-compaction")
     // r1 4d obs 2: default from the seat's own environment — a codex seat that
@@ -782,37 +864,54 @@ Examples:
   // trace: the seat dir resolves from topology.root CONFIG; the write flows
   // through the ONE store (supersession + addressability gate); advisory
   // contract findings ride stderr while the write still lands — the boundary
-  // is never blocked on prose shape.
+  // is never blocked on prose shape. A process that may not write the topology
+  // tree (a sandboxed seat) hands the same recap to the daemon, which owns it.
   cmd.command("recap-write")
     .description("Write this seat's authored RECAP (decisions-with-rationale) at the handover boundary; supersedes the previous recap into the seat's chain")
-    .requiredOption("--rig <rig>", "Rig name (the rigs/<rig> altitude)")
-    .requiredOption("--seat <seat>", "Seat id (the seats/<seat> altitude)")
+    .option("--rig <rig>", "Rig name (the rigs/<rig> altitude; default: this seat's rig, from OPENRIG_SESSION_NAME)")
+    .option("--seat <seat>", "The seat's folder: the part of its session name before @, e.g. dev-qa (default: this seat). A seat's recorded logical id or member id maps to its folder when the daemon can check it")
     .requiredOption("--file <path>", "Markdown file containing the recap content")
-    .action(async (opts: { rig: string; seat: string; file: string }) => {
+    .action(async (opts: { rig?: string; seat?: string; file: string }) => {
       try {
-        const { writeSeatRecap, validateRecapContract, listRecapChain } = await import("@openrig/daemon/seat-recap-store");
+        const { writeSeatRecapAt, validateRecapContract, RECAP_RESERVATION_WAIT_MS } = await import("@openrig/daemon/seat-recap-store");
         const content = readFileSync(opts.file, "utf-8");
-        const store = new ConfigStore();
-        const topologyRoot = String(store.resolveWithSource("topology.root").value);
-        assertSafeTopologySegment("rig", opts.rig);
-        assertSafeTopologySegment("seat", opts.seat);
-        const rigDir = join(topologyRoot, "rigs", opts.rig);
-        if (!existsSync(rigDir)) {
-          throw new Error(`rig directory ${rigDir} does not exist — check --rig against the topology tree (topology.root=${topologyRoot}).`);
-        }
-        const seatDir = join(topologyRoot, "rigs", opts.rig, "seats", opts.seat);
-        assertDestinationNamespaceContained(join(topologyRoot, "rigs"), `${opts.rig}/seats/${opts.seat}/RECAP.md`);
-        mkdirSync(seatDir, { recursive: true });
+        const topologyRoot = String(new ConfigStore().resolveWithSource("topology.root").value);
+        const sessionName = readOpenRigEnv("OPENRIG_SESSION_NAME", "RIGGED_SESSION_NAME")?.trim();
+        const own = sessionName ? parseSessionName(sessionName) : undefined;
+        const rigName = opts.rig ?? (own?.kind === "canonical" ? own.rig : undefined);
+        // A named seat is checked against the rig's recorded seats when the daemon answers; a failed check doesn't stop the write.
+        const seats = opts.seat !== undefined && rigName ? await rigSeats(rigName) : undefined;
+        const target = resolveRecapSeat({ rig: opts.rig, seat: opts.seat, topologyRoot, sessionName, seats });
+        if ("error" in target) { console.error(target.error); process.exitCode = 1; return; }
         for (const f of validateRecapContract(content)) {
           console.error(f.kind === "no-decisions-section"
             ? "ADVISORY no-decisions-section: the authoring contract asks for decisions WITH rationale — conclusions alone are the lossy handoff shape."
             : `ADVISORY nonstandard-unverified-marker (line ${f.line}): use the canonical 'UNVERIFIED:' form so uncertain facts stay findable.`);
         }
-        writeSeatRecap({ seatDir, content });
-        const chain = listRecapChain(seatDir);
-        console.log(`Recap written: ${join(seatDir, "RECAP.md")}${chain.length > 0 ? ` (${chain.length} superseded predecessor${chain.length === 1 ? "" : "s"} retained)` : ""}`);
+        let written: { path: string; superseded: number; daemonUrl?: string; warnings?: string[] };
+        try {
+          written = await writeSeatRecapAt({ topologyRoot, rig: target.rig, seat: target.seat, content });
+        } catch (err) {
+          if (!WRITE_REFUSED_CODES.has((err as NodeJS.ErrnoException).code ?? "")) throw err;
+          // The daemon owns the topology tree (it primes RECAP.md at the next rebuild): it writes the same recap through
+          // the same store, so a sandboxed seat saves its recap without a wider writable root. Said first, so a daemon
+          // that can't be reached is reported with its reason.
+          console.error(`Note: this process can't write the topology tree (${(err as Error).message}), so the daemon writes the recap instead.`);
+          const client = await getClient();
+          const res = await client.post<{ path?: string; superseded?: number; message?: string; warnings?: string[] }>(
+            "/api/context-packs/seat-recap", { rig: target.rig, seat: target.seat, content },
+            { timeoutMs: RECAP_RESERVATION_WAIT_MS + 5_000 },
+          );
+          if (res.status !== 200 || typeof res.data.path !== "string") throw new Error(res.data.message ?? `Daemon returned HTTP ${res.status}`);
+          written = { path: res.data.path, superseded: res.data.superseded ?? 0, daemonUrl: client.baseUrl, warnings: res.data.warnings };
+        }
+        console.log(`Recap written: ${written.path}${written.superseded > 0 ? ` (${written.superseded} superseded predecessor${written.superseded === 1 ? "" : "s"} retained)` : ""}`
+          + (written.daemonUrl ? `, by the daemon at ${written.daemonUrl}` : ""));
+        for (const note of target.notes) console.error(`Note: ${note}`);
+        for (const warning of written.warnings ?? []) console.error(`WARNING ${warning}`);
       } catch (err) {
-        console.error((err as Error).message);
+        // A daemon write that timed out says its outcome is unknown, so it's checked before a retry supersedes it again.
+        if (!renderCaughtTransportError(err)) console.error((err as Error).message);
         process.exitCode = 1;
       }
     });

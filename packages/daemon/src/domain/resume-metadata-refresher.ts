@@ -1,4 +1,5 @@
 import os from "node:os";
+import { shellQuote } from "../adapters/shell-quote.js";
 import fs from "node:fs";
 import nodePath from "node:path";
 import type { SessionRegistry } from "./session-registry.js";
@@ -17,25 +18,37 @@ import {
 } from "./native-resume-probe.js";
 import { runAsyncSite } from "./sync-site-wrap.js";
 import { isClaudeSidecarFromEarlierProcess, type ResumeTokenCaptureDeps } from "./resume-token-capture.js";
-import { observeClaudePaneRuntime, type NativeProcessLister } from "./native-process-lineage.js";
+import { mergeNativeProcessEvidence, nativeProcessEvidence, observeClaudePaneRuntime, listNativeProcessesOrThrow, listNativeProcesses, type NativeProcessLister } from "./native-process-lineage.js";
 import { validateResumeToken } from "./resume-token-validation.js";
-import { readProcessTable } from "./process-table.js";
+import { readProcessTable, readProcessTableCensusNow } from "./process-table.js";
+import type { HomeRuntime } from "./seat-runtime-home.js";
+import { readSeatClaudeMcp, type ClaudeMcp } from "./claude-mcp.js";
+import { ObservationPass } from "./process-observation-pass.js";
+import { observeSolePane } from "./pane-binding-observation.js";
+import { communityHarnessOf } from "./built-in-runtimes.js";
 
 export interface ResumeRefreshSession {
+  /** The seat, when known, so its own runtime home is read. */
+  nodeId?: string;
   sessionId: string;
   sessionName: string;
   runtime: string | null;
   resumeType: string | null;
   resumeToken: string | null;
   cwd?: string | null;
+  /** The community harness this session was launched for, when one was. */
+  communityHarness?: string | null;
 }
 
 interface ResumeMetadataRefresherDeps {
   sessionRegistry: SessionRegistry;
+  /** A seat's own runtime home from its member or rig `env:`, when it declares one. */
+  seatHome?: (nodeId: string, runtime: HomeRuntime) => string | undefined;
   tmuxAdapter: TmuxAdapter;
   listProcesses?: () => Array<{ pid: number; ppid: number; command: string }> | Promise<Array<{ pid: number; ppid: number; command: string }>>;
-  readCodexThreadIdByPid?: (pid: number, identity?: string, report?: CodexCaptureReporter) => Promise<string | undefined> | string | undefined;
-  probeClaudeResume?: (sessionName: string, resumeToken: string, cwd?: string | null) => Promise<"resumable" | "not_resumable" | "inconclusive">;
+  readCodexThreadIdByPid?: (pid: number, identity?: string, report?: CodexCaptureReporter, home?: string) => Promise<string | undefined> | string | undefined;
+  /** `configDir` is the seat's own Claude config dir, passed only when it declares one. */
+  probeClaudeResume?: (sessionName: string, resumeToken: string, cwd?: string | null, configDir?: string, claudeMcp?: ClaudeMcp) => Promise<"resumable" | "not_resumable" | "inconclusive">;
   resolveHomeDirByPid?: ResolveHomeDirByPid;
   sleep?: (ms: number) => Promise<void>;
   homeDir?: string;
@@ -50,6 +63,8 @@ interface ResumeMetadataRefresherDeps {
   };
   /** #421 — start time of the pane's current Claude process; a sidecar sampled earlier is not used. */
   claudeProcessStartedAt?: ResumeTokenCaptureDeps["claudeProcessStartedAt"];
+  /** One fresh identity lister per seat, shared only within a snapshot refresh. */
+  claudeStartedAtForPass?: (pass: ObservationPass) => NonNullable<ResumeTokenCaptureDeps["claudeProcessStartedAt"]>;
   /** Provider root used by the daemon's Claude launches; no scan of other homes. */
   claudeConfigDir?: string;
   listClaudeProcesses?: NativeProcessLister;
@@ -62,14 +77,16 @@ export class ResumeMetadataRefresher {
   private sessionRegistry: SessionRegistry;
   private tmuxAdapter: TmuxAdapter;
   private listProcesses: () => Array<{ pid: number; ppid: number; command: string }> | Promise<Array<{ pid: number; ppid: number; command: string }>>;
-  private readCodexThreadIdByPid: (pid: number, identity?: string, report?: CodexCaptureReporter) => Promise<string | undefined> | string | undefined;
-  private probeClaudeResume: (sessionName: string, resumeToken: string, cwd?: string | null) => Promise<"resumable" | "not_resumable" | "inconclusive">;
+  private readCodexThreadIdByPid: (pid: number, identity?: string, report?: CodexCaptureReporter, home?: string) => Promise<string | undefined> | string | undefined;
+  private probeClaudeResume: (sessionName: string, resumeToken: string, cwd?: string | null, configDir?: string, claudeMcp?: ClaudeMcp) => Promise<"resumable" | "not_resumable" | "inconclusive">;
   private resolveHomeDirByPid: ResolveHomeDirByPid;
   private sleep: (ms: number) => Promise<void>;
   private homeDir: string;
   private contextUsageStore: ResumeMetadataRefresherDeps["contextUsageStore"] | null;
   private claudeProcessStartedAt: ResumeMetadataRefresherDeps["claudeProcessStartedAt"] | null;
+  private claudeStartedAtForPass: ResumeMetadataRefresherDeps["claudeStartedAtForPass"];
   private claudeConfigDir: string;
+  private seatHome?: (nodeId: string, runtime: HomeRuntime) => string | undefined;
   private listClaudeProcesses: NativeProcessLister | undefined;
 
   constructor(deps: ResumeMetadataRefresherDeps) {
@@ -82,21 +99,30 @@ export class ResumeMetadataRefresher {
     // with bounded PID-home caching — zero `ps eww` for the common case (298
     // resolve_home spans, mean 8.24s, in one live slow-span sample). An injected
     // readCodexThreadIdByPid (tests, adoption paths) is untouched.
-    const threadIdResolver = new CodexThreadIdResolver({
-      defaultHome: deps.homeDir ?? os.homedir(),
-      codexHome: deps.codexHome,
-      resolveHomeDirByPid: this.resolveHomeDirByPid,
-    });
+    // One resolver per Codex home: a seat with its own CODEX_HOME logs its threads there.
+    const resolvers = new Map<string, CodexThreadIdResolver>();
+    const resolverFor = (home: string | undefined) => {
+      const selected = home ?? deps.codexHome;
+      let resolver = resolvers.get(selected ?? "");
+      if (!resolver) {
+        resolver = new CodexThreadIdResolver({ defaultHome: deps.homeDir ?? os.homedir(), codexHome: selected,
+          resolveHomeDirByPid: this.resolveHomeDirByPid });
+        resolvers.set(selected ?? "", resolver);
+      }
+      return resolver;
+    };
     // S10 follow-on: identity is REQUIRED on resolve(); an identity-less read routes EXPLICITLY
     // through the named ungated escape hatch — never a silent fallback (r1 owed item 3).
     this.readCodexThreadIdByPid = deps.readCodexThreadIdByPid
-      ?? ((pid, identity, report) => identity === undefined ? threadIdResolver.resolveUngatedLegacy(pid, report) : threadIdResolver.resolve(pid, identity, report));
-    this.probeClaudeResume = deps.probeClaudeResume ?? ((sessionName, resumeToken, cwd) => this.defaultProbeClaudeResume(sessionName, resumeToken, cwd));
+      ?? ((pid, identity, report, home) => identity === undefined ? resolverFor(home).resolveUngatedLegacy(pid, report) : resolverFor(home).resolve(pid, identity, report));
+    this.probeClaudeResume = deps.probeClaudeResume ?? ((sessionName, resumeToken, cwd, configDir, claudeMcp) => this.defaultProbeClaudeResume(sessionName, resumeToken, cwd, configDir, claudeMcp));
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.homeDir = deps.homeDir ?? os.homedir();
     this.contextUsageStore = deps.contextUsageStore ?? null;
     this.claudeProcessStartedAt = deps.claudeProcessStartedAt ?? null;
+    this.claudeStartedAtForPass = deps.claudeStartedAtForPass;
     this.claudeConfigDir = deps.claudeConfigDir ?? process.env.CLAUDE_CONFIG_DIR ?? nodePath.join(this.homeDir, ".claude");
+    this.seatHome = deps.seatHome;
     this.listClaudeProcesses = deps.listClaudeProcesses;
   }
 
@@ -134,14 +160,24 @@ export class ResumeMetadataRefresher {
     },
   ): Promise<void> {
     const fillNullOnly = opts?.fillNullOnly === true;
+    const claudePass = fillNullOnly ? new ObservationPass() : undefined;
+    const claudeStartedAt = claudePass && this.claudeStartedAtForPass
+      ? this.claudeStartedAtForPass(claudePass) : this.claudeProcessStartedAt;
     // Snapshot-time discovery is SINGLE-ATTEMPT (mini-req 2): the 8-attempt
     // 250ms-sleep loop exists for the adoption boundary racing a booting codex;
     // on a recurring tick it multiplied `ps` spawns per seat, forever.
     const captureOpts = { attempts: fillNullOnly ? 1 : undefined, listProcesses: opts?.listProcesses };
     for (const session of sessions) {
       if (this.stopped.signal.aborted) return;
+      const harness = communityHarnessOf(session.communityHarness, session.runtime);
+      if (harness) {
+        // #4551: a launcher that names its conversation only later wrote its record after the launch wait. Only this
+        // session's own launch attempt is read, through the same checks, and only into an empty token.
+        if (!session.resumeToken) this.sessionRegistry.fillLateLaunchRecord(session.sessionId, harness);
+        continue;
+      }
       if (session.runtime === "codex") {
-        const sessionCaptureOpts = { ...captureOpts, sessionId: session.sessionId };
+        const sessionCaptureOpts = { ...captureOpts, sessionId: session.sessionId, nodeId: session.nodeId };
         if (session.resumeToken) {
           // OPR.0.4.3.20 FR-6.1 — lightweight equal-value freshness RE-STAMP on the
           // periodic (fill-null) path so a present-and-still-valid token does not age
@@ -172,7 +208,7 @@ export class ResumeMetadataRefresher {
 
       if (session.runtime === "claude-code") {
         if (!fillNullOnly) {
-          const current = await this.captureClaudeSessionId(session);
+          const current = await this.captureClaudeSessionId(session.sessionName, session);
           if (current && this.sessionRegistry.resumeTokenMatches(session.sessionId, "claude_id", current)) {
             this.sessionRegistry.markResumeProbeResult(session.sessionId, "resumable");
             continue;
@@ -187,10 +223,14 @@ export class ResumeMetadataRefresher {
           // `scrape` provenance (rank 0) fills a null slot and never clobbers a
           // higher-trust adoption/hook/operator token (the FR-3 rank guard).
           const sidecar = this.contextUsageStore?.readSidecar(session.sessionName);
-          if (sidecar?.ok) {
+          if (fillNullOnly && sidecar && !sidecar.ok && sidecar.reason === "missing_sidecar") {
+            const token = await this.captureClaudeSessionId(session.sessionName, { ...session,
+              listProcesses: claudePass?.lister(this.listClaudeProcesses ?? listNativeProcessesOrThrow, this.listClaudeProcesses ?? listNativeProcesses) });
+            if (token) this.sessionRegistry.updateResumeToken(session.sessionId, "claude_id", token, "scrape");
+          } else if (sidecar?.ok) {
             const token = sidecar.data.session_id;
             if (typeof token === "string" && token.trim().length > 0
-              && !(await isClaudeSidecarFromEarlierProcess(sidecar.data.sampled_at, session.sessionName, this.claudeProcessStartedAt))) {
+              && !(await isClaudeSidecarFromEarlierProcess(sidecar.data.sampled_at, session.sessionName, claudeStartedAt))) {
               this.sessionRegistry.updateResumeToken(session.sessionId, "claude_id", token.trim(), "scrape");
             }
           }
@@ -214,13 +254,29 @@ export class ResumeMetadataRefresher {
           if (sidecar?.ok) {
             const derived = sidecar.data.session_id;
             if (typeof derived === "string" && derived.trim().length > 0 && derived.trim() === session.resumeToken
-              && !(await isClaudeSidecarFromEarlierProcess(sidecar.data.sampled_at, session.sessionName, this.claudeProcessStartedAt))) {
+              && !(await isClaudeSidecarFromEarlierProcess(sidecar.data.sampled_at, session.sessionName, claudeStartedAt))) {
               this.sessionRegistry.markResumeProbeResult(session.sessionId, "resumable");
             }
           }
           continue;
         }
-        const probe = await this.probeClaudeResume(session.sessionName, session.resumeToken, session.cwd ?? null);
+        // A seat with its own Claude config dir keeps its conversations there, so the probe looks there.
+        const seatHome = session.nodeId ? this.seatHome?.(session.nodeId, "claude-code") : undefined;
+        let claudeMcp: ClaudeMcp | undefined;
+        try {
+          claudeMcp = session.nodeId ? readSeatClaudeMcp(this.sessionRegistry.db, session.nodeId) : undefined;
+        } catch {
+          // A probe must not restore normal MCP loading when the saved choice is unreadable.
+          // Keep the token and let shutdown proceed, just as an inconclusive probe does.
+          this.sessionRegistry.markResumeProbeResult(session.sessionId, "inconclusive");
+          this.log(`[resume-metadata] skipped Claude probe for ${session.sessionName}: saved claude_mcp could not be read`);
+          continue;
+        }
+        const probe = await (claudeMcp
+          ? this.probeClaudeResume(session.sessionName, session.resumeToken, session.cwd ?? null, seatHome, claudeMcp)
+          : seatHome
+          ? this.probeClaudeResume(session.sessionName, session.resumeToken, session.cwd ?? null, seatHome)
+          : this.probeClaudeResume(session.sessionName, session.resumeToken, session.cwd ?? null));
         // OPR.0.4.3.20 FR-6 §2.1b — record the probe result WITHOUT clearing:
         // `not_resumable`/`inconclusive` marks the present token stale (the plan
         // surfaces it as `stale — re-verify`), `resumable` stamps freshness. The
@@ -231,31 +287,29 @@ export class ResumeMetadataRefresher {
     }
   }
 
-  /** Shutdown-only read, bounded to the stable foreground Claude process's own
-   * file. A same-name file or launch argument cannot identify the post-/clear
-   * conversation. Missing/ambiguous observations retain the legacy fallback. */
-  private async captureClaudeSessionId(session: ResumeRefreshSession): Promise<string | undefined> {
+  /** Read the stable foreground Claude process's own PID file, in its selected config home.
+   * A native title or launch argument cannot identify the current conversation. Missing/ambiguous evidence stays absent. */
+  async captureClaudeSessionId(sessionName: string, opts?: { nodeId?: string; cwd?: string | null; listProcesses?: NativeProcessLister }): Promise<string | undefined> {
     try {
-      const input = { target: session.sessionName, tmux: this.tmuxAdapter, listProcesses: this.listClaudeProcesses };
+      const nodeId = opts?.nodeId ?? this.sessionRegistry.findResumeContextByName(sessionName)?.nodeId;
+      let target = nodeId ? this.sessionRegistry.getBindingForNode(nodeId)?.tmuxPane : undefined;
+      if (target && !(await this.tmuxAdapter.listPanes(sessionName, true)).some(pane => pane.id === target)) return undefined;
+      if (!target) {
+        const pane = await observeSolePane({ listPanes: name => this.tmuxAdapter.listPanes(name, true) }, sessionName);
+        if (!pane.ok) return undefined;
+        target = pane.pane;
+      }
+      const input = { target, tmux: this.tmuxAdapter, listProcesses: opts?.listProcesses ?? this.listClaudeProcesses };
       const first = await observeClaudePaneRuntime(input);
       if (!first) return undefined;
-      const started = Date.parse(first.process.startedAt ?? "");
-      if (!Number.isFinite(started)) return undefined;
-      const configDir = nodePath.resolve(session.cwd ?? process.cwd(), this.claudeConfigDir);
-      const file = nodePath.join(configDir, "sessions", `${first.process.pid}.json`);
-      const fd = fs.openSync(file, "r");
-      let record: { name?: unknown; sessionId?: unknown };
-      try {
-        const stat = fs.fstatSync(fd);
-        // A leftover file for a reused PID is not current-process evidence.
-        if (!stat.isFile() || stat.size > 64 * 1024 || stat.mtimeMs < started) return undefined;
-        record = JSON.parse(fs.readFileSync(fd, "utf8"));
-      } finally { fs.closeSync(fd); }
-      if (record?.name !== session.sessionName) return undefined;
-      const valid = validateResumeToken("claude-code", record.sessionId);
-      if (!valid.ok) return undefined;
+      const seatHome = nodeId ? this.seatHome?.(nodeId, "claude-code") : undefined;
+      const configDir = nodePath.resolve(opts?.cwd ?? process.cwd(), seatHome ?? this.claudeConfigDir);
+      const token = readClaudePidSessionId({ configDir, pid: first.process.pid, startedAt: first.process.startedAt });
+      if (!token) return undefined;
       const final = await observeClaudePaneRuntime(input);
-      return final?.fingerprint === first.fingerprint ? valid.token : undefined;
+      if (!final || !mergeNativeProcessEvidence(nativeProcessEvidence(first), nativeProcessEvidence(final))) return undefined;
+      // A pane moved to another session mid-capture shows that session's process, so membership is read again last.
+      return (await this.tmuxAdapter.listPanes(sessionName, true)).some(pane => pane.id === target) ? token : undefined;
     } catch { return undefined; }
   }
 
@@ -281,9 +335,12 @@ export class ResumeMetadataRefresher {
     opts?: {
       attempts?: number;
       sessionId?: string;
+      /** The seat, so its own CODEX_HOME is searched when it declares one. */
+      nodeId?: string;
       listProcesses?: () => Promise<Array<{ pid: number; ppid: number; command: string }>>;
     },
   ): Promise<string | undefined> {
+    const seatHome = opts?.nodeId ? this.seatHome?.(opts.nodeId, "codex") : undefined;
     if (this.stopped.signal.aborted) return undefined;
     const state = this.captureState(sessionTarget, opts?.sessionId);
     const report = (reason: string, count?: number) => {
@@ -315,7 +372,7 @@ export class ResumeMetadataRefresher {
             reason = "no_log_row"; count = undefined;
             const threadId = await this.readCodexThreadIdByPid(codexPid, identity, diagnostic => {
               reason = diagnostic.reason; count = diagnostic.count;
-            });
+            }, seatHome);
             if (ctrl.signal.aborted) return undefined;
             if (threadId) return threadId;
           }
@@ -353,11 +410,15 @@ export class ResumeMetadataRefresher {
     sessionName: string,
     resumeToken: string,
     cwd?: string | null,
+    configDir?: string,
+    claudeMcp?: ClaudeMcp,
   ): Promise<"resumable" | "not_resumable" | "inconclusive"> {
-    const command = buildNativeResumeCommand("claude-code", resumeToken, sessionName);
-    if (!command) {
+    const resume = buildNativeResumeCommand("claude-code", resumeToken, sessionName, undefined, undefined, claudeMcp);
+    if (!resume) {
       return "not_resumable";
     }
+    // A leading assignment, as the classic launch uses, so an rc alias or function for `claude` still resolves.
+    const command = configDir ? `CLAUDE_CONFIG_DIR=${shellQuote(configDir)} ${resume}` : resume;
 
     const probeSession = `rigged-refresh-${sanitizeTmuxName(sessionName)}-${Date.now().toString(36)}`;
     const create = this.tmuxAdapter.deliveryGuard
@@ -445,11 +506,12 @@ export async function defaultListProcesses(): Promise<Array<{ pid: number; ppid:
  *  empty SUCCESS for the whole freshness window (r2's discriminator: 0 rows
  *  cached while 520 were live). The lenient variant keeps its contract for
  *  the direct per-call consumers that want best-effort. */
-export async function defaultListProcessesStrict(): Promise<Array<{ pid: number; ppid: number; command: string; startedAt: string }>> {
+export async function defaultListProcessesStrict(opts?: { fresh?: boolean }): Promise<Array<{ pid: number; ppid: number; command: string; startedAt: string }>> {
   // startedAt = the process START TIME — the identity half of pid+start-time
   // (r1's pid-reuse remedy): a reused pid changes it, so a consumer
   // holding last cycle's identity can invalidate without any extra spawn.
-  const rows = await runAsyncSite("resume_metadata.list_processes", readProcessTable);
+  const rows = await runAsyncSite("resume_metadata.list_processes",
+    opts?.fresh ? () => readProcessTableCensusNow().then((census) => census.rows) : readProcessTable);
   return rows.map(({ pid, ppid, startedAt, command }) => ({ pid, ppid, startedAt, command }));
 }
 
@@ -504,4 +566,25 @@ function resolveProbeCwd(cwd: string | null | undefined, homeDir: string): strin
     return process.cwd();
   }
   return cwd;
+}
+
+/** The conversation a Claude process holds now, from Claude's own `<configDir>/sessions/<pid>.json` (read only): its
+ *  session id when the file is a regular file of at most 64 KiB written after the process started (a leftover for a
+ *  reused PID is not evidence); else undefined. The name is a conversation title, not a seat identity. /clear rotates
+ *  the id without replacing the process, so the launch argv can't tell it. Callers bracket it with equal process observations. */
+export function readClaudePidSessionId(input: { configDir: string; pid: number; startedAt: string | null | undefined }): string | undefined {
+  try {
+    const started = Date.parse(input.startedAt ?? "");
+    if (!Number.isFinite(started)) return undefined;
+    const file = nodePath.join(input.configDir, "sessions", `${input.pid}.json`);
+    const fd = fs.openSync(file, "r");
+    let record: { sessionId?: unknown };
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.size > 64 * 1024 || stat.mtimeMs < started) return undefined;
+      record = JSON.parse(fs.readFileSync(fd, "utf8"));
+    } finally { fs.closeSync(fd); }
+    const valid = validateResumeToken("claude-code", record?.sessionId);
+    return valid.ok ? valid.token : undefined;
+  } catch { return undefined; }
 }

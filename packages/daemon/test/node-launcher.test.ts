@@ -81,6 +81,25 @@ describe("NodeLauncher", () => {
     return { rig, node };
   }
 
+  it("records the folder each launch starts the seat in: a run's own folder, else the saved one", async () => {
+    const rig = rigRepo.createRig("r01");
+    const saved = "/saved/folder", run = "/run/folder";
+    const moved = rigRepo.addNode(rig.id, "dev1-impl", { runtime: "claude-code", cwd: saved });
+    const stays = rigRepo.addNode(rig.id, "dev2-impl", { runtime: "claude-code", cwd: saved });
+    const createSpy = vi.fn<(name: string, cwd?: string) => Promise<TmuxResult>>().mockResolvedValue({ ok: true });
+    const launcher = createLauncher(mockTmuxAdapter({ createSession: createSpy }));
+
+    expect((await launcher.launchNode(rig.id, "dev1-impl", { cwd: run })).ok).toBe(true);
+    expect((await launcher.launchNode(rig.id, "dev2-impl")).ok).toBe(true);
+
+    const launchedIn = (nodeId: string) => (db.prepare("SELECT launched_cwd FROM sessions WHERE node_id = ?").get(nodeId) as { launched_cwd: string | null }).launched_cwd;
+    expect(launchedIn(moved.id)).toBe(run);
+    expect(launchedIn(stays.id)).toBe(saved);
+    // The run's folder is this launch's only: the seat's saved folder is unchanged.
+    expect(rigRepo.getRig(rig.id)!.nodes.find((n) => n.id === moved.id)!.cwd).toBe(saved);
+    expect(createSpy.mock.calls.map((call) => call[1])).toEqual([run, saved]);
+  });
+
   it("a missing pane at registration immediately projects attention", async () => {
     const { rig } = seedRigWithNode();
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -193,10 +212,42 @@ describe("NodeLauncher", () => {
       OPENRIG_NODE_ID: expect.any(String),
       OPENRIG_SESSION_NAME: "r00-test-rig-dev-qa",
       OPENRIG_RUNTIME: "codex",
+      OPENRIG_AGENT_LOGICAL_ID: "dev-qa",
       OPENRIG_OCCUPANT_GENERATION: expect.any(String),
       OPENRIG_URL: "http://127.0.0.1:7644",
       OPENRIG_ACTIVITY_HOOK_TOKEN: "secret-token",
     });
+  });
+
+  it("passes a dynamically added node's logicalId and permissionPolicy to its launch", async () => {
+    const rig = rigRepo.createRig("r03");
+    rigRepo.addNode(rig.id, "investigator", {
+      role: "worker",
+      runtime: "kimchi-tui",
+      permissionPolicy: "builtin:auto",
+    });
+    const createSpy = vi.fn<(name: string, cwd?: string, env?: Record<string, string>) => Promise<TmuxResult>>()
+      .mockResolvedValue({ ok: true });
+    const launcher = createLauncher(mockTmuxAdapter({ createSession: createSpy }));
+
+    await launcher.launchNode(rig.id, "investigator");
+
+    expect(createSpy.mock.calls[0]![2]).toMatchObject({
+      OPENRIG_AGENT_LOGICAL_ID: "investigator",
+      OPENRIG_PERMISSION_POLICY: "builtin:auto",
+    });
+  });
+
+  it("omits OPENRIG_PERMISSION_POLICY (not an empty string) when the node has no member-level override", async () => {
+    const { rig } = seedRigWithNode(); // seeded with no permissionPolicy
+    const createSpy = vi.fn<(name: string, cwd?: string, env?: Record<string, string>) => Promise<TmuxResult>>()
+      .mockResolvedValue({ ok: true });
+    const launcher = createLauncher(mockTmuxAdapter({ createSession: createSpy }));
+
+    await launcher.launchNode(rig.id, "dev1-impl");
+
+    expect(createSpy.mock.calls[0]![2]).toMatchObject({ OPENRIG_AGENT_LOGICAL_ID: "dev1-impl" });
+    expect(createSpy.mock.calls[0]![2]).not.toHaveProperty("OPENRIG_PERMISSION_POLICY");
   });
 
   it("carries the exact prelaunch reservation into tmux and registers that same generation", async () => {
@@ -304,6 +355,38 @@ describe("NodeLauncher", () => {
     if (!result.ok) {
       expect(result.code).toBe("already_bound");
     }
+  });
+
+  it("#3253: processLimitsMode is passed through to createSession, and its absence keeps the fresh default", async () => {
+    const { rig } = seedRigWithNode();
+    const createSpy = vi.fn(async (..._args: unknown[]) => ({ ok: true as const }));
+    const tmux = mockTmuxAdapter({ createSession: createSpy as never });
+    await createLauncher(tmux).launchNode(rig.id, "dev1-impl", { processLimitsMode: "recovery" });
+    expect(createSpy.mock.calls[0]![3]).toEqual({ processLimitsMode: "recovery" });
+
+    const other = rigRepo.createRig("r02");
+    rigRepo.addNode(other.id, "dev1-impl", { role: "worker", runtime: "claude-code" });
+    await createLauncher(tmux).launchNode(other.id, "dev1-impl");
+    expect(createSpy.mock.calls[1]![3]).toBeUndefined();
+  });
+
+  it("#3253: a launch that went on without the limit carries the notice", async () => {
+    const { rig } = seedRigWithNode();
+    const notice = { state: "not_applied" as const, kind: "unverified" as const, retryable: true,
+      reason: "the user manager timed out", requested: { tasksMax: 256 } };
+    const launcher = createLauncher(mockTmuxAdapter({ createSession: async () => ({ ok: true as const, processLimits: notice }) }));
+    const result = await launcher.launchNode(rig.id, "dev1-impl", { processLimitsMode: "recovery" });
+    expect(result).toMatchObject({ ok: true, processLimits: notice });
+  });
+
+  it("#3253: a refused fresh launch keeps code, retryable and processLimits", async () => {
+    const { rig } = seedRigWithNode();
+    const problem = { kind: "unverified" as const, reason: "the user manager timed out", requested: { tasksMax: 256 } };
+    const launcher = createLauncher(mockTmuxAdapter({ createSession: async () => ({ ok: false as const,
+      code: "process_limits_unverified", message: "not started", retryable: true, processLimits: problem }) }));
+    const result = await launcher.launchNode(rig.id, "dev1-impl");
+    expect(result).toEqual({ ok: false, code: "process_limits_unverified", message: "not started", retryable: true, processLimits: problem });
+    expect(sessionRegistry.getSessionsForRig(rig.id)).toHaveLength(0);
   });
 
   it("tmux createSession fails -> no DB rows", async () => {
@@ -585,16 +668,16 @@ describe("NodeLauncher", () => {
   describe("tmux option defaults (OPR.0.4.6.02 S1)", () => {
     it("applies option defaults to the created session and folds applier warnings", async () => {
       const { rig } = seedRigWithNode();
-      const applyToFreshSession = vi.fn(async () => ['tmux "mouse" option not set for r01-dev1-impl: boom']);
-      const applier = { applyToFreshSession } as unknown as TmuxOptionDefaultsApplier;
+      const applyToFreshSessionByScope = vi.fn(async () => ({ session: ['tmux "mouse" option not set for r01-dev1-impl: boom'], server: [] }));
+      const applier = { applyToFreshSessionByScope } as unknown as TmuxOptionDefaultsApplier;
 
       const result = await createLauncher(undefined, undefined, applier).launchNode(rig.id, "dev1-impl");
 
       expect(result.ok).toBe(true);
       if (!result.ok) throw new Error("expected ok");
       // Applied exactly once, to the just-created session name (never a pre-existing one).
-      expect(applyToFreshSession).toHaveBeenCalledTimes(1);
-      expect(applyToFreshSession).toHaveBeenCalledWith(result.sessionName);
+      expect(applyToFreshSessionByScope).toHaveBeenCalledTimes(1);
+      expect(applyToFreshSessionByScope).toHaveBeenCalledWith(result.sessionName);
       // The applier's non-fatal warnings ride the launch result.
       expect(result.warnings).toContain('tmux "mouse" option not set for r01-dev1-impl: boom');
     });

@@ -8,8 +8,10 @@ import { SessionRegistry } from "../src/domain/session-registry.js";
 import { PodRepository } from "../src/domain/pod-repository.js";
 import type { RigSpec } from "../src/domain/types.js";
 import {
+  diffSeatEnvKeys,
   mergeSeatEnv,
   parseSeatEnvAssignment,
+  parseSeatEnvKeys,
   seatEnvLaunchVars,
   SEAT_ENV_KEYS_VAR,
 } from "../src/domain/seat-env.js";
@@ -89,6 +91,12 @@ describe("--env KEY=VALUE", () => {
 });
 
 describe("merging", () => {
+  it("separates dropped keys from launch-level values that replace a declaration", () => {
+    const previous = parseSeatEnvKeys("DROPPED,SHARED,HOME,OPENRIG_NODE_ID,TMUX,TMUX_PANE,bad-key,SHARED");
+    expect(diffSeatEnvKeys(previous, { SHARED: "next", HOME: "/launch", [SEAT_ENV_KEYS_VAR]: "SHARED" }))
+      .toEqual({ nextDeclaredKeys: ["SHARED"], remove: ["DROPPED"], reconcile: { HOME: "/launch" } });
+  });
+
   it("applies rig, then member, then a one-off override", () => {
     expect(mergeSeatEnv({ A: "rig", B: "rig" }, { B: "member", C: "member" }, { C: "override" }))
       .toEqual({ A: "rig", B: "member", C: "override" });
@@ -122,5 +130,24 @@ describe("persisted env", () => {
     const members = exported.pods[0]!.members;
     expect(members.find((m) => m.id === "impl")!.env).toEqual({ SHARED: "member", ONLY_MEMBER: "m" });
     expect(members.find((m) => m.id === "plain")!.env).toBeUndefined();
+  });
+
+  it("leaves a runtime home that isn't an absolute path out of what the seat's process gets, and still exports it", () => {
+    db = createFullTestDb();
+    const rigRepo = new RigRepository(db);
+    const podRepo = new PodRepository(db);
+    const rig = rigRepo.createRig("home-rig");
+    const pod = podRepo.createPod(rig.id, "dev", "Dev");
+    const impl = rigRepo.addNode(rig.id, "dev.impl", { runtime: "claude-code", podId: pod.id, agentRef: "local:a", profile: "p", cwd: ".",
+      env: { CLAUDE_CONFIG_DIR: "relative/claude", OTHER: "kept" } });
+    const plain = rigRepo.addNode(rig.id, "dev.plain", { runtime: "codex", podId: pod.id, agentRef: "local:b", profile: "p", cwd: "." });
+    rigRepo.setRigEnv(rig.id, { CLAUDE_CONFIG_DIR: "/homes/rig-claude", CODEX_HOME: "/homes/rig-codex" });
+
+    // The member's relative value is reported as ignored and shadows the rig's, so the seat gets neither.
+    expect(rigRepo.getEffectiveSeatEnv(impl.id)).toEqual({ OTHER: "kept", CODEX_HOME: "/homes/rig-codex" });
+    expect(rigRepo.getEffectiveSeatEnv(plain.id)).toEqual({ CLAUDE_CONFIG_DIR: "/homes/rig-claude", CODEX_HOME: "/homes/rig-codex" });
+
+    const exported = new RigSpecExporter({ rigRepo, sessionRegistry: new SessionRegistry(db), podRepo }).exportRig(rig.id) as RigSpec;
+    expect(exported.pods[0]!.members.find((m) => m.id === "impl")!.env).toEqual({ CLAUDE_CONFIG_DIR: "relative/claude", OTHER: "kept" });
   });
 });

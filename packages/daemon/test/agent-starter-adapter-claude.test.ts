@@ -34,7 +34,8 @@ function mockTmux(): TmuxAdapter {
     hasSession: vi.fn(async () => true),
     listSessions: vi.fn(async () => []),
     listWindows: vi.fn(async () => []),
-    listPanes: vi.fn(async () => []),
+    listPanes: vi.fn(async () => [{ id: "%1", index: 0, cwd: "/project", width: 80, height: 24, active: true }]),
+    getPanePid: vi.fn(async () => 4242),
     sendKeys: vi.fn(async () => ({ ok: true as const })),
     getPaneCommand: vi.fn(async () => "claude"),
     capturePaneContent: vi.fn(async () => ""),
@@ -93,17 +94,18 @@ describe("Agent Starter v1 vertical — real Claude adapter delivery (M2 R2)", (
     fs.mkdirSync(registryRoot, { recursive: true });
     const registryEntryPath = path.join(registryRoot, "claude-fixture-starter.yaml");
     fs.writeFileSync(registryEntryPath, CLAUDE_STARTER);
-    process.env.OPENRIG_AGENT_STARTER_ROOT = registryRoot;
+    vi.stubEnv("OPENRIG_AGENT_STARTER_ROOT", registryRoot);
 
+    let db: ReturnType<typeof createFullTestDb> | undefined;
     try {
-      const db = createFullTestDb();
+      db = createFullTestDb();
       const rigRepo = new RigRepository(db);
       const podRepo = new PodRepository(db);
       const sessionRegistry = new SessionRegistry(db);
       const eventBus = new EventBus(db);
       const tmux = mockTmux();
       const nodeLauncher = new NodeLauncher({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux });
-      const startupOrch = new StartupOrchestrator({ db, sessionRegistry, eventBus, tmuxAdapter: tmux });
+      const startupOrch = new StartupOrchestrator({ db, sessionRegistry, eventBus, tmuxAdapter: tmux, sleep: async () => {} });
 
       // Real ClaudeCodeAdapter. The fs seam is pre-loaded with the
       // registry-entry content (matching the path the resolver will hand
@@ -185,13 +187,12 @@ describe("Agent Starter v1 vertical — real Claude adapter delivery (M2 R2)", (
       // unambiguous marker the resolver passed through.
       expect(claudeMd).toContain("starter_id: claude-fixture-starter");
       expect(claudeMd).toContain("BEGIN OpenRig MANAGED BLOCK: CULTURE-default.md");
-      expect(claudeMd).toContain("Ship working product");
+      expect(claudeMd).toContain("Ship good, working product");
       expect(claudeMd).toContain("How big is the dog?");
-      expect(claudeMd).toContain("You sleep between turns.");
-
-      db.close();
+      expect(claudeMd).toContain("When a turn ends, you sleep.");
     } finally {
-      delete process.env.OPENRIG_AGENT_STARTER_ROOT;
+      vi.unstubAllEnvs();
+      db?.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

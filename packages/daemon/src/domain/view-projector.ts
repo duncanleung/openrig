@@ -1,8 +1,10 @@
-import type { ProjectRead } from "./workspace/project-read.js";
+import { projectIds, type ProjectRead } from "./workspace/project-read.js";
 import type Database from "better-sqlite3";
-import { lastMeaningfulTransition } from "./queue-waiting.js";
-import { derivePickup } from "./queue-pickup.js";
+import { lastInboxCheckInAt, lastMeaningfulTransition } from "./queue-waiting.js";
+import { derivePickup, readPickupCompaction } from "./queue-pickup.js";
+import { ACTIVE_QUEUE_STATES } from "./queue-repository.js";
 import { ulid } from "ulid";
+import { keptHandoffRecordSqlFor, replyLinkedNoteSqlFor } from "./queue-transition-log.js";
 import type { EventBus } from "./event-bus.js";
 import { buildExecutionView, type ExecutionViewDeps } from "./execution-view.js";
 
@@ -53,6 +55,10 @@ interface ViewShowOptions {
   limit?: number;
   mission?: string;
   project?: ProjectRead | null;
+  /** With `project`: every current and former id the catalogued projects claim. */
+  cataloguedProjectIds?: readonly string[];
+  /** The execution view's caller: an aborted signal skips a queued build and stops a running one at its next window. */
+  signal?: AbortSignal;
 }
 
 export interface CustomView {
@@ -123,6 +129,10 @@ export class ViewProjector {
   setExecutionDeps(deps: ExecutionViewDeps): void {
     this.executionDeps = deps;
   }
+  // Execution builds run one at a time, in arrival order, each reading fresh when it starts: a build holds a full
+  // candidate array through its Git awaits, so two must not overlap. A failed build never blocks the next one.
+  // This queue is the projector's own; other views and other routes do not wait on it.
+  private executionTail: Promise<unknown> = Promise.resolve();
 
   /**
    * Run a view by name. Built-in names (BUILT_IN_VIEW_NAMES) dispatch to
@@ -144,8 +154,18 @@ export class ViewProjector {
           "execution view deps are not wired on this daemon (setExecutionDeps was never called)",
         );
       }
-      return buildExecutionView(opts?.project ? { ...this.executionDeps, slicesRoot: () => opts.project!.missionsRoot } : this.executionDeps, { mission: opts?.mission, rig: opts?.rig, project: opts?.project?.id })
-        .then(doc => ({ viewName: "execution", generatedAt: this.now().toISOString(), rows: [doc], rowCount: 1 }));
+      const build = () => {
+        opts?.signal?.throwIfAborted();
+        const deps = this.executionDeps!;
+        return buildExecutionView(opts?.project ? { ...deps, slicesRoot: () => opts.project!.missionsRoot } : deps, { mission: opts?.mission, rig: opts?.rig, project: opts?.project?.id, signal: opts?.signal,
+          ...(opts?.project ? { projectIds: projectIds(opts.project), cataloguedProjectIds: opts.cataloguedProjectIds, aliasWarnings: opts.project.aliasWarnings } : {}) })
+          .then(doc => ({ viewName: "execution" as const, generatedAt: this.now().toISOString(), rows: [doc], rowCount: 1 }));
+      };
+      // A caller inside a transaction keeps its uncommitted visibility: its build starts now, outside the queue.
+      if (this.executionDeps.db.inTransaction) return build();
+      const job = this.executionTail.then(build);
+      this.executionTail = job.catch(() => undefined);
+      return job;
     }
     if ((BUILT_IN_VIEW_NAMES as readonly string[]).includes(viewName)) {
       return this.runBuiltIn(viewName as BuiltInViewName, opts?.rig, limit);
@@ -202,6 +222,10 @@ export class ViewProjector {
         const receipt = derivePickup({
           lastMeaningfulAt: lastMeaningfulTransition(this.db, String(r.qitem_id))?.at,
           activity: activity?.activity, needsInput: activity?.needsInput.count, needsInputReason: activity?.needsInput.reason,
+          backgroundWork: activity?.backgroundWork ?? null,
+          compaction: readPickupCompaction(this.executionDeps?.pickupCompaction, String(r.destination_session)),
+          inboxCheckInAt: () => lastInboxCheckInAt(this.db, String(r.destination_session)),
+          personWait: (sinceMs, untilMs) => this.executionDeps?.personWait?.(String(r.destination_session), sinceMs, untilMs) ?? null,
           state: String(r.state),
           claimedAt: (r.claimed_at as string | null) ?? null,
           lastHeartbeat: (r.last_heartbeat as string | null) ?? null,
@@ -286,17 +310,19 @@ export class ViewProjector {
         params = [...rigParams, limit];
         break;
       case "held":
-        // state = 'blocked' OR blocked_on is non-null.
+        // state = 'blocked' OR blocked_on is non-null, limited to active rows: closing a row keeps
+        // its blocked_on, so without the filter finished rows stay held forever (#4006).
         sql = `
           SELECT qitem_id, source_session, destination_session, state, blocked_on, ts_updated, body
           FROM queue_items
           WHERE (state = 'blocked' OR blocked_on IS NOT NULL)
+            AND state IN (${ACTIVE_QUEUE_STATES.map(() => "?").join(", ")})
             AND ${fixtureClause}
             ${rigClause}
           ORDER BY ts_updated DESC
           LIMIT ?
         `;
-        params = [...rigParams, limit];
+        params = [...ACTIVE_QUEUE_STATES, ...rigParams, limit];
         break;
       case "activity": {
         // Recent transitions joined with qitem state. Fixture-clause must
@@ -319,6 +345,8 @@ export class ViewProjector {
           JOIN queue_items q ON t.qitem_id = q.qitem_id
           WHERE ${fixtureClauseQI}
             ${rigClauseQI}
+            AND NOT ${keptHandoffRecordSqlFor(this.db, "queue_transitions", "t")}
+            AND NOT ${replyLinkedNoteSqlFor(this.db, "queue_transitions", "t")}
           ORDER BY t.ts DESC
           LIMIT ?
         `;
@@ -341,9 +369,11 @@ export class ViewProjector {
   }
 
   private runCustom(view: CustomView, limit: number): ViewQueryResult {
-    // Custom view definitions are operator-supplied SQL. Append LIMIT if
-    // the operator's SQL does not already include one. We do not parse SQL;
-    // operators are responsible for the definition's correctness.
+    // Custom definitions are operator-supplied SQL, stored unchanged. This method appends LIMIT unless
+    // the text contains "limit"; that is a substring check, not SQL parsing or read-only enforcement.
+    // better-sqlite3 prepares one statement, and a returning write can run through all() when the
+    // resulting SQL is valid. Prepare and execution errors become view_query_failed. Execution uses the
+    // daemon's database connection and is not sandboxed.
     const sql = customDefinitionHasLimit(view.definition)
       ? view.definition
       : `${view.definition.trim().replace(/;$/, "")} LIMIT ${limit}`;
@@ -372,6 +402,8 @@ export class ViewProjector {
    * Register a custom view. UNIQUE on view_name; re-registration of the
    * same name updates the definition (operator-friendly: edit views.yaml,
    * re-register, get the new query).
+   *
+   * The definition is stored as given; what happens to it, and what it may be, is stated at runCustom.
    */
   registerCustomView(input: {
     viewName: string;
@@ -427,13 +459,16 @@ export class ViewProjector {
    * Used by routes/views.ts to emit view.changed when underlying state
    * changes. Phase B does not auto-evaluate; callers (route SSE handlers)
    * subscribe to event-bus events and trigger this notify.
+   *
+   * view.changed is transient: delivered to the live subscribers (the view SSE streams) and never stored, so it costs
+   * no row in the events table. `causeSeq` is the seq of the stored event that caused it (the SSE id it goes out with).
    */
-  notifyViewChanged(viewName: string, cause: string): void {
-    this.eventBus.persistWithinTransaction({
+  notifyViewChanged(viewName: string, cause: string, causeSeq?: number): void {
+    this.eventBus.publishTransient({
       type: "view.changed",
       viewName,
       cause,
-    });
+    }, causeSeq);
   }
 
   private getCustomViewByIdOrThrow(viewId: string): CustomView {

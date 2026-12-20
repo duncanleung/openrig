@@ -38,6 +38,8 @@ const EXPECTED_SKILLS = [
   "applying-a-permission-policy",
   "claude-compaction-restore",
   "delegating-work",
+  // The Press writer: one copy, the one Studio's host registers duties with.
+  "digests",
   "forming-an-openrig-mental-model",
   "loading-addressable-markdown",
   "messaging-the-human",
@@ -51,6 +53,7 @@ const EXPECTED_SKILLS = [
   "refocusing",
   "retiring-and-inheriting-a-seat",
   "retro",
+  "running-a-service",
   "seat-continuity-and-handover",
   "session-compaction-and-restore",
   // One-release compatibility redirect. The editable doctrine lives only in
@@ -93,7 +96,8 @@ describe("openrig-core plugin — manifest shape (HG-2.2)", () => {
     // Hook + skills wiring
     expect(manifest["skills"]).toBe("./skills");
     expect(manifest["hooks"]).toBe("./hooks/claude.json");
-    expect(manifest["repository"]).toMatch(/github:mvschwarz\/openrig-plugins/);
+    // An https URL: Claude's plugin directory drops a `github:` shorthand from its listing.
+    expect(manifest["repository"]).toBe("https://github.com/mvschwarz/openrig-plugins");
     expect(manifest["license"]).toBeDefined();
   });
 
@@ -357,6 +361,8 @@ describe("openrig-core plugin — hooks (HG-2.6 + HG-2.7)", () => {
       // on PreCompact), instead of depending on the drift-prone host skill copy.
       // RIG-63 GateGuard registers PreToolUse (opt-in via OPENRIG_GATEGUARD).
       "Notification", "PostCompact", "PreCompact", "PreToolUse", "SessionStart", "Stop", "UserPromptSubmit",
+      "Elicitation", "ElicitationResult", "Notification", "PermissionRequest", "PostCompact", "PostToolBatch", "PreCompact", "SessionStart",
+      "Stop", "StopFailure", "UserPromptSubmit",
     ]);
   });
 

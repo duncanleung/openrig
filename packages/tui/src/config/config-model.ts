@@ -1,5 +1,7 @@
 import { fieldLine, sectionRule, wrapDetailLines, type ContentLine } from "../detail.js";
 import type { FleetSnapshot, ViewState } from "../types.js";
+import { columns, columnIndex } from "../visual-layout.js";
+import { pairingLines } from "./pairing.js";
 
 export interface ConfigEntry {
   key: string;
@@ -51,8 +53,9 @@ const LABELS: Record<string, string> = {
   "workspace.projects_root": "Project folders", "workspace.specs_root": "Spec folders",
   "workspace.steering_path": "Steering file", "workspace.catalog_path": "Workspace catalog",
   "workspace.operator_seat_name": "Operator seat", "db.path": "Database",
+  "agents.default_receiver": "Default receiving agent", "agents.operator_session": "Receiving agent (chosen)",
   "topology.root": "Topology root", "context.root": "Context root", "skills.root": "Skills root",
-  "ui.timezone": "Timezone", "workflow.exception_routing": "Exception routing",
+  "ui.timezone": "Timezone", "ui.topology_remote_seats": "Remote topology seats", "workflow.exception_routing": "Exception routing",
   "queue.wake_retry_interval_seconds": "Retry interval", "queue.wake_retry_cap": "Retry limit",
   "queue.wake_unconfirmed_window_minutes": "Unconfirmed window", "queue.wake_swap_grace_seconds": "Post-swap grace",
   "queue.wake_human_rung": "Human escalation",
@@ -60,7 +63,8 @@ const LABELS: Record<string, string> = {
   "queue.stuck_sweep_unclaimed_age_minutes": "Unclaimed age", "policies.idle_gate_qitem.auto_register": "Auto-registration",
   "snapshots.periodic.enabled": "Periodic snapshots", "snapshots.periodic.interval_seconds": "Snapshot interval",
   "snapshots.periodic.retention_keep": "Snapshots to retain", "ui.terminal.max_live_terminals": "Legacy web terminal limit",
-  "retention.usage_samples_days": "Usage sample retention",
+  "retention.usage_samples_days": "Usage sample retention", "retention.events_days": "Event history retention (days)", "retention.closed_content_days": "Closed work content retention (days)", "retention.closed_metadata_days": "Closed work row retention (days)", "retention.erasure_ledger": "Erasure ledger file",
+  "retention.stream_days": "Stream retention (days)", "retention.stream_max_items": "Stream items kept",
   "transcripts.poll_interval_seconds": "Transcript refresh", "transcripts.lines": "Transcript lines",
   "ui.preview.refresh_interval_seconds": "Preview refresh", "ui.preview.max_pins": "Preview pins",
   "ui.preview.default_lines": "Preview lines", "context.system_world": "System world",
@@ -68,9 +72,11 @@ const LABELS: Record<string, string> = {
   "output.compact": "Compact command output",
   "output.whoami_peers": "Peers listed by whoami (compact)",
   "provider.usage_windows": "Codex and Claude usage windows",
+  "provider.selected": "Providers chosen at setup",
   "usage.pi_cost_facts": "Pi cost from persisted entries",
   "usage.pi_openrouter_charge": "OpenRouter charge for Pi requests",
   "transport.verify_input_box": "Verify by input box (Claude Code, Codex)",
+  "transport.draft_delivery": "Send to a seat with a draft at its prompt",
   "terminal.history_limit": "tmux scrollback rows",
   "ui.enabled": "Web UI",
   "health.context_pressure.warning_percent": "Context warning threshold",
@@ -125,7 +131,11 @@ export function configValue(entry: ConfigEntry, defaultValue = false): string {
   return String(v);
 }
 function clip(text: string, width: number): string {
-  return text.length <= width ? text : text.slice(0, Math.max(0, width - 1)) + "…";
+  return columns(text) <= width ? text : text.slice(0, columnIndex(text, width - 1)) + "…";
+}
+function cell(text: string, width: number): string {
+  const value = clip(text, width);
+  return value + " ".repeat(width - columns(value));
 }
 export function configListLines(entries: ConfigEntry[], width: number, selectedKey?: string): ContentLine[] {
   const room = Math.max(20, width);
@@ -133,8 +143,8 @@ export function configListLines(entries: ConfigEntry[], width: number, selectedK
   const valueWidth = Math.max(5, room - labelWidth - 16);
   return entries.map((e) => {
     const segs: NonNullable<ContentLine["segs"]> = [
-      { text: (e.key === selectedKey ? "> " : "  ") + clip(configLabel(e), labelWidth).padEnd(labelWidth) + " ", token: "bright" },
-      { text: clip(configValue(e), valueWidth).padEnd(valueWidth), token: e.visibility === "shown" ? "accentBright" : "dim", bold: true },
+      { text: (e.key === selectedKey ? "> " : "  ") + cell(configLabel(e), labelWidth) + " ", token: "bright" },
+      { text: cell(configValue(e), valueWidth), token: e.visibility === "shown" ? "accentBright" : "dim", bold: true },
       { text: " " + clip(e.source, 11), token: "dim" },
     ];
     return { text: segs.map(s => s.text).join(""), segs };
@@ -228,6 +238,8 @@ function configContentLines(state: ViewState, snap: FleetSnapshot, width: number
     { text: `Next: ${snap.connections?.nextAction ?? "rig gateway status"}` },
     { text: "Guidance only; verification contacts Slack explicitly." },
   ], width));
+  // A pairing request is decided directly here (the Feed's pairing item opens this page on it).
+  if (category === "instance") lines.push(...pairingLines(snap.pairRequests, state.configFocus, width), { text: "" });
   if (category === "display") lines.push(...wrapDetailLines([{ text: `Client timezone: ${state.timeZone} (selected at TUI start)` }], width));
   lines.push({ text: `${entries.length} settings${state.filter ? ` matching “${state.filter}”` : ""} · Enter opens full value/source` }, { text: "" });
   lines.push({ text: "  SETTING / VALUE / SOURCE · env > file > default" });
