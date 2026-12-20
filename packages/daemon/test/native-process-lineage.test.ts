@@ -457,6 +457,22 @@ describe("Claude identity with inline settings in ps output", () => {
     expect(await verifyClaudePaneProcess(input(args))).toBeNull();
     expect((await observeClaudeDelivery(input(args))).state).not.toBe("verified");
   });
+  // RIG-198: --disallowedTools AskUserQuestion is injected by operationalLaunchArgs for all managed seats.
+  // Both identity parsers must skip it (value-consuming) so the session token is still found.
+  it.each(["--session-id", "--resume"] as const)("round-trip: --disallowedTools AskUserQuestion before %s still extracts session token", async flag => {
+    const args = `--permission-mode acceptEdits --disallowedTools AskUserQuestion ${flag} ${token}`;
+    const actual = input(args);
+    expect((await verifyClaudePaneProcess(actual))?.process.pid).toBe(21);
+    expect((await observeClaudeDelivery(actual)).state).toBe("verified");
+    expect(await verifyClaudePaneProcess({ ...actual, expectedToken: "different" })).toBeNull();
+  });
+  it.each(["--session-id", "--resume"] as const)("round-trip: --disallowedTools AskUserQuestion after %s still extracts session token", async flag => {
+    const args = `--permission-mode acceptEdits ${flag} ${token} --disallowedTools AskUserQuestion`;
+    const actual = input(args);
+    expect((await verifyClaudePaneProcess(actual))?.process.pid).toBe(21);
+    expect((await observeClaudeDelivery(actual)).state).toBe("verified");
+    expect(await verifyClaudePaneProcess({ ...actual, expectedToken: "different" })).toBeNull();
+  });
 });
 
 describe("observeClaudeDelivery's idle-shell policy: delivery versus launch", () => {

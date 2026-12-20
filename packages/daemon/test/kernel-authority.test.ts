@@ -16,6 +16,7 @@ import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
 import { observeClaudePaneProcess } from "../src/domain/native-process-lineage.js";
 import { operationalLaunchArgs } from "../src/adapters/kernel-authority.js";
+import { buildNativeResumeCommand } from "../src/domain/native-resume-probe.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 import type { NodeBinding, RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
@@ -46,6 +47,8 @@ function assertGrant(command: string, runtime: string) {
     expect(command).toContain("Bash(rig:*)"); expect(command).toContain("Bash(tmux:*)");
     expect(command).toContain('"Skill"'); expect(command).not.toContain("--dangerously-skip-permissions");
     expect(command).not.toContain("skipDangerousModePermissionPrompt");
+    // RIG-198: all managed seat launches must carry --disallowedTools AskUserQuestion
+    expect(command).toContain("--disallowedTools"); expect(command).toContain("AskUserQuestion");
     const args = operationalLaunchArgs("claude-code", { kernelAuthority: true });
     expect(command).toContain(args.map(arg => ` ${shellQuote(arg)}`).join(""));
     const settings = JSON.parse(args[1]);
@@ -169,5 +172,22 @@ describe("kernel operational launch default", () => {
       expect(await observeClaudePaneProcess({ ...input, listProcesses: async () => [{ ...root, command: command + " --unknown" }] })).toBeNull();
       expect(await observeClaudePaneProcess({ ...input, expectedToken: "other", listProcesses: async () => [{ ...root, command }] })).toBeNull();
     }
+  });
+
+  // RIG-198: all 4 managed launch paths emit --disallowedTools AskUserQuestion
+  it.each(["floor", "full_bypass", "auto"] as const)("claude-code operationalLaunchArgs emits --disallowedTools AskUserQuestion for launchPosture=%s", (launchPosture) => {
+    const args = operationalLaunchArgs("claude-code", { launchPosture, nonInterruptive: false, kernelAuthority: false, teamPermissionDefault: false });
+    expect(args).toContain("--disallowedTools");
+    expect(args).toContain("AskUserQuestion");
+  });
+  it("codex operationalLaunchArgs does NOT emit --disallowedTools AskUserQuestion", () => {
+    const args = operationalLaunchArgs("codex", { kernelAuthority: true, nonInterruptive: true, launchPosture: "full_bypass" });
+    expect(args.join(" ")).not.toContain("AskUserQuestion");
+  });
+  it("buildNativeResumeCommand (interactive path) does NOT include --disallowedTools AskUserQuestion", () => {
+    // Interactive human resumes must not inherit the seat deny flag
+    const cmd = buildNativeResumeCommand("claude-code", "resume-token-abc", "my-seat");
+    expect(cmd).not.toContain("AskUserQuestion");
+    expect(cmd).not.toContain("--disallowedTools");
   });
 });

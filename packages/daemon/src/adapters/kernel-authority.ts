@@ -91,7 +91,10 @@ export function operationalLaunchArgs(runtime: string, choice: LaunchChoice): st
     return ["-c", "check_for_update_on_startup=false", ...nonInterruptiveArgs(runtime,
       choice.kernelAuthority ? { launchPosture: "full_bypass", nonInterruptive: true } : choice)];
   }
-  if (runtime === "claude-code") return withIdleCompactionOff(claudeOperationalArgs(choice), choice.managedCompaction ?? managedCompactionActive());
+  if (runtime === "claude-code") return withIdleCompactionOff(
+    [...claudeOperationalArgs(choice), "--disallowedTools", "AskUserQuestion"],
+    choice.managedCompaction ?? managedCompactionActive(),
+  );
   return choice.kernelAuthority ? [] : nonInterruptiveArgs(runtime, choice);
 }
 
