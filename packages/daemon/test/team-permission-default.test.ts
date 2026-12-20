@@ -46,6 +46,11 @@ function assertDefault(cmd: string, runtime: string) {
     expect(settings.permissions.allow).toContain("Bash(npm test:*)");
     expect(settings.permissions.allow).not.toContain("Bash(tmux:*)");
     expect(settings.permissions.allow).not.toContain("Bash(node:*)");
+    // Operator-approved seat prompt allow-list (read-only entries).
+    expect(settings.permissions.allow).toContain("Read(**/.env.local.example)");
+    expect(settings.permissions.allow).toContain("Read(**/.env.local.sample)");
+    expect(settings.permissions.allow).toContain("Read(**/RECAP.md)");
+    expect(settings.permissions.allow).toContain("Bash(rig queue list*)");
     expect(settings.permissions.ask).toBeUndefined();
     expect(settings.hooks.PreToolUse).toHaveLength(1);
     expect(settings.hooks.PreToolUse[0].matcher).toBe("Bash");
