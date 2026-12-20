@@ -506,6 +506,9 @@ ever run). Left-out rigs don't change the exit code.
       if (opts.all) {
         selectedCandidates = [...candidates];
       } else if (opts.last) {
+        // RIG-83: only rigs running when the daemon last stopped (the shutdown manifest), after the
+        // stopped-on-purpose rigs above are removed. Without a usable manifest every remaining rig is
+        // restored and the reason is pushed as a warning.
         const { selected: picked, warning: manifestWarning } = selectLastRunning(candidates.filter((c) => c.lastStop !== "down"), readShutdownManifest());
         selectedCandidates = picked;
         if (manifestWarning) warnings.push({ rigId: "", rigName: "", code: "shutdown_manifest_unreadable", message: manifestWarning });
