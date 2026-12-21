@@ -257,6 +257,7 @@ export interface RiggedConfig {
   // S02 (OPR.0.5.5.2) — standing-stuck-sweep cadence + unclaimed-obligation age (same twin).
   queue: {
     pickupStallThresholdMinutes: number;
+    hardStaleMinutes: number;
     stuckSweepIntervalSeconds: number;
     stuckSweepUnclaimedAgeMinutes: number;
     stuckSweepMaxRowsPerPass: number;
@@ -471,6 +472,7 @@ const DEFAULTS = {
   // S04 — pickup-receipt stall threshold default (twin of daemon getDefaultValue).
   queue: {
     pickupStallThresholdMinutes: 3,
+    hardStaleMinutes: 45,
     stuckSweepIntervalSeconds: 300,
     stuckSweepUnclaimedAgeMinutes: 60,
     stuckSweepMaxRowsPerPass: 200,
@@ -1490,6 +1492,7 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
     }
   },
   "queue.pickup_stall_threshold_minutes": positiveIntegerConstraint("queue.pickup_stall_threshold_minutes"),
+  "queue.hard_stale_minutes": positiveIntegerConstraint("queue.hard_stale_minutes"),
   "queue.stuck_sweep_interval_seconds": positiveIntegerConstraint("queue.stuck_sweep_interval_seconds"),
   "queue.stuck_sweep_unclaimed_age_minutes": positiveIntegerConstraint("queue.stuck_sweep_unclaimed_age_minutes"),
   "queue.stuck_sweep_max_rows_per_pass": nonNegativeIntegerConstraint("queue.stuck_sweep_max_rows_per_pass"),
@@ -1792,6 +1795,7 @@ export class ConfigStore {
       },
       queue: {
         pickupStallThresholdMinutes: v("queue.pickup_stall_threshold_minutes") as number,
+        hardStaleMinutes: v("queue.hard_stale_minutes") as number,
         stuckSweepIntervalSeconds: v("queue.stuck_sweep_interval_seconds") as number,
         stuckSweepUnclaimedAgeMinutes: v("queue.stuck_sweep_unclaimed_age_minutes") as number,
         stuckSweepMaxRowsPerPass: v("queue.stuck_sweep_max_rows_per_pass") as number,
