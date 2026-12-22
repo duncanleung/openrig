@@ -217,7 +217,8 @@ export class NativePermissionStore {
         const row = this.db.prepare("SELECT runtime, mode, actor, reason FROM node_permission_selections WHERE node_id = ?").get(nodeId) as {
           runtime: string; mode: string; actor: string; reason: string;
         } | undefined;
-        selection = { state: "available", value: row ?? null };
+        const foreignRuntime = row && row.runtime !== runtime;
+        selection = { state: "available", value: (foreignRuntime && target?.ignoreForeignRuntimeSelection) ? null : (row ?? null) };
       } catch (error) {
         selection = { state: "unavailable", error };
       }

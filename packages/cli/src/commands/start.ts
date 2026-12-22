@@ -512,7 +512,7 @@ ever run). Left-out rigs don't change the exit code.
         const { selected: picked, warning: manifestWarning } = selectLastRunning(candidates.filter((c) => c.lastStop !== "down"), readShutdownManifest());
         selectedCandidates = picked;
         if (manifestWarning) warnings.push({ rigId: "", rigName: "", code: "shutdown_manifest_unreadable", message: manifestWarning });
-        for (const c of candidates.filter((x) => x.lastStop === "unknown")) {
+        for (const c of selectedCandidates.filter((x) => x.lastStop === "unknown")) {
           const message = "selected for restore because its seat statuses could not be read";
           warnings.push({ rigId: c.rigId, rigName: c.rigName, code: "seat_status_unreadable", message });
           if (!opts.json) console.error(`  ${c.rigName}: ${message}`);
