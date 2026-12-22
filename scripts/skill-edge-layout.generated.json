@@ -254,6 +254,12 @@
       ],
       "category": "pm"
     },
+    "pr-review-lifecycle": {
+      "edges": [
+        "plugin"
+      ],
+      "category": null
+    },
     "queue-handoff": {
       "edges": [
         "plugin"
@@ -274,6 +280,12 @@
       "category": "pm"
     },
     "retiring-and-inheriting-a-seat": {
+      "edges": [
+        "plugin"
+      ],
+      "category": null
+    },
+    "retro": {
       "edges": [
         "plugin"
       ],
@@ -379,6 +391,12 @@
         "spec"
       ],
       "category": "core"
+    },
+    "wiki-update": {
+      "edges": [
+        "plugin"
+      ],
+      "category": null
     },
     "working-with-an-openrig-team": {
       "edges": [
