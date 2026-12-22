@@ -31,7 +31,12 @@ export const KERNEL_CLAUDE_ALLOW = [
 // can't tell that from ordinary setup), and compact (it replaces a peer's working context). Other rig
 // commands (archive, attach, config set, seat set-model and the like) fall under the Bash(rig:*) allowance.
 export const TEAM_CLAUDE_ALLOW = [
-  "Skill", "Read(./**)", "Glob", "Grep", "Bash(rig:*)",
+  "Skill", "Read(./**)",
+  // Operator-approved seat prompt allow-list: example/sample env files and RECAP.md, readable from any depth.
+  "Read(**/.env.local.example)", "Read(**/.env.local.sample)", "Read(**/RECAP.md)",
+  "Glob", "Grep", "Bash(rig:*)",
+  // Explicit allow for read-only queue inspection (narrower supplement to Bash(rig:*), for documentation clarity).
+  "Bash(rig queue list*)",
   ...["pwd", "ls", "cat", "head", "tail", "rg", "grep", "find"].map(command => `Bash(${command}:*)`),
   ...["npm test", "npm run test", "pnpm test", "pnpm run test", "yarn test", "yarn run test",
     "bun test", "bun run test", "node --test", "npx vitest", "npx jest", "pytest", "python -m pytest",
