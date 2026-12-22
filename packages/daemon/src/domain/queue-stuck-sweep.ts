@@ -1,4 +1,5 @@
 import { findQueueRecovery, recoveryId, recoveryTag } from "./queue-recovery.js";
+import { COMPACTION_LIFECYCLE_POLICY_NAME } from "./policies/compaction-lifecycle.js";
 import { quietHoldCustody } from "./quiet-hold-custody.js";
 import { queueWaitNotice } from "./queue-wait-backoff.js";
 import { lastMeaningfulTransition, pendingSince } from "./queue-waiting.js";
@@ -561,12 +562,12 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       const actionableAt = pendingSince(deps.db, row.qitemId) ?? row.tsCreated;
       // RIG-199: compaction-lifecycle advisories use a wider unclaimed threshold to allow the
       // full restore+ack cycle to complete before flagging them as stuck.
-      const rowAgeThreshold = (row.tags ?? []).includes("compaction-lifecycle")
+      const rowAgeThreshold = (row.tags ?? []).includes(COMPACTION_LIFECYCLE_POLICY_NAME)
         ? COMPACTION_LIFECYCLE_UNCLAIMED_AGE_MINUTES
         : ageMinutes;
       const rowCutoff = new Date(now.getTime() - rowAgeThreshold * 60_000).toISOString();
       if (actionableAt > rowCutoff) {
-        if ((row.tags ?? []).includes("compaction-lifecycle")) suppressedTags.add(findingDedupTag("unclaimed-obligation", row.qitemId));
+        if ((row.tags ?? []).includes(COMPACTION_LIFECYCLE_POLICY_NAME)) suppressedTags.add(findingDedupTag("unclaimed-obligation", row.qitemId));
         continue;
       }
       // #514 — an ask already posted to its registered human in the current delivery episode waits on

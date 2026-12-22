@@ -1,4 +1,5 @@
 import { defaultResolveOrchestrator } from "./queue-owner.js";
+import { COMPACTION_LIFECYCLE_POLICY_NAME } from "./policies/compaction-lifecycle.js";
 import type Database from "better-sqlite3";
 import { resolvePickupThresholdMinutes } from "./queue-pickup.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
@@ -97,7 +98,7 @@ export function readWaitingView(db: Database.Database, id: string, readActivity?
     const base = row.state === "pending" ? view.actionableSince : meaningful?.at;
     // RIG-199: compaction-lifecycle advisories project the wider unclaimed threshold so the
     // backstop dueAt is consistent with what the sweep actually uses.
-    const isCompactionLifecycle = row.state === "pending" && rowTags.includes("compaction-lifecycle");
+    const isCompactionLifecycle = row.state === "pending" && rowTags.includes(COMPACTION_LIFECYCLE_POLICY_NAME);
     const unclaimedDelaySeconds = isCompactionLifecycle
       ? COMPACTION_LIFECYCLE_UNCLAIMED_AGE_MINUTES_WAITING * 60
       : unclaimedSeconds();
