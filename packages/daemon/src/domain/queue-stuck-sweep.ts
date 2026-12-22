@@ -565,7 +565,10 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         ? COMPACTION_LIFECYCLE_UNCLAIMED_AGE_MINUTES
         : ageMinutes;
       const rowCutoff = new Date(now.getTime() - rowAgeThreshold * 60_000).toISOString();
-      if (actionableAt > rowCutoff) continue;
+      if (actionableAt > rowCutoff) {
+        suppressedTags.add(findingDedupTag("unclaimed-obligation", row.qitemId));
+        continue;
+      }
       // #514 — an ask already posted to its registered human in the current delivery episode waits on
       // that human; it is not stuck, and a finding would post the human again. Unposted, failed,
       // legacy and non-human rows keep this net.

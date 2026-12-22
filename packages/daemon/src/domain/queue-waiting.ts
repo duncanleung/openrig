@@ -74,7 +74,7 @@ export function readWaitingView(db: Database.Database, id: string, readActivity?
   } | undefined;
   if (!row) return null;
   let rowTags: string[] = [];
-  try { rowTags = row.tags ? (JSON.parse(row.tags) as string[]) : []; } catch { /* malformed tags — treat as empty */ }
+  try { const parsed: unknown = row.tags ? JSON.parse(row.tags) : []; rowTags = Array.isArray(parsed) ? parsed as string[] : []; } catch { /* malformed tags — treat as empty */ }
   const blocker = row.blocked_on?.startsWith("qitem-") ? db.prepare(
     "SELECT destination_session, state FROM queue_items WHERE qitem_id = ?",
   ).get(row.blocked_on) as { destination_session: string; state: string } | undefined : undefined;
