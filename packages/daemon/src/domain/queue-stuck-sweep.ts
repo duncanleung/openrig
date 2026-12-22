@@ -93,6 +93,8 @@ export interface StuckSweepStatusSnapshot {
   lastError: string | null;
   consecutiveFailures: number;
   findingsRouted: number;
+  runningSince?: string | null;
+  skippedTicks?: number;
 }
 
 export interface StuckSweepStatus {

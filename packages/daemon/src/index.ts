@@ -913,6 +913,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["timers", async () => {
         deps.resumeMetadataRefresher?.stop();
         if (retentionTimer) clearInterval(retentionTimer);
+        if (fleetIngestionTimer) clearInterval(fleetIngestionTimer);
+        deps.fleetIngestion?.unsubscribeLifecycleEvents();
         if (stuckSweepTimer) stuckSweepTimer.stop();
         pollIntervals?.stop();
         await heartbeat?.stop();
@@ -943,15 +945,6 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["terminal-following", () => deps.terminalService?.stop()],
       ["rex-status", () => deps.rexStatusRelay?.stop()],
       ["windows-control", () => closeWindowsControl?.()],
-      ["timers", async () => {
-        deps.resumeMetadataRefresher?.stop();
-        if (retentionTimer) clearInterval(retentionTimer);
-        if (fleetIngestionTimer) clearInterval(fleetIngestionTimer);
-        deps.fleetIngestion?.unsubscribeLifecycleEvents();
-        if (stuckSweepTimer) stuckSweepTimer.stop();
-        pollIntervals?.stop();
-        await heartbeat?.stop();
-      }],
       ["runtime-probes", () => stopRuntimeProbes()],
       ["proof-source-watch", () => deps.proofSourceWatch?.close()],
       ["health-diagnosis", () => deps.healthDiagnosis?.stop()],

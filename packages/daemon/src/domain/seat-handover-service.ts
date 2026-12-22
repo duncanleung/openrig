@@ -1057,7 +1057,7 @@ export class SeatHandoverService {
         ...(node.runtime === "codex" ? { model: { requested: node.model?.trim() || null, predecessorCompared: false as const } } : {}),
         ...(emptyChainReason ? { emptyChainReason } : {}) };
       const delivered = await this.deliverRebuildPrimingPacket(launch.tmuxSession, {
-        runtime: node.runtime,
+        runtime: effectiveRuntime ?? node.runtime,
         seatRef: input.seatRef,
         reason,
         departingSession: latestSession.session_name,
