@@ -1174,6 +1174,14 @@ export class ClaudeCompactionEnforcer {
 
   private readonly onPreparationFailure?: (failure: PreparationFailure) => Promise<void | PreparationNoticeUnaddressed>;
   private readonly onHeldNoticesRecheck?: (sessionName: string) => Promise<void> | void;
+  // RIG-118: told when /compact was sent, so the daemon can watch that one attempt's lifecycle.
+  private readonly onCompactSent?: (info: {
+    sessionName: string;
+    attemptId: string;
+    mapPath: string;
+    occupantGeneration: string | null;
+    startedAt: string;
+  }) => void;
   /** Whether each seat read unable at its last held-notice re-check; a seat not polled since this daemon started is absent. */
   private readonly heldNoticesUnable = new Map<string, boolean>();
   private readonly onRestoreDeliveryFailure?: (failure: RestoreDeliveryFailure) => Promise<void>;
@@ -1211,6 +1219,13 @@ export class ClaudeCompactionEnforcer {
       /** Which daemon process this is (default: this process). Records another process wrote can be recovered. */
       daemonInstance?: string;
       resolveOccupantGeneration?: (sessionName: string) => string | null;
+      onCompactSent?: (info: {
+        sessionName: string;
+        attemptId: string;
+        mapPath: string;
+        occupantGeneration: string | null;
+        startedAt: string;
+      }) => void;
       /** #3389: where the seat's own report of its compaction (SessionStart, source compact) is read. Without it the
        *  post-compaction steps follow the accepted /compact at once, as before. */
       compactSignalSince?: CompactSignalSince;
@@ -1256,6 +1271,7 @@ export class ClaudeCompactionEnforcer {
     this.restartRecoveryWindowMs = opts?.restartRecoveryWindowMs ?? RESTART_RECOVERY_WINDOW_MS_DEFAULT;
     this.daemonInstance = opts?.daemonInstance ?? DAEMON_PROCESS_ID;
     this.resolveOccupantGeneration = opts?.resolveOccupantGeneration;
+    this.onCompactSent = opts?.onCompactSent;
     this.compactSignalSince = opts?.compactSignalSince;
     this.compactSignalWaitMs = opts?.compactSignalWaitMs ?? COMPACT_SIGNAL_WAIT_MS_DEFAULT;
     this.lateCompactSignalWatchMs = opts?.lateCompactSignalWatchMs ?? LATE_COMPACT_SIGNAL_WATCH_MS_DEFAULT;
@@ -2657,6 +2673,17 @@ export class ClaudeCompactionEnforcer {
     attempt.compact = "submitted_unconfirmed";
     if (attempt.controller.signal.aborted) return { ok: false, reason: attempt.reason };
     attempt.status = "compact-sent";
+    try {
+      this.onCompactSent?.({
+        sessionName: input.sessionName,
+        attemptId: attempt.attemptId,
+        mapPath: attempt.mapPath,
+        occupantGeneration: attempt.occupantGeneration,
+        startedAt: new Date(this.now()).toISOString(),
+      });
+    } catch (err) {
+      console.warn(`[compaction-enforcer] onCompactSent failed for ${input.sessionName}: ${err instanceof Error ? err.message : err}`);
+    }
     this.owePostCompactRestore(input.sessionName, attempt, carry);
     this.persist(input.sessionName, attempt.attemptId, { phase: "turn_boundary", restoreCarry: carry, operatorInitiated, compactSubmitted: true });
     // #3389: the write was accepted, which says nothing about the seat having compacted: Claude Code holds a /compact

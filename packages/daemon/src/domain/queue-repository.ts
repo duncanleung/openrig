@@ -157,6 +157,7 @@ import { parkedRowNotePrefix, queuedAsRowNote } from "./park-wake-text.js";
 import { armQueueWait, backOffQueueWait, refreshQueueWaits, evaluateQueueWait, retargetQueueWait, isQueueWait } from "./queue-wait-backoff.js";
 import { parseHumanQuestions, unansweredQuestions, describeTypedReplyPlacement, formatHumanAnswers, humanAnswerText, type HumanQuestion, type HumanAnswers, type TypedHumanReply, type RecordHumanAnswerResult } from "@openrig/work-rules/human-questions";
 import { slackMicros } from "./gateway/slack/state-store.js";
+import type { AdvisorRequest, ValidationGateResult } from "./validation-gate-enforcer.js";
 import { askBackRoute, RUNNER_CLOSE_WAITS, terminalAnswerMeaning } from "./receiver-context.js";
 import { runSyncSite, runSyncSiteWhenSlow } from "./sync-site-wrap.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
@@ -969,6 +970,10 @@ export interface QueueCreateInput {
    *  and how it was established. A cancel-and-replace successor (handedOffFrom) without one keeps the original's. */
   returnRoute?: string | null;
   returnRouteBasis?: string | null;
+  /** RIG-77: marks this create as a workflow-graph projection (never a real dispatch). Gate
+   *  skips validation for workflow-generated rows so the graph can be built without approval
+   *  for every hypothetical node. */
+  viaWorkflowProjection?: boolean;
 }
 
 /** A qitem can be created directly into the existing blocked state. */
@@ -1798,6 +1803,14 @@ export class QueueRepository {
   private readonly promptRecoveryState = new Map<string, boolean>();
   private readonly promptClearRetries = new Map<string, number>();
   private resolveOccupantGeneration?: (sessionName: string) => string | null;
+  /** RIG-77 — injected by startup (never imported): the validation-gate
+   *  admission predicate. Absent = gate disabled (tests, bootstrap). */
+  private readonly validationGatePredicate:
+    | ((input: { destinationSession: string; tags: string[] | null; viaWorkflowProjection?: boolean; dedupSeed?: string }) => ValidationGateResult)
+    | undefined;
+  /** RIG-77 — advisor wake requests recorded by the gate, written after the gate decision (a
+   *  rejected create rolls its transaction back) by flushGateRequests(). */
+  private pendingGateRequests: AdvisorRequest[] = [];
   private isSenderSendable?: (sender: string) => boolean;
   private readonly resolveSessionAddresses: (name: string) => string[];
   private readonly hasPendingPostCompactStage?: (sessionName: string) => boolean;
@@ -1887,6 +1900,10 @@ export class QueueRepository {
        * is omitted (never forged).
        */
       resolveOccupantGeneration?: (sessionName: string) => string | null;
+      /** RIG-77 — the validation-gate admission predicate. Injected by startup
+       * (queue is the lower primitive; startup wires the domain modules). When
+       * absent the gate never fires. */
+      validationGatePredicate?: (input: { destinationSession: string; tags: string[] | null; viaWorkflowProjection?: boolean; dedupSeed?: string }) => ValidationGateResult;
       /** #2895 (a): whether `rig send <sender>` can reach this sender (startup wires SessionRegistry.senderIsSendable,
        *  the same injected-predicate layering). Absent ⇒ the envelope keeps today's reply line. */
       isSenderSendable?: (sender: string) => boolean;
@@ -1924,6 +1941,7 @@ export class QueueRepository {
     if (opts?.transport) this.attachTransport(opts.transport);
     this.workflowFrontierPredicate = opts?.workflowFrontierPredicate;
     this.resolveOccupantGeneration = opts?.resolveOccupantGeneration;
+    this.validationGatePredicate = opts?.validationGatePredicate;
     this.isSenderSendable = opts?.isSenderSendable;
     this.resolveSessionAddresses = opts?.resolveSessionAddresses ?? ((name) => [name]);
     this.hasPendingPostCompactStage = opts?.hasPendingPostCompactStage;
@@ -4400,6 +4418,7 @@ export class QueueRepository {
       await this.maybeNudge(id, input.destinationSession, input.nudge, wakeFrom, undefined, input.wakeTrigger);
     }
     onCreateOutcome?.(true);
+    if (this.pendingGateRequests.length > 0) queueMicrotask(() => { void this.flushGateRequests(); });
     try {
       return this.getByIdOrThrow(id);
     } catch (err) {
@@ -4480,6 +4499,18 @@ export class QueueRepository {
       throw new QueueRepositoryError(humanRoute.code, humanRoute.message, {
         missingFields: humanRoute.missingFields,
       });
+    }
+    if (this.validationGatePredicate) {
+      const gateResult = this.validationGatePredicate({
+        destinationSession: input.destinationSession,
+        tags: input.tags ?? null,
+        viaWorkflowProjection: input.viaWorkflowProjection,
+        dedupSeed: `create:${createHash("sha256").update(JSON.stringify([input.sourceSession, input.destinationSession, input.body])).digest("hex").slice(0, 24)}`,
+      });
+      if (gateResult.advisorRequest) this.pendingGateRequests.push(gateResult.advisorRequest);
+      if (!gateResult.ok) {
+        throw new QueueRepositoryError(gateResult.code, gateResult.message, gateResult.meta);
+      }
     }
     if (input.humanIntent != null && input.humanIntent !== "decision" && input.humanIntent !== "update") {
       throw new QueueRepositoryError("invalid_human_notification", "humanIntent must be decision or update; omission retains legacy decision behavior.");
@@ -5134,6 +5165,17 @@ export class QueueRepository {
         missingFields: humanRoute.missingFields,
       });
     }
+    if (this.validationGatePredicate) {
+      const gateResult = this.validationGatePredicate({
+        destinationSession: input.toSession,
+        tags: handedTags,
+        dedupSeed: `handoff:${input.qitemId}`,
+      });
+      if (gateResult.advisorRequest) this.pendingGateRequests.push(gateResult.advisorRequest);
+      if (!gateResult.ok) {
+        throw new QueueRepositoryError(gateResult.code, gateResult.message, gateResult.meta);
+      }
+    }
 
     const events: Array<{ name: string; payload: import("./types.js").RigEvent }> = [];
 
@@ -5270,6 +5312,7 @@ export class QueueRepository {
     // from the committed intent; a slow terminal must not hold the receipt.
     if (input.nudge !== false) this.deliverWakeIntentAfterCommit(`${WAKE_INTENT_PREFIX}${newId}`, input.wakeWindow === true);
 
+    if (this.pendingGateRequests.length > 0) queueMicrotask(() => { void this.flushGateRequests(); });
     return {
       closed: this.getByIdOrThrow(source.qitemId),
       created: this.getByIdOrThrow(newId),
@@ -5324,6 +5367,17 @@ export class QueueRepository {
       throw new QueueRepositoryError(humanRoute.code, humanRoute.message, {
         missingFields: humanRoute.missingFields,
       });
+    }
+    if (this.validationGatePredicate) {
+      const gateResult = this.validationGatePredicate({
+        destinationSession: input.toSession,
+        tags: handedTags,
+        dedupSeed: `handoff:${input.qitemId}`,
+      });
+      if (gateResult.advisorRequest) this.pendingGateRequests.push(gateResult.advisorRequest);
+      if (!gateResult.ok) {
+        throw new QueueRepositoryError(gateResult.code, gateResult.message, gateResult.meta);
+      }
     }
 
     const events: Array<{ name: string; payload: import("./types.js").RigEvent }> = [];
@@ -10963,6 +11017,49 @@ export class QueueRepository {
       ...(row.return_route ? { returnRoute: row.return_route, returnRouteBasis: row.return_route_basis ?? null } : {}),
     };
   }
+
+  /** RIG-77 — wake the advisor on demand. For each blocked dispatch the gate recorded, create ONE
+   * pending qitem for the advisor (existing create path: durable row + nudge/wake ladder). The
+   * dedup key rides on the row as a `gate-for:<key>` tag, so a retried dispatch never makes a
+   * second row. Best effort: a failure here must never mask the gate's own verdict. */
+  private async flushGateRequests(): Promise<void> {
+    const requests = this.pendingGateRequests.splice(0);
+    for (const req of requests) {
+      try {
+        const tag = `gate-for:${req.dedupKey}`;
+        const existing = this.db
+          .prepare("SELECT 1 AS hit FROM queue_items WHERE tags LIKE ? LIMIT 1")
+          .get(`%${JSON.stringify(tag)}%`);
+        if (existing) continue;
+        await this.create({
+          sourceSession: GATE_REQUEST_ACTOR,
+          destinationSession: req.advisorSession,
+          body: `Validation requested (${req.mode}): ${req.what}. Run /codex-second-opinion, /symmetric-debate or /solution-design on the plan, then close a qitem tagged gate:validation as done from this seat so the dispatch can proceed.`,
+          tags: ["gate:validation-request", tag],
+          nudge: true,
+        });
+      } catch (err) {
+        console.warn(`[validation-gate] advisor request failed (${req.dedupKey}): ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+
+  /** RIG-43: attach the reverse-swap trigger, called once at startup after handover service is ready. */
+  private runtimeFallbackSwapBackTrigger?: (opts: { nodeId: string; poolKey: string }) => void;
+  attachRuntimeFallbackSwapBackTrigger(trigger: (opts: { nodeId: string; poolKey: string }) => void): void {
+    this.runtimeFallbackSwapBackTrigger = trigger;
+  }
+
+  /** Rows a seat must act on now: pending or in-progress. A blocked row is an intentional park and is not
+   *  counted. Filters in SQL, so no row cap can hide actionable work behind newer parked rows. */
+  countActionableObligations(destinationSession: string): number {
+    const addresses = this.resolveSessionAddresses(destinationSession);
+    const slots = addresses.map(() => "?").join(",");
+    const row = this.db.prepare(
+      `SELECT COUNT(*) AS n FROM queue_items WHERE destination_session IN (${slots}) AND state IN ('pending', 'in-progress')`,
+    ).get(...addresses) as { n: number };
+    return row.n;
+  }
 }
 
 /** The row fields a delivery ledger reads, as rowToItem presents them. */
@@ -11032,6 +11129,9 @@ function listablePullOutboxKeys(): Set<string> {
   }
   return new Set(listed.filter(([ref]) => !refused.has(ref)).map(([ref, key]) => `${ref}\n${key}`));
 }
+
+/** RIG-77 — actor session for gate-generated advisor wake rows. */
+const GATE_REQUEST_ACTOR = "validation-gate@system";
 
 function isQueueState(value: unknown): value is QueueState {
   return typeof value === "string" && (QUEUE_STATES as readonly string[]).includes(value);
