@@ -4509,6 +4509,7 @@ export class QueueRepository {
       });
       if (gateResult.advisorRequest) this.pendingGateRequests.push(gateResult.advisorRequest);
       if (!gateResult.ok) {
+        if (this.pendingGateRequests.length > 0) queueMicrotask(() => { void this.flushGateRequests(); });
         throw new QueueRepositoryError(gateResult.code, gateResult.message, gateResult.meta);
       }
     }

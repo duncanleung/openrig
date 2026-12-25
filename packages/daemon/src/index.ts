@@ -170,6 +170,7 @@ export function startQueueRetentionScheduler(deps: {
   rigRepo: { db: import("better-sqlite3").Database };
   eventBus?: import("./domain/event-bus.js").EventBus;
   settingsStore?: { resolveOne(key: string): { value: unknown } };
+  fleetIngestion?: { rollUpSnapshots(opts?: { days?: number }): Promise<unknown> };
 }): ReturnType<typeof setInterval> | null {
   const store = deps.settingsStore;
   const enabled = store ? store.resolveOne("retention.enabled").value === true : true;
@@ -898,7 +899,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
           deps.fleetIngestion,
           resolveFleetReconcileIntervalMs(process.env.OPENRIG_FLEET_RECONCILE_INTERVAL_MS),
         );
-        retentionTimer = startQueueRetentionScheduler(deps);
+        retentionTimer = startQueueRetentionScheduler({ ...deps, fleetIngestion: deps.fleetIngestion });
         // S02 — the standing stuck sweep: nobody has to remember to run the verbs.
         stuckSweepTimer = startStuckSweepScheduler(deps);
         // Issue #1856: stream intake for the queue worker.

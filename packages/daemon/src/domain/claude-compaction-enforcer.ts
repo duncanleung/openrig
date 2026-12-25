@@ -2421,6 +2421,7 @@ export class ClaudeCompactionEnforcer {
     this.pendingPreCompactPrep.set(input.sessionName, attempt);
     this.stranded.delete(input.sessionName);
     this.unconfirmed.delete(input.sessionName);
+    this.deferredUnconfirmed.delete(input.sessionName);
     // A map cannot satisfy an unknown occupant. Keep the failed attempt visible and
     // disarmed; explicit skip-map still bypasses only the artifact prerequisite.
     if (occupantGeneration === null && !skipMap) this.stopPreparation(input.sessionName, "occupant_generation_unavailable");
@@ -2685,7 +2686,6 @@ export class ClaudeCompactionEnforcer {
     } catch (err) {
       console.warn(`[compaction-enforcer] onCompactSent failed for ${input.sessionName}: ${err instanceof Error ? err.message : err}`);
     }
-    this.stampRestoreRequestSent(input.sessionName);
     this.owePostCompactRestore(input.sessionName, attempt, carry);
     this.persist(input.sessionName, attempt.attemptId, { phase: "turn_boundary", restoreCarry: carry, operatorInitiated, compactSubmitted: true });
     // #3389: the write was accepted, which says nothing about the seat having compacted: Claude Code holds a /compact
@@ -2802,6 +2802,7 @@ export class ClaudeCompactionEnforcer {
       endedAt: now, evidence: evidence.state, evidenceDetail: evidence.state === "unknown" ? evidence.detail : undefined,
       lateWatchUntil: now < until ? until : undefined, retryAfter: now + this.postCompactRestoreCooldownMs,
       mapPath: holder ? restoreMapOf(holder.record) : undefined }));
+    this.deferredUnconfirmed.delete(session);
     if (holder) this.unconfirmedHolder.set(session, holder); else this.unconfirmedHolder.delete(session);
   }
 
