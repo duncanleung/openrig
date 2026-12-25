@@ -1876,6 +1876,7 @@ export class ClaudeCompactionEnforcer {
       }
       this.reportIdentityFreeDelivery(input, "restore_prompt");
       this.pendingPostCompactRestore.set(input.sessionName, "compliance_prompt");
+      this.stampRestoreRequestSent(input.sessionName);
       this.persistStage(input.sessionName, "compliance_prompt", undefined, this.overUnreadableDelivery("restore_prompt", restore));
       this.restoreCarry.delete(input.sessionName);
       // OPR.0.4.3.14 — surface manual-trigger progress (no-op for auto seats).
@@ -2684,6 +2685,7 @@ export class ClaudeCompactionEnforcer {
     } catch (err) {
       console.warn(`[compaction-enforcer] onCompactSent failed for ${input.sessionName}: ${err instanceof Error ? err.message : err}`);
     }
+    this.stampRestoreRequestSent(input.sessionName);
     this.owePostCompactRestore(input.sessionName, attempt, carry);
     this.persist(input.sessionName, attempt.attemptId, { phase: "turn_boundary", restoreCarry: carry, operatorInitiated, compactSubmitted: true });
     // #3389: the write was accepted, which says nothing about the seat having compacted: Claude Code holds a /compact
@@ -3676,5 +3678,22 @@ export class ClaudeCompactionEnforcer {
       // Preserve operatorInitiated across advances so the drain exemption holds for the whole sequence.
       this.setManualStage(sessionName, to, undefined, current.operatorInitiated);
     }
+  }
+
+  /**
+   * RIG-118: record on the seat's restore-pending marker that the restore request was sent.
+   * The compaction-lifecycle watchdog reads it as the managed "delivered" signal (deliveredAt
+   * is bridge-only). Best-effort and atomic: a missing or unreadable marker is left alone.
+   */
+  private stampRestoreRequestSent(sessionName: string): void {
+    const file = path.join(this.openrigHome, "compaction", "restore-pending", `${sanitizeSessionKey(sessionName)}.json`);
+    try {
+      const marker = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+      if (!marker || typeof marker !== "object" || Array.isArray(marker)) return;
+      marker["restoreRequestSentAt"] = new Date(this.now()).toISOString();
+      const tmp = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, `${JSON.stringify(marker, null, 2)}\n`, "utf8");
+      fs.renameSync(tmp, file);
+    } catch { /* marker absent or unreadable: nothing to stamp */ }
   }
 }

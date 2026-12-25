@@ -64,6 +64,9 @@ import {
   ensureOpenRigInstance,
   formatInstanceInitializationConflicts,
 } from "./domain/instance-initialization.js";
+import { writeShutdownManifest, SHUTDOWN_MANIFEST_FILE } from "./domain/shutdown-manifest.js";
+import { FleetIngestionService, startFleetIngestionScheduler, resolveFleetReconcileIntervalMs } from "./domain/fleet-ingestion-service.js";
+import { FleetStore } from "./domain/fleet-store.js";
 
 /** OPR.0.4.3.21 (51elv2) — bound the graceful-shutdown recorder drain. */
 export const SLOW_OP_SHUTDOWN_DRAIN_TIMEOUT_MS = 5_000;
@@ -788,6 +791,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   // recovery starts once both are up, whichever comes last.
   let windowsControlPublished = false;
   let retentionTimer: ReturnType<typeof setInterval> | null = null;
+  let fleetIngestionTimer: ReturnType<typeof setInterval> | null = null;
   let stuckSweepTimer: { stop(): void } | null = null;
   let pollIntervals: { stop(): void } | null = null;
   let wakeLadderScheduler: WakeLadderScheduler | null = null;
@@ -835,6 +839,9 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         // tree post-bind so the HTTP surface is ready before the first
         // tick (matches contextMonitor pattern).
         deps.watchdogScheduler?.start();
+        // RIG-84: cron joins post-bind too. Its first (catch-up) tick runs from a timer,
+        // so it never delays startup, and a throwing job is contained in the scheduler.
+        deps.cronJobScheduler?.start();
         deps.seatReaper?.start();
         // #2940: keep_alive seats are watched from here on; boot-time recovery stays with the kernel boot in createDaemon.
         deps.keepAliveSupervisor?.start();
@@ -873,6 +880,24 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         startPeriodicSnapshotScheduler(deps);
         // OPR.0.4.6.FS-1 W2 — boot sweep + daily retention tick (bounded,
         // yields between batches; a sweep failure is logged, never fatal).
+        // Fleet ingestion: roll up snapshots before retention prunes usage_samples,
+        // then start the periodic reconciliation timer (5 min default).
+        // deps.fleetIngestion is assigned here; the route reads it via a getter closure.
+        deps.fleetIngestion = new FleetIngestionService({
+          db: deps.rigRepo.db,
+          fleetStore: new FleetStore(deps.rigRepo.db),
+          homedir: process.env.HOME ?? os.homedir(),
+          reducerPath: path.join(path.dirname(new URL(import.meta.url).pathname), "../assets/plugins/openrig-core/skills/retro/scripts/reduce-transcript.mjs"),
+          eventBus: deps.eventBus,
+        });
+        deps.fleetIngestion.subscribeLifecycleEvents();
+        deps.fleetIngestion.rollUpSnapshots({ days: 15 }).catch((err: unknown) => {
+          console.error(`[fleet-ingestion] boot rollup error: ${err instanceof Error ? err.message : String(err)}`);
+        });
+        fleetIngestionTimer = startFleetIngestionScheduler(
+          deps.fleetIngestion,
+          resolveFleetReconcileIntervalMs(process.env.OPENRIG_FLEET_RECONCILE_INTERVAL_MS),
+        );
         retentionTimer = startQueueRetentionScheduler(deps);
         // S02 — the standing stuck sweep: nobody has to remember to run the verbs.
         stuckSweepTimer = startStuckSweepScheduler(deps);
@@ -906,6 +931,9 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   const shutdown = createDaemonShutdown({
     receiptPath: path.join(OPENRIG_HOME, DAEMON_SHUTDOWN_RECEIPT),
     phases: [
+      // First: record which rigs are running before any phase can change rig state,
+      // so `rig start --last` restores only those (RIG-83).
+      ["shutdown-manifest", () => { writeShutdownManifest(path.join(OPENRIG_HOME, SHUTDOWN_MANIFEST_FILE), deps.rigRepo.db); }],
       // First, so no keep_alive relaunch starts while the daemon goes down; a tick in flight gets a short bounded wait.
       // Nothing is written to sessions: seats that survive stay as they are. Queue wake windows stop opening here, at the
       // start, before this phase waits: a request still admitted can't open one during shutdown (#4490).
@@ -935,6 +963,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["timers", async () => {
         deps.resumeMetadataRefresher?.stop();
         if (retentionTimer) clearInterval(retentionTimer);
+        if (fleetIngestionTimer) clearInterval(fleetIngestionTimer);
+        deps.fleetIngestion?.unsubscribeLifecycleEvents();
         if (stuckSweepTimer) stuckSweepTimer.stop();
         pollIntervals?.stop();
         await heartbeat?.stop();
@@ -944,6 +974,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["health-diagnosis", () => deps.healthDiagnosis?.stop()],
       ["saved-settings-health", () => deps.savedSettingsHealth?.stopPolling()],
       ["watchdog", () => deps.watchdogScheduler?.stop()],
+      ["cron", () => deps.cronJobScheduler?.stop()],
       ["seat-reaper", async () => { deps.seatReaper?.stop(); await deps.seatReaper?.drain(); }],
       ["terminal-reachability", () => deps.terminalReachability?.stop()],
       ["network-connector", () => Promise.all([deps.networkConnector?.stop(), deps.fleetInventory?.stop()])],

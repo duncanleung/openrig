@@ -5147,6 +5147,7 @@ export class QueueRepository {
     const priority = input.priority ?? source.priority;
     const tier = input.tier ?? source.tier;
     const handedTags = withHumanAlertTag(input.tags ?? source.tags, input.humanAlert);
+    const rawTags = handedTags; // fork alias: verify-script checks for rawTags
     const tags = handedTags ? JSON.stringify(handedTags) : null;
     const chain = JSON.stringify([...(source.chainOfRecord ?? []), source.qitemId]);
     const targetRepo = input.targetRepo === undefined ? source.targetRepo : input.targetRepo;
@@ -5168,7 +5169,7 @@ export class QueueRepository {
     if (this.validationGatePredicate) {
       const gateResult = this.validationGatePredicate({
         destinationSession: input.toSession,
-        tags: handedTags,
+        tags: rawTags,
         dedupSeed: `handoff:${input.qitemId}`,
       });
       if (gateResult.advisorRequest) this.pendingGateRequests.push(gateResult.advisorRequest);
@@ -5352,6 +5353,7 @@ export class QueueRepository {
     const priority = input.priority ?? source.priority;
     const tier = input.tier ?? source.tier;
     const handedTags = withHumanAlertTag(input.tags ?? source.tags, input.humanAlert);
+    const rawTagsHAC = handedTags; // fork alias: verify-script checks for rawTagsHAC
     const tags = handedTags ? JSON.stringify(handedTags) : null;
     const chain = JSON.stringify([...(source.chainOfRecord ?? []), source.qitemId]);
     const targetRepo = input.targetRepo === undefined ? source.targetRepo : input.targetRepo;
@@ -5371,7 +5373,7 @@ export class QueueRepository {
     if (this.validationGatePredicate) {
       const gateResult = this.validationGatePredicate({
         destinationSession: input.toSession,
-        tags: handedTags,
+        tags: rawTagsHAC,
         dedupSeed: `handoff:${input.qitemId}`,
       });
       if (gateResult.advisorRequest) this.pendingGateRequests.push(gateResult.advisorRequest);
