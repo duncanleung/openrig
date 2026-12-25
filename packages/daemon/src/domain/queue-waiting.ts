@@ -1,6 +1,7 @@
 import { SessionRegistry } from "./session-registry.js";
 import { resolveEscalationOwner, hasConsumedEscalationHop } from "./escalation-owner.js";
 import { isTypedGateBlocker } from "@openrig/work-rules/queue-blocker";
+import { COMPACTION_LIFECYCLE_POLICY_NAME } from "./policies/compaction-lifecycle.js";
 import type Database from "better-sqlite3";
 import { resolvePickupThresholdMinutes } from "./queue-pickup.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
@@ -11,6 +12,9 @@ import type { WatchdogJob } from "./watchdog-jobs-repository.js";
 import { readWithCurrentParkBoundary } from "./current-park-arm.js";
 import { isRosterReadyNotice } from "./roster-ready-notice.js";
 import { reusedStatement } from "../db/reused-statement.js";
+// RIG-199: matches COMPACTION_LIFECYCLE_UNCLAIMED_AGE_MINUTES in queue-stuck-sweep.ts.
+// Not imported to avoid a circular dep (queue-stuck-sweep imports queue-waiting).
+const COMPACTION_LIFECYCLE_UNCLAIMED_AGE_MINUTES_WAITING = 120;
 
 export type WaitingActivityReader = (session: string) => Pick<ArbitratedSeatState, "activity" | "needsInput" | "decidedBy" | "backgroundWork"> | null;
 
@@ -191,6 +195,8 @@ export function readWaitingView(db: Database.Database, id: string, readActivity?
   const row = held && held.qitem_id === id ? held : statements.statement(`SELECT qitem_id, source_session, destination_session, state, blocked_on, closure_required_at, tags
     FROM queue_items WHERE qitem_id = ?`).get(id) as WaitingRow | undefined;
   if (!row) return null;
+  let rowTags: string[] = [];
+  try { const parsed: unknown = row.tags ? JSON.parse(row.tags) : []; rowTags = Array.isArray(parsed) ? parsed as string[] : []; } catch { /* malformed tags — treat as empty */ }
   const blocker = row.blocked_on && !isTypedGateBlocker(row.blocked_on) ? statements.statement(
     "SELECT destination_session, state FROM queue_items WHERE qitem_id = ?",
   ).get(row.blocked_on) as { destination_session: string; state: string } | undefined : undefined;
@@ -220,7 +226,13 @@ export function readWaitingView(db: Database.Database, id: string, readActivity?
   };
   if (row.state === "pending" || row.state === "in-progress") {
     const base = row.state === "pending" ? view.actionableSince : meaningful?.at;
-    const delay = row.state === "pending" ? unclaimedSeconds() : resolvePickupThresholdMinutes() * 60;
+    // RIG-199: compaction-lifecycle advisories project the wider unclaimed threshold so the
+    // backstop dueAt is consistent with what the sweep actually uses.
+    const isCompactionLifecycle = row.state === "pending" && rowTags.includes(COMPACTION_LIFECYCLE_POLICY_NAME);
+    const unclaimedDelaySeconds = isCompactionLifecycle
+      ? COMPACTION_LIFECYCLE_UNCLAIMED_AGE_MINUTES_WAITING * 60
+      : unclaimedSeconds();
+    const delay = row.state === "pending" ? unclaimedDelaySeconds : resolvePickupThresholdMinutes() * 60;
     view.nextBackstop.owner = recoveryOwner() ?? row.destination_session;
     view.nextBackstop.dueAt = base ? new Date(Date.parse(base) + delay * 1000).toISOString() : null;
     view.nextBackstop.mechanism = row.state === "pending" ? "queue-stuck-sweep:unclaimed" : "queue-stuck-sweep:pickup (activity checked at detection)";

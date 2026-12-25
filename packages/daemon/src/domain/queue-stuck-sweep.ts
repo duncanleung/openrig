@@ -1,4 +1,5 @@
 import { findQueueRecovery, recoveryId, recoveryTag } from "./queue-recovery.js";
+import { COMPACTION_LIFECYCLE_POLICY_NAME } from "./policies/compaction-lifecycle.js";
 import { quietHoldCustody } from "./quiet-hold-custody.js";
 import { queueWaitNotice } from "./queue-wait-backoff.js";
 import { lastMeaningfulTransition, pendingSince } from "./queue-waiting.js";
@@ -36,6 +37,10 @@ export const DEFAULT_STUCK_SWEEP_INTERVAL_SECONDS = 300;
 export const STUCK_SWEEP_UNCLAIMED_AGE_KEY = "queue.stuck_sweep_unclaimed_age_minutes";
 export const DEFAULT_STUCK_SWEEP_UNCLAIMED_AGE_MINUTES = 60;
 export const STUCK_SWEEP_CUSTODY_WINDOW_HOURS = 24;
+/** RIG-199: compaction-lifecycle advisories take longer to become truly stuck; allow 2× the
+ *  default window before flagging them, since the restore+ack cycle legitimately spans the
+ *  default 60-minute threshold. All other rows keep the configured threshold. */
+export const COMPACTION_LIFECYCLE_UNCLAIMED_AGE_MINUTES = 120;
 
 /** Stamp tag on every routed finding row: the sweep's self-exclusion mark. */
 export const STUCK_SWEEP_FINDING_TAG = "stuck-sweep-finding";
@@ -435,6 +440,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
      *  because the marker only ever stopped the re-report — it never resolved anything.
      *  Every other finding resolves as soon as the sweep no longer detects its condition. */
     const suppressedTags = new Set<string>();
+    const gracePeriodTags = new Set<string>();
     const ageMinutes = deps.unclaimedAgeMinutes ?? resolveStuckSweepUnclaimedAgeMinutes();
     const resolveOrch =
       deps.resolveOrchestrator ?? ((session: string) => defaultResolveOrchestrator(deps.db, session));
@@ -547,7 +553,10 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     // The A1 net — created-with-destination rows carrying real obligations, unclaimed past
     // the config-keyed age. Parks (state=blocked) legitimately wait and never appear here;
     // failed-nudge rows already surfaced in half 2; laddered rows are S01's.
-    const cutoff = new Date(now.getTime() - ageMinutes * 60_000).toISOString();
+    // RIG-199: SQL pre-filter caps at COMPACTION_LIFECYCLE_UNCLAIMED_AGE_MINUTES so that when
+    // ageMinutes > 120 the filter still includes compaction-lifecycle rows aged 120–ageMinutes min;
+    // the per-row check below then skips them until they exceed their own threshold.
+    const cutoff = new Date(now.getTime() - Math.min(ageMinutes, COMPACTION_LIFECYCLE_UNCLAIMED_AGE_MINUTES) * 60_000).toISOString();
     const unclaimedRows = deps.db
       .prepare(
         `SELECT qitem_id FROM queue_items
@@ -562,7 +571,16 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       const row = deps.queueRepo.getById(qitem_id);
       if (!row || isFindingRow(row)) continue;
       const actionableAt = pendingSince(deps.db, row.qitemId) ?? row.tsCreated;
-      if (actionableAt > cutoff) continue;
+      // RIG-199: compaction-lifecycle advisories use a wider unclaimed threshold to allow the
+      // full restore+ack cycle to complete before flagging them as stuck.
+      const rowAgeThreshold = (row.tags ?? []).includes(COMPACTION_LIFECYCLE_POLICY_NAME)
+        ? COMPACTION_LIFECYCLE_UNCLAIMED_AGE_MINUTES
+        : ageMinutes;
+      const rowCutoff = new Date(now.getTime() - rowAgeThreshold * 60_000).toISOString();
+      if (actionableAt > rowCutoff) {
+        if ((row.tags ?? []).includes(COMPACTION_LIFECYCLE_POLICY_NAME)) gracePeriodTags.add(findingDedupTag("unclaimed-obligation", row.qitemId));
+        continue;
+      }
       // #514 — an ask already posted to its registered human in the current delivery episode waits on
       // that human; it is not stuck, and a finding would post the human again. Unposted, failed,
       // legacy and non-human rows keep this net.
@@ -589,7 +607,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         evidenceAt: actionableAt,
         why: quiet?.state === "orphaned"
           ? `held for quiet hours (window ${quiet.windowId}) for ${minutesSince(actionableAt, now)} min, but no release job is live for that window: nothing will release it`
-          : `actionable with a destination and unclaimed for ${minutesSince(actionableAt, now)} min (threshold ${ageMinutes})`,
+          : `actionable with a destination and unclaimed for ${minutesSince(actionableAt, now)} min (threshold ${rowAgeThreshold})`,
       });
     }
 
@@ -789,7 +807,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       // only ever stopped the re-report. Every other finding resolves as soon as the sweep
       // no longer detects its condition — a resumed claim, a verified custody disposition, a
       // notice that has since posted, or a row the ladder never owned.
-      if (suppressedTags.has(dedupTag)) continue;
+      if (suppressedTags.has(dedupTag) || gracePeriodTags.has(dedupTag)) continue;
       await deps.queueRepo.update({
         qitemId: f.qitem_id,
         actorSession: f.source_session,
