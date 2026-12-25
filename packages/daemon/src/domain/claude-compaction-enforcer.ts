@@ -2421,11 +2421,11 @@ export class ClaudeCompactionEnforcer {
     this.pendingPreCompactPrep.set(input.sessionName, attempt);
     this.stranded.delete(input.sessionName);
     this.unconfirmed.delete(input.sessionName);
-    this.deferredUnconfirmed.delete(input.sessionName);
     // A map cannot satisfy an unknown occupant. Keep the failed attempt visible and
     // disarmed; explicit skip-map still bypasses only the artifact prerequisite.
     if (occupantGeneration === null && !skipMap) this.stopPreparation(input.sessionName, "occupant_generation_unavailable");
     if (skipMap && preparationRoot) { this.startRecord(input.sessionName, attempt); return attempt; }
+    if (attempt.status !== "stopped") this.deferredUnconfirmed.delete(input.sessionName);
     if (attempt.status !== "stopped" && (preparationRoot || (input.cwd && path.isAbsolute(input.cwd)))) {
       // An explicit root can be outside a workspace denied by Claude file permissions.
       // The daemon cannot prove those permissions; the operator grants access to this root.

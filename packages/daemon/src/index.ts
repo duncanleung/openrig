@@ -202,7 +202,7 @@ export function startQueueRetentionScheduler(deps: {
       closedMetadataDays: num("retention.closed_metadata_days", RETENTION_DEFAULTS.closedMetadataDays),
       sendLogTextDays,
       ...(ledger() ? { erasureLedgerPath: ledger() } : {}),
-    }).then((summary) => {
+    }, { fleetIngestion: deps.fleetIngestion }).then((summary) => {
       const line = sendLogRetentionLine(summary, sendLogTextDays);
       if (line) console.log(line);
     }).catch((err: unknown) => {
