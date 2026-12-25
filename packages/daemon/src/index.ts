@@ -1,9 +1,9 @@
 import { beginStartupPhase, recordStartupPhase } from "./domain/startup-phase-timing.js";
 import { cachedHookReviewCandidates, makeKernelHookReviewReader } from "./domain/kernel-hook-review.js";
 import { serve, type ServerType } from "@hono/node-server";
-import os from "node:os";
 import fs from "node:fs";
-import { createHash } from "node:crypto";
+import os from "node:os";
+import { createHash, randomBytes } from "node:crypto";
 import { localStudioIdentity, registerInstallingPerson, teamFolderRoots } from "./domain/studio-local-identity.js";
 import { ghConfigDir, vercelGlobalDir } from "./domain/studio-signin-folders.js";
 import { environmentFileRefusal, keepStudioNotice, packagedStudio, startManagedStudio, studioReadyEntry, studioUiCapabilities, StudioSignInNotIncluded, StudioWorkspaceNotReady, writeStudioUiConfig } from "./domain/studio-startup.js";
@@ -26,19 +26,18 @@ import { daemonEntryArguments } from "./daemon-entry-arguments.js";
 import { createGuestActivityApp } from "./server.js";
 import { createDaemon } from "./startup.js";
 import { startLifecycleHeartbeat, type LifecycleHeartbeat } from "./db/heartbeat-worker.js";
-import { removeParentSessionEnv } from "./domain/parent-session-env.js";
+import { recordLaunchingSessionEnv, removeParentSessionEnv } from "./domain/parent-session-env.js";
 import { exposureLogLine, resolveBindPlan } from "./domain/bind-plan.js";
 import { getSelfHostId, getSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
-import { runQueueRetentionSweep, RETENTION_DEFAULTS } from "./domain/queue-retention.js";
-import { writeShutdownManifest, SHUTDOWN_MANIFEST_FILE } from "./domain/shutdown-manifest.js";
-import { FleetIngestionService, startFleetIngestionScheduler, resolveFleetReconcileIntervalMs } from "./domain/fleet-ingestion-service.js";
-import { FleetStore } from "./domain/fleet-store.js";
+import { runQueueRetentionSweep, RETENTION_DEFAULTS, type RetentionSweepSummary } from "./domain/queue-retention.js";
 import { answerOpenQueueWaits } from "./domain/queue-read-wait.js";
 import {
   createStuckSweepStatus,
   resolveStuckSweepIntervalSeconds,
   runStuckSweep,
 } from "./domain/queue-stuck-sweep.js";
+import { runRemoteBlockerPass, type RemoteHostReads } from "./domain/remote-blocker.js";
+import { loadHostRegistry } from "./domain/hosts/hosts-registry-reader.js";
 import { seatEvidenceReader } from "./domain/seat-evidence.js";
 import { seatSignedOut } from "./domain/agent-activity-store.js";
 import {
@@ -141,19 +140,33 @@ export function startPeriodicSnapshotScheduler(deps: {
   deps.psProjectionService.setPeriodicSnapshotState(true, intervalS);
 }
 
+/** What a sweep did to the send log's text, for the daemon log: the messages whose text it removed, or, while the first
+ *  archive window is open, the date removal may start. Nothing when there was nothing to do. */
+export function sendLogRetentionLine(summary: Pick<RetentionSweepSummary, "sendLogScrubbed" | "sendLogKeptUntil">, days: number): string | null {
+  const save = "save messages with `rig queue outbox-list --rig <rig> --limit -1 --json`, or keep all text with `rig config set retention.send_log_text_days 0`.";
+  if (summary.sendLogScrubbed > 0)
+    return `[queue-retention] Removed the text of ${summary.sendLogScrubbed} completed sent message(s) older than ${days} days; their sender, recipient, times and delivery outcome stay. Before later messages reach that age, ${save}`;
+  if (summary.sendLogKeptUntil === "unknown")
+    return "[queue-retention] Completed sent messages keep their text: the send log's retention has no recorded start date.";
+  if (summary.sendLogKeptUntil)
+    return `[queue-retention] Completed sent messages older than ${days} days keep their text until ${summary.sendLogKeptUntil}, the end of the first archive window. Before then, ${save}`;
+  return null;
+}
+
 /** OPR.0.4.6.FS-1 W2 — start the queue-retention maintenance sweep (arch D3): a
  *  boot sweep + a daily tick that archives aged terminal `queue_transitions`
  *  (never-delete) and prunes `watchdog_history`, `usage_samples`, stream items and
  *  the history-only event types of `events`, and (opt-in) erases closed work
- *  (`retention.closed_content_days`, `retention.closed_metadata_days`), all in bounded batches with
+ *  (`retention.closed_content_days`, `retention.closed_metadata_days`), and removes completed send-log text after
+ *  `retention.send_log_text_days` (default 90, 0 keeps it), all in bounded batches with
  *  event-loop yields. Reads the `retention.*` settings (baked defaults via
  *  RETENTION_DEFAULTS). Fire-and-forget with error logging — a sweep failure must
  *  never crash the daemon. Returns the daily interval handle (cleared on
  *  shutdown), or null when disabled. */
 export function startQueueRetentionScheduler(deps: {
   rigRepo: { db: import("better-sqlite3").Database };
+  eventBus?: import("./domain/event-bus.js").EventBus;
   settingsStore?: { resolveOne(key: string): { value: unknown } };
-  fleetIngestion?: { rollUpSnapshots(opts?: { days?: number }): Promise<unknown> };
 }): ReturnType<typeof setInterval> | null {
   const store = deps.settingsStore;
   const enabled = store ? store.resolveOne("retention.enabled").value === true : true;
@@ -168,21 +181,27 @@ export function startQueueRetentionScheduler(deps: {
     return typeof v === "string" && v.length > 0 ? v : undefined;
   };
   const runOnce = (): void => {
-    const usageSamplesRetentionDays = num("retention.usage_samples_days", RETENTION_DEFAULTS.usageSamplesRetentionDays);
+    // Read once: the log names the window this sweep used, even if the setting changes while it runs.
+    const sendLogTextDays = num("retention.send_log_text_days", RETENTION_DEFAULTS.sendLogTextDays);
     void runQueueRetentionSweep(db, {
+      eventBus: deps.eventBus,
       nowIso: new Date().toISOString(),
       transitionsRetentionDays: num("retention.transitions_days", RETENTION_DEFAULTS.transitionsRetentionDays),
       watchdogRetentionDays: num("retention.watchdog_days", RETENTION_DEFAULTS.watchdogRetentionDays),
       watchdogKeepPerJob: num("retention.watchdog_keep_per_job", RETENTION_DEFAULTS.watchdogKeepPerJob),
-      usageSamplesRetentionDays,
+      usageSamplesRetentionDays: num("retention.usage_samples_days", RETENTION_DEFAULTS.usageSamplesRetentionDays),
       streamRetentionDays: num("retention.stream_days", RETENTION_DEFAULTS.streamRetentionDays),
       streamMaxItems: num("retention.stream_max_items", RETENTION_DEFAULTS.streamMaxItems),
       batchSize: num("retention.batch_size", RETENTION_DEFAULTS.batchSize),
       eventsRetentionDays: num("retention.events_days", RETENTION_DEFAULTS.eventsRetentionDays),
       closedContentDays: num("retention.closed_content_days", RETENTION_DEFAULTS.closedContentDays),
       closedMetadataDays: num("retention.closed_metadata_days", RETENTION_DEFAULTS.closedMetadataDays),
+      sendLogTextDays,
       ...(ledger() ? { erasureLedgerPath: ledger() } : {}),
-    }, { fleetIngestion: deps.fleetIngestion, usageSamplesRetentionDays }).catch((err: unknown) => {
+    }).then((summary) => {
+      const line = sendLogRetentionLine(summary, sendLogTextDays);
+      if (line) console.log(line);
+    }).catch((err: unknown) => {
       console.error(`[queue-retention] sweep error: ${err instanceof Error ? err.message : String(err)}`);
     });
   };
@@ -207,6 +226,8 @@ export function startStuckSweepScheduler(deps: {
   contextUsageStore?: import("./domain/context-usage-store.js").ContextUsageStore;
   /** A seat signed out of its provider gets no finding of its own (seatSignedOut). */
   agentActivityStore?: Pick<import("./domain/agent-activity-store.js").AgentActivityStore, "latestUnsupersededProviderFailure">;
+  /** How the check of `host:` blockers reaches other hosts (set by createApp; absent: the registry and global fetch). */
+  remoteHostReads?: RemoteHostReads;
 }): { stop(): void } | null {
   const queueRepo = deps.queueRepo;
   if (!queueRepo) return null;
@@ -221,9 +242,20 @@ export function startStuckSweepScheduler(deps: {
   let skipped = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let stopped = false;
+  // The check of rows waiting on another host's item runs on the same tick, with its own one-at-a-time flag: a slow host
+  // never holds back the local sweep, and a long local sweep never holds back the check.
+  let remoteRunningSince: string | null = null;
+  const runRemoteOnce = (): void => {
+    if (remoteRunningSince) return;
+    remoteRunningSince = new Date().toISOString();
+    void Promise.resolve(runRemoteBlockerPass({ repo: queueRepo, loadRegistry: loadHostRegistry, ...deps.remoteHostReads })).catch((err: unknown) => {
+      console.error(`[remote-blocker] pass error: ${err instanceof Error ? err.message : String(err)}`);
+    }).finally(() => { remoteRunningSince = null; });
+  };
   const runOnce = (): void => {
     if (stopped) return;
     timer = setTimeout(runOnce, resolveStuckSweepIntervalSeconds() * 1000);
+    runRemoteOnce();
     if (runningSince) {
       // Never silent: a pass that hangs (an awaited send that never settles) shows up here on every tick.
       skipped++;
@@ -264,7 +296,6 @@ export function startWakeLadderScheduler(deps: {
   wakeLadderStatus?: import("./domain/queue-wake-ladder.js").WakeLadderStatus;
   providerService?: Pick<ProviderService, "getReadModel">;
   usageLimitJitterSeconds?: number;
-  runtimeFallbackService?: { triggerForwardSwap(opts: { nodeId: string; poolKey: string; expiresAt: string }): void };
   seatActivityService?: Pick<import("./domain/seat-activity-service.js").SeatActivityService, "getSeatState">
     & Partial<Pick<import("./domain/seat-activity-service.js").SeatActivityService, "codexPermissionState">>;
   seatStructuralActivityService?: Pick<import("./domain/seat-structural-activity-service.js").SeatStructuralActivityService, "getStructuralActivity">;
@@ -318,11 +349,6 @@ export function startWakeLadderScheduler(deps: {
         : {}),
       ...(deps.usageLimitJitterSeconds !== undefined
         ? { usageLimitJitterSeconds: deps.usageLimitJitterSeconds }
-        : {}),
-      // RIG-43: wire forward-swap trigger when RuntimeFallbackService is available.
-      ...(deps.runtimeFallbackService
-        ? { runtimeFallbackTrigger: (opts: { nodeId: string; poolKey: string; expiresAt: string }) =>
-            void deps.runtimeFallbackService!.triggerForwardSwap(opts) }
         : {}),
     }),
     tickIntervalMs: resolveWakeRetryIntervalSeconds() * 1000,
@@ -463,7 +489,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
 
   // The fresh-DB Codex probe runs inside createDaemon, before the shutdown handlers below exist.
   const disarmStartupSignals = endProbeGroupsOnStartupSignal();
-  const { app, contextMonitor, deps, eventLoopMonitor, injectWebSocket, closeWebSocketConnections, closeTerminalSessions, wakeRecovery, walCheckpointer, providerCredentialNames, postStart } = await createDaemon({
+  const { app, contextMonitor, deps, eventLoopMonitor, injectWebSocket, closeWebSocketConnections, closeTerminalSessions, wakeRecovery, walCheckpointer, providerCredentialNames } = await createDaemon({
     dbPath,
     guestActivityPort: guestPort,
     bearerToken: bearer.operatorToken,
@@ -475,6 +501,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
 
   let lifecycleReady = process.platform !== "win32";
   deps.startupReady = () => lifecycleReady;
+  // The key this daemon carries an agent's app requests to its Studio with: one per daemon process, in memory only, given to Studio at start.
+  deps.studioDaemonKey = randomBytes(32).toString("base64url");
 
   // Multi-bind via N serve() instances sharing the same Hono app.
   // Hono's serve() targets a single host:port; for multi-bind we spawn
@@ -586,7 +614,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         // The folders the person's teams work in, door or not; the identity refresh keeps them current. Never the owner's
         // home folder by itself.
         teamRoots,
-        bearerToken: bearer.operatorToken, terminalBearerToken: bearer.terminalToken,
+        bearerToken: bearer.operatorToken, terminalBearerToken: bearer.terminalToken, daemonKey: deps.studioDaemonKey,
         signIn: {
           home: path.join(studioDir, "data/signin"), box: signInBox, agentHome: home,
           codexHome: process.env.CODEX_HOME || path.join(home, ".codex"),
@@ -761,7 +789,6 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   let windowsControlPublished = false;
   let retentionTimer: ReturnType<typeof setInterval> | null = null;
   let stuckSweepTimer: { stop(): void } | null = null;
-  let fleetIngestionTimer: ReturnType<typeof setInterval> | null = null;
   let pollIntervals: { stop(): void } | null = null;
   let wakeLadderScheduler: WakeLadderScheduler | null = null;
   // P7 — lifecycle heartbeat: advance last-seen every tick while running.
@@ -808,10 +835,6 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         // tree post-bind so the HTTP surface is ready before the first
         // tick (matches contextMonitor pattern).
         deps.watchdogScheduler?.start();
-        // RIG-84: cron joins post-bind too. Its first (catch-up) tick runs from a timer,
-        // so it never delays startup, and a throwing job is contained in the scheduler.
-        deps.cronJobScheduler?.start();
-        deps.sessionTransport?.guardedDelivery?.recover();
         deps.seatReaper?.start();
         // #2940: keep_alive seats are watched from here on; boot-time recovery stays with the kernel boot in createDaemon.
         deps.keepAliveSupervisor?.start();
@@ -850,38 +873,14 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         startPeriodicSnapshotScheduler(deps);
         // OPR.0.4.6.FS-1 W2 — boot sweep + daily retention tick (bounded,
         // yields between batches; a sweep failure is logged, never fatal).
-        // Fleet ingestion: roll up snapshots before retention prunes usage_samples,
-        // then start the periodic reconciliation timer (5 min default).
-        // deps.fleetIngestion is assigned here; the route reads it via a getter closure.
-        deps.fleetIngestion = new FleetIngestionService({
-          db: deps.rigRepo.db,
-          fleetStore: new FleetStore(deps.rigRepo.db),
-          homedir: process.env.HOME ?? os.homedir(),
-          reducerPath: path.join(path.dirname(new URL(import.meta.url).pathname), "../assets/plugins/openrig-core/skills/retro/scripts/reduce-transcript.mjs"),
-          eventBus: deps.eventBus,
-        });
-        deps.fleetIngestion.subscribeLifecycleEvents();
-        deps.fleetIngestion.rollUpSnapshots({ days: 15 }).catch((err: unknown) => {
-          console.error(`[fleet-ingestion] boot rollup error: ${err instanceof Error ? err.message : String(err)}`);
-        });
-        retentionTimer = startQueueRetentionScheduler({ ...deps, fleetIngestion: deps.fleetIngestion });
-        fleetIngestionTimer = startFleetIngestionScheduler(
-          deps.fleetIngestion,
-          resolveFleetReconcileIntervalMs(process.env.OPENRIG_FLEET_RECONCILE_INTERVAL_MS),
-        );
+        retentionTimer = startQueueRetentionScheduler(deps);
         // S02 — the standing stuck sweep: nobody has to remember to run the verbs.
         stuckSweepTimer = startStuckSweepScheduler(deps);
-        // RIG-123 — the stuck-seat observer acquires on its own cadence; summaries read its cache.
-        deps.stuckSeatObserver?.start();
-        // RIG-79 — the turn-anomaly detector samples the fleet store on its own timer so health is populated without a watchdog job.
-        deps.turnAnomalyDetector?.start();
         // Issue #1856: stream intake for the queue worker.
         deps.streamIntakeCoordinator?.start();
         // S01 — wake-or-escalate on batons: a failed baton wake retries on schedule,
         // then escalates through recorded rungs; never a silent park.
         wakeLadderScheduler = startWakeLadderScheduler(deps);
-        // RIG-195: fire wake-intent recovery AFTER HTTP is bound so healthz responds during the sweep.
-        void postStart();
         // P7 — lifecycle heartbeat (advances last-seen). A write failure logs and
         // continues (the render degrades to an older last-seen honestly); the
         // store guards not-stopped so a tick can never pass stopped_at.
@@ -907,18 +906,6 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   const shutdown = createDaemonShutdown({
     receiptPath: path.join(OPENRIG_HOME, DAEMON_SHUTDOWN_RECEIPT),
     phases: [
-      // First: record which rigs are running before any phase can change rig state,
-      // so `rig start --last` restores only those (RIG-83).
-      ["shutdown-manifest", () => { writeShutdownManifest(path.join(OPENRIG_HOME, SHUTDOWN_MANIFEST_FILE), deps.rigRepo.db); }],
-      ["timers", async () => {
-        deps.resumeMetadataRefresher?.stop();
-        if (retentionTimer) clearInterval(retentionTimer);
-        if (fleetIngestionTimer) clearInterval(fleetIngestionTimer);
-        deps.fleetIngestion?.unsubscribeLifecycleEvents();
-        if (stuckSweepTimer) stuckSweepTimer.stop();
-        pollIntervals?.stop();
-        await heartbeat?.stop();
-      }],
       // First, so no keep_alive relaunch starts while the daemon goes down; a tick in flight gets a short bounded wait.
       // Nothing is written to sessions: seats that survive stay as they are. Queue wake windows stop opening here, at the
       // start, before this phase waits: a request still admitted can't open one during shutdown (#4490).
@@ -945,12 +932,18 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["terminal-following", () => deps.terminalService?.stop()],
       ["rex-status", () => deps.rexStatusRelay?.stop()],
       ["windows-control", () => closeWindowsControl?.()],
+      ["timers", async () => {
+        deps.resumeMetadataRefresher?.stop();
+        if (retentionTimer) clearInterval(retentionTimer);
+        if (stuckSweepTimer) stuckSweepTimer.stop();
+        pollIntervals?.stop();
+        await heartbeat?.stop();
+      }],
       ["runtime-probes", () => stopRuntimeProbes()],
       ["proof-source-watch", () => deps.proofSourceWatch?.close()],
       ["health-diagnosis", () => deps.healthDiagnosis?.stop()],
       ["saved-settings-health", () => deps.savedSettingsHealth?.stopPolling()],
       ["watchdog", () => deps.watchdogScheduler?.stop()],
-      ["cron", () => deps.cronJobScheduler?.stop()],
       ["seat-reaper", async () => { deps.seatReaper?.stop(); await deps.seatReaper?.drain(); }],
       ["terminal-reachability", () => deps.terminalReachability?.stop()],
       ["network-connector", () => Promise.all([deps.networkConnector?.stop(), deps.fleetInventory?.stop()])],
@@ -959,9 +952,6 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["stream-intake", () => deps.streamIntakeCoordinator?.stop()],
       ["draft-delivery", () => deps.sessionTransport?.guardedDelivery?.stop()],
       ["seat-activity", () => deps.seatActivityService?.stop()],
-      // Drains an in-flight scan, so tmux is not closed under a pending capture.
-      ["stuck-seat-observer", () => deps.stuckSeatObserver?.stop()],
-      ["turn-anomaly-detector", () => deps.turnAnomalyDetector?.stop()],
       ["seat-structural-activity", () => deps.seatStructuralActivityService?.stop()],
       ["seat-identity", () => deps.seatIdentityReconciler?.stop()],
       ["periodic-snapshot", () => deps.periodicSnapshotScheduler?.stop()],
@@ -1030,6 +1020,7 @@ if (entryAnswer?.exit) {
   // Before anything spawns: the tmux server this daemon starts passes its
   // environment to every seat, so drop the launching session's identity.
   const removed = removeParentSessionEnv(process.env);
+  recordLaunchingSessionEnv(removed);
   if (removed.length) console.log(`[openrig] Seats will not inherit the launching session's ${removed.join(", ")}.`);
   startServer(undefined, { asEntry: true });
 }
