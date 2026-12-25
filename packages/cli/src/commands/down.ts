@@ -88,8 +88,18 @@ interface TeardownResult {
   keptSkills?: string[];
   /** Managed guidance blocks a person edited, kept in their file as `<file>: <block id>`. */
   keptGuidance?: string[];
+  /** Files in a Claude seat's cwd that keep OpenRig's additions because down couldn't safely change them, as `<file>: <why>`. */
+  keptFiles?: string[];
+  /** Claude seats whose latest launch recorded no folder (one started before launches recorded it), as
+   *  `<session>: <saved folder>`: down can't tell whether it ran somewhere else. */
+  launchFolderUnrecorded?: string[];
   /** Seats joined with `rig attach` as an external CLI, which OpenRig doesn't stop. */
   leftRunning?: string[];
+  paneOnly?: string[];
+  released?: string[];
+  /** #3901: what the step before the terminals close saw of each Claude Code or Codex seat's agent (absent from older
+   *  daemons and with --force). Whether a terminal then closed is `sessionsKilled` and `errors`. */
+  runtimeExits?: Array<{ session: string; path: "graceful" | "forced" | "unverified"; detail: string }>;
 }
 
 interface DownAgentEntry {
@@ -108,8 +118,10 @@ async function showAgentsBeforeDown(rigId: string, readInventory: () => Promise<
     const inventory = await readInventory();
     if (Array.isArray(inventory) && inventory.every(n => n && typeof n.nodeKind === "string"
       && typeof n.logicalId === "string" && (n.sessionStatus === null || typeof n.sessionStatus === "string"))) {
-      const agents = (inventory as DownAgentEntry[]).filter(n => n.nodeKind === "agent"
-        && ["running", "idle", "unknown"].includes(n.sessionStatus ?? ""));
+      const live = (inventory as DownAgentEntry[]).filter(n => ["running", "idle", "unknown"].includes(n.sessionStatus ?? ""));
+      const agents = live.filter(n => n.nodeKind === "agent");
+      // A terminal member isn't an agent, but stopping the rig ends its session too.
+      const terminals = live.filter(n => n.nodeKind !== "agent").map(n => n.canonicalSessionName || n.logicalId);
       facts = agents.length === 0 ? "no agent sessions reported live" : "recorded agent sessions: " + agents.map(n => {
         // A running process or an assigned queue row does not prove work in progress.
         // Prefer the daemon's arbitrated activity; older daemons expose agentActivity.
@@ -121,6 +133,7 @@ async function showAgentsBeforeDown(rigId: string, readInventory: () => Promise<
         const work = ["working", "idle", "needs-input"].includes(activity ?? "") ? activity : "unknown";
         return `${n.canonicalSessionName || n.logicalId} (activity: ${work})`;
       }).join(", ");
+      if (terminals.length > 0) facts += `; terminal sessions: ${terminals.join(", ")}`;
     }
   } catch { /* Unavailable inventory is an unknown fact, never a teardown gate. */ }
   console.error(`Before stopping ${rigId}: ${facts}.`);
@@ -136,11 +149,21 @@ const LONG_RUNNING_TIMEOUT_MS = 45_000;
 export function downCommand(depsOverride?: DownDeps): Command {
   const cmd = new Command("down").description("Tear down a rig")
     .addHelpText("after", `
-rig down stops every agent in the rig: their sessions end, and any work in progress stops with them.
+rig down stops every agent OpenRig started in the rig: their sessions end, and any work in progress stops
+with them. For a community harness only its pane stops: its own processes may keep running, and rig down
+names it. A session OpenRig didn't start (adopted, bound, reconciled, or a person's own session joined with
+rig attach --self from a tmux pane) is never ended: rig down releases its seat, as rig unclaim does, and
+names it. A seat joined with rig attach as an external CLI, outside tmux, is never stopped, and rig down
+lists it as not stopped. It keeps its claim, unless --delete removes the rig record, and the claim with it.
 Before running it, check who is working (rig ps --nodes --rig <rig>) and that the person asked for it;
 don't stop a team you didn't start unless asked. OpenRig snapshots the rig first (best-effort), and
 rig up <rig> --existing brings it back, resuming each seat's conversation where its harness allows. With
 --delete the rig record is removed too, so it can't be brought back that way.
+Once no live seat uses a working folder, rig down also takes back what OpenRig added there: its
+guidance blocks, and in a Claude seat's folder the status line, activity hooks and context collector.
+It keeps and lists an edited skills-line block, edited team skill files, and settings or a collector
+that don't match what OpenRig wrote or that another seat shares by a link. Any other guidance block
+goes even if someone edited it. rig up <rig> --existing puts the guidance back.
 When your resolved seat belongs to this rig, confirm before stopping it. Without a terminal,
 the command warns and exits without stopping; re-run with --yes to confirm explicitly.`);
   const getDepsF = () => depsOverride ?? { lifecycleDeps: realDeps(), clientFactory: (url: string) => new DaemonClient(url) };
@@ -148,7 +171,7 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
   cmd
     .argument("<rig>", "Rig name or id to tear down")
     .option("--delete", "Delete rig record after stopping")
-    .option("--force", "Kill sessions immediately")
+    .option("--force", "Close the seats' terminals at once, without first letting each agent exit through its own shutdown")
     .option("--snapshot", "Take snapshot before teardown")
     .option("--yes", "Confirm stopping the rig your current seat belongs to")
     .option("--json", "JSON output for agents")
@@ -282,18 +305,42 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
       }
 
       const result = res.data as TeardownResult;
-      // OPR.0.7.0.13: say what was kept and why, whatever else happened.
+      // Cleanup also keeps recorded saved copies whose sources changed or cannot be read.
       if (result.keptSkills && result.keptSkills.length > 0) {
-        console.log(`Kept ${result.keptSkills.length} team skill file(s) in the seats' own storage: edited, or not recorded as OpenRig's:`);
+        console.log(`Kept ${result.keptSkills.length} team skill file(s) in the seats' own storage (edited, not recorded as OpenRig's, or a saved copy whose source has changed or can't be read):`);
         for (const file of result.keptSkills) console.log(`  ${file}`);
       }
       if (result.keptGuidance && result.keptGuidance.length > 0) {
         console.log(`Kept ${result.keptGuidance.length} edited OpenRig block(s) in guidance files; remove them by hand if you don't want them:`);
         for (const block of result.keptGuidance) console.log(`  ${block}`);
       }
+      if (result.keptFiles && result.keptFiles.length > 0) {
+        console.log(`Kept ${result.keptFiles.length} file(s) that still hold OpenRig's additions; check them by hand:`);
+        for (const file of result.keptFiles) console.log(`  ${file}`);
+      }
+      if (result.launchFolderUnrecorded && result.launchFolderUnrecorded.length > 0) {
+        console.log(`The launch folder was not recorded for ${result.launchFolderUnrecorded.length} Claude seat(s). Only saved and recorded folders can be checked automatically; if one was started elsewhere (rig up --existing --cwd), check that folder's .claude/settings.local.json and .openrig by hand:`);
+        for (const seat of result.launchFolderUnrecorded) console.log(`  ${seat}`);
+      }
 
       if (result.leftRunning && result.leftRunning.length > 0) {
         console.log(`Not stopped: ${result.leftRunning.join(", ")}. Joined with rig attach as an external CLI, which OpenRig doesn't stop or check.`);
+      }
+      if (result.released && result.released.length > 0) {
+        console.log(`Released, not stopped: ${result.released.join(", ")}. OpenRig didn't start these sessions (joined with rig attach --self, adopted, bound or reconciled), so each is left running as its owner's; the seat is no longer bound to it.`);
+      }
+      if (result.paneOnly && result.paneOnly.length > 0) {
+        console.log(`Pane stopped: ${result.paneOnly.join(", ")}. A community harness's own processes may keep running after its pane; see its preset's limits.`);
+      }
+      // #3901: what the step before the terminals close saw of each agent. Whether its terminal then closed is the stop's
+      // own result, below (the count and any warning).
+      const exitedOwn = (result.runtimeExits ?? []).filter((exit) => exit.path === "graceful");
+      if (exitedOwn.length > 0) console.log(`Exited through its own shutdown, or had already exited: ${exitedOwn.map((exit) => exit.session).join(", ")}.`);
+      for (const exit of (result.runtimeExits ?? []).filter((entry) => entry.path === "forced")) {
+        console.log(`Stopped without its own shutdown: ${exit.session}. ${exit.detail}`);
+      }
+      for (const exit of (result.runtimeExits ?? []).filter((entry) => entry.path === "unverified")) {
+        console.log(`Agent's exit not confirmed: ${exit.session}. ${exit.detail}`);
       }
 
       // Exit code: errors first, then deleted, then alreadyStopped

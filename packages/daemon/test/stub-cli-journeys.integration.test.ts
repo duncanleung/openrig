@@ -1,7 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync, realpathSync } from "node:fs";
 import Database from "better-sqlite3";
 import { dirname, join, resolve } from "node:path";
@@ -167,5 +166,168 @@ describe("stub CLI journeys", () => {
       expect(JSON.parse(invalid.stdout)).toMatchObject({ ok: false, code: "invalid_cwd" });
       expect(await cli(["seat", "status", recipient, "--json"])).toMatchObject({ launch_cwd: destination });
     } finally { db.close(); }
+  }, 120_000);
+  it("updates one seat's startup text with stale-revision protection and uses it at the next start", async () => {
+    const cwd = join(scaffold!.root, "startup-text");
+    mkdirSync(cwd);
+    const up = await runRig(["up", join(library, "rig-startup-text-stub.yaml"), "--cwd", cwd, "--json", "--yes"], daemon!.readEnv, rigBin, 120_000);
+    expect(up.code, JSON.stringify(up)).toBe(0);
+    launchedRigs.push("rig-startup-text");
+    const seat = "work-worker@rig-startup-text";
+    const node = (await cli(["ps", "--nodes", "--rig", "rig-startup-text", "--json", "--full"]))[0];
+    const qitemId = `startup-${randomUUID()}`;
+    await cli(["queue", "create", "--destination", seat, "--id", qitemId, "--body", "Keep this work", "--summary", "Startup text fixture", "--no-nudge", "--json"]);
+    const db = new Database(join(scaffold!.stateDir, "scenario.db"), { readonly: true });
+    try {
+    const queue = () => db.prepare("SELECT * FROM queue_items WHERE qitem_id = ?").get(qitemId);
+    const sessions = () => db.prepare("SELECT id, session_name, status FROM sessions WHERE node_id = ? ORDER BY id").all(node.nodeId);
+    const originalQueue = queue();
+    const originalSessions = sessions();
+    expect(JSON.stringify(await cli(["capture", seat, "--json"]))).toContain("old startup instruction");
+    const replacement = join(cwd, "replacement.txt");
+    writeFileSync(replacement, "new startup instruction");
+    const options = ["seat", "set-startup-text", seat, "--layer", "member", "--recipe-index", "0", "--context-index", "0", "--text-file", replacement, "--json"];
+    const inspected = await cli(["seat", "set-startup-text", seat, "--inspect", "--json"]);
+    const candidate = inspected.candidates.find((entry: { value: string }) => entry.value === "old startup instruction");
+    expect(candidate).toMatchObject({ layer: "member", recipeIndex: 0 });
+    options[options.indexOf("--context-index") + 1] = String(candidate.contextIndex);
+    const preview = await cli(options);
+    expect(preview).toMatchObject({ preview: true, from: "old startup instruction", to: "new startup instruction" });
+    writeFileSync(replacement, "concurrent startup instruction");
+    await cli([...options, "--expected-revision", preview.revision]);
+    writeFileSync(replacement, "new startup instruction");
+    const stale = await runRig([...options, "--expected-revision", preview.revision], { ...daemon!.readEnv, OPENRIG_SESSION_NAME: sender }, rigBin);
+    expect(stale.code).not.toBe(0);
+    expect(JSON.parse(stale.stdout)).toMatchObject({ code: "stale_revision" });
+    const second = await cli(options);
+    expect(second.from).toBe("concurrent startup instruction");
+    await cli([...options, "--expected-revision", second.revision]);
+    const sourceCandidate = (await cli(["seat", "set-startup-text", seat, "--inspect", "--json"])).candidates.find((entry: { value: string }) => entry.value === "shared source instruction");
+    expect(sourceCandidate).toMatchObject({ layer: "context" });
+    writeFileSync(replacement, "seat-specific source instruction");
+    const sourceOptions = ["seat", "set-startup-text", seat, "--layer", "context", "--recipe-index", "0", "--context-index", String(sourceCandidate.contextIndex), "--text-file", replacement, "--json"];
+    const sourcePreview = await cli(sourceOptions);
+    await cli([...sourceOptions, "--expected-revision", sourcePreview.revision]);
+    expect(queue()).toEqual(originalQueue);
+    expect(sessions()).toEqual(originalSessions);
+    expect(JSON.stringify(await cli(["capture", seat, "--json"]))).not.toContain("new startup instruction");
+    await cli(["seat", "launch", seat, "--fresh", "--stop", "--reason", "startup text fixture", "--json"]);
+    const captured = await cli(["capture", seat, "--json"]);
+    expect(JSON.stringify(captured)).toContain("new startup instruction");
+    expect(JSON.stringify(captured)).toContain("seat-specific source instruction");
+    expect(queue()).toEqual(originalQueue);
+    const afterStart = await cli(["seat", "set-startup-text", seat, "--inspect", "--json"]);
+    const override = afterStart.candidates.find((entry: { value: string }) => entry.value === "seat-specific source instruction");
+    const clearOptions = ["seat", "set-startup-text", seat, "--clear-override", "--context-index", String(override.contextIndex), "--json"];
+    const clear = await cli(clearOptions);
+    expect(clear).toMatchObject({ preview: true, clearOverride: true });
+    expect(await cli([...clearOptions, "--expected-revision", clear.revision])).toMatchObject({ preview: false, clearOverride: true });
+    expect(queue()).toEqual(originalQueue);
+    } finally { db.close(); }
+  }, 120_000);
+
+  it("delivers a watchdog reminder, then nothing more once it is stopped", async () => {
+    // The daemon's own scheduler and delivery, into a stub seat. A stub can't answer, so a delivery here is the job's
+    // history row saying it was typed, plus its text in the addressed pane (see "What a stub can and cannot prove").
+    type History = { evaluatedAt: string; outcome: string; deliveryStatus: string | null };
+    type Status = { job: { state: string; lastEvaluationAt: string | null; lastFireAt: string | null }; recentHistory: History[];
+      quiet?: { total: number } };
+    const target = sender;
+    const run = randomUUID().slice(0, 8);
+    const register = async (role: string, intervalSeconds: number) => {
+      const marker = `wd-${role}-${run}`;
+      const spec = join(scaffold!.root, `watchdog-${marker}.yaml`);
+      writeFileSync(spec, `message: "watchdog journey ${marker}"\n`);
+      const job = await cli(["watchdog", "register", "--policy", "periodic-reminder", "--spec", spec, "--target-session", target,
+        "--interval-seconds", String(intervalSeconds), "--registered-by", sender, "--json"]);
+      expect(job).toMatchObject({ policy: "periodic-reminder", targetSession: target, state: "active" });
+      return { jobId: job.jobId as string, marker };
+    };
+    const status = (jobId: string): Promise<Status> => cli(["watchdog", "status", jobId, "--json"]);
+    const typed = (s: Status) => s.recentHistory.filter((h) => h.outcome === "sent" && h.deliveryStatus === "ok");
+    // The pane's text only (a capture can also carry input-box fields), newlines removed: a long line wraps.
+    const pane = async (seat: string) =>
+      String((await cli(["capture", seat, "--lines", "500", "--json"])).content ?? "").replace(/\n/g, "");
+    const count = (text: string, marker: string) => text.split(marker).length - 1;
+    // `rig watchdog status` shows only a job's last 20 evaluations, so the complete count of typed deliveries is read
+    // from the history table itself (read-only, as the startup-text case above does).
+    const db = new Database(join(scaffold!.stateDir, "scenario.db"), { readonly: true });
+    const recordedDeliveries = (jobId: string): number => (db.prepare(
+      "SELECT COUNT(*) AS n FROM watchdog_history WHERE job_id = ? AND outcome = 'sent' AND delivery_status = 'ok'",
+    ).get(jobId) as { n: number }).n;
+    const delivered = async (job: { jobId: string; marker: string }) =>
+      typed(await status(job.jobId)).length > 0 && count(await pane(target), job.marker) > 0;
+    // One deadline for every wait in this case, well inside its 120 s timeout, so a slow run usually fails with its last
+    // reading rather than the test timeout. The fast path takes a few seconds.
+    const deadline = Date.now() + 90_000;
+    const waitFor = async <T>(what: string, read: () => Promise<T>, done: (value: T) => boolean): Promise<T> => {
+      for (;;) {
+        const value = await read();
+        if (done(value)) return value;
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}: ${JSON.stringify(value)}`);
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    };
+    const jobs: string[] = [];
+    try {
+      // A control that never comes due: the delivery check must fail on it.
+      const never = await register("never", 3600);
+      jobs.push(never.jobId);
+      const subject = await register("subject", 2);
+      jobs.push(subject.jobId);
+
+      // One delivery: recorded as typed, its text in the addressed pane and not in the other seat's.
+      // The send does not ask for render verification, so the pane can trail the history row: wait for both, with the
+      // same deadline as every other wait here, instead of reading the pane once.
+      await waitFor("the first delivery, recorded and in the pane", () => delivered(subject), (seen) => seen);
+      // The scheduler's header names the job. Only the id is matched: capture trims a space left at a wrapped line's end.
+      expect(await pane(target)).toContain(subject.jobId);
+      expect(count(await pane(recipient), subject.marker)).toBe(0);
+
+      // Stop it. The stop records no time, so take ours once the daemon has answered.
+      const stopped = await cli(["watchdog", "stop", subject.jobId, "--reason", "watchdog journey", "--json"]);
+      const stoppedAt = Date.now();
+      expect(stopped).toMatchObject({ jobId: subject.jobId, state: "stopped", terminalReason: "watchdog journey" });
+      expect((await cli(["watchdog", "list", "--json"])).map((j: { jobId: string }) => j.jobId)).not.toContain(subject.jobId);
+      expect((await cli(["watchdog", "list", "--all", "--json"])).find((j: { jobId: string }) => j.jobId === subject.jobId))
+        .toMatchObject({ state: "stopped" });
+      // Evaluations that write no history (quiet skips) are counted in memory; none may follow the stop either.
+      const quietAtStop = (await status(subject.jobId)).quiet?.total;
+
+      // The quiet window ends on evidence, not a sleep. Had the stop not held, the subject would be due by
+      // stoppedAt + 2 s. A second job at the same seat is evaluated once per scheduler pass, and passes don't overlap:
+      // the pass after its first delivery past that time would include the subject, and its third delivery comes from
+      // a pass that began after that one had finished and recorded everything. Its deliveries also show the scheduler
+      // ran and the seat took input throughout, so nothing here passes because nothing ran.
+      const keeper = await register("keeper", 1);
+      jobs.push(keeper.jobId);
+      const dueAgain = stoppedAt + 2_000;
+      await waitFor("three deliveries of a running job after the stopped one would be due again", () => status(keeper.jobId),
+        (s) => typed(s).filter((h) => Date.parse(h.evaluatedAt) >= dueAgain).length >= 3);
+
+      // No further deliveries: no evaluation since the stop, and the pane holds one copy per recorded delivery, counted
+      // from the complete history rather than status's last 20. A delivery already under way at the stop may finish;
+      // it is evaluated before the stop, so it counts as before.
+      const after = await status(subject.jobId);
+      expect(after.job.state).toBe("stopped");
+      expect(after.recentHistory.filter((h) => Date.parse(h.evaluatedAt) >= stoppedAt)).toEqual([]);
+      expect(Date.parse(after.job.lastEvaluationAt ?? "")).toBeLessThan(stoppedAt);
+      expect(after.quiet?.total).toBe(quietAtStop);
+      const recorded = recordedDeliveries(subject.jobId);
+      expect(recorded).toBeGreaterThan(0);
+      expect(count(await pane(target), subject.marker)).toBe(recorded);
+
+      // The control never fired, and the same check that passed for the subject fails for it.
+      const control = await status(never.jobId);
+      expect(control.recentHistory).toEqual([]);
+      expect(control.job.lastFireAt).toBeNull();
+      expect(count(await pane(target), never.marker)).toBe(0);
+      expect(await delivered(never)).toBe(false);
+    } finally {
+      for (const jobId of jobs) {
+        await runRig(["watchdog", "stop", jobId, "--reason", "watchdog journey cleanup", "--json"], daemon!.readEnv, rigBin, 5_000);
+      }
+      db.close();
+    }
   }, 120_000);
 });

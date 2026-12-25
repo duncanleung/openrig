@@ -3,11 +3,12 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { refuseEnterDuringLaunch } from "./helpers/launch-cleanup-guard.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
-import { TmuxAdapter, type TmuxFileOps } from "../src/adapters/tmux.js";
+import { TmuxAdapter, defaultTmuxFileOps, type TmuxFileOps } from "../src/adapters/tmux.js";
 
 /** Capture staged scripts and tmux requests without writing into a live pane. */
-function fixture(fail?: string, scriptPath = "/tmp/launch 'quoted'.sh") {
+function fixture(fail?: string, scriptPath = "/tmp/launch 'quoted'.sh", screen?: (typed: string) => string, baseline = "$ ") {
   const files = new Map<string, string>();
   let names = 0;
   const fileOps: TmuxFileOps = {
@@ -21,6 +22,11 @@ function fixture(fail?: string, scriptPath = "/tmp/launch 'quoted'.sh") {
     commands.push(command);
     if (fail && command.includes(fail)) throw new Error("transport refused");
     if (command.includes("#{pane_current_command}")) return "bash";
+    if (command.includes("capture-pane")) {
+      const typed = vi.mocked(fileOps.writeFile).mock.calls.at(-1)?.[1];
+      if (!typed || typed.startsWith("/bin/rm ")) return baseline + "\n";
+      return screen?.(typed) ?? `$ ${typed}\n`;
+    }
     return "";
   });
   return { adapter: new TmuxAdapter(exec, fileOps), fileOps, files, commands, scriptPath };
@@ -85,6 +91,14 @@ describe("shell launch transport", () => {
     expect(Buffer.byteLength(invocation)).toBeLessThan(512);
     expect(f.files.get(f.scriptPath)).toBe(`/bin/rm -f -- '/tmp/launch '\"'\"'quoted'\"'\"'.sh' 2>/dev/null || command rm -f -- '/tmp/launch '\"'\"'quoted'\"'\"'.sh' || true\n${command}\n`);
     expect(f.commands.at(-1)).toBe("tmux send-keys -t 'pane' 'Enter'");
+  });
+
+  it.each(["fish", "bash"])("runs a POSIX-only script under a POSIX shell in a %s pane: sh for fish, sourced otherwise", async shell => {
+    const f = fixture();
+    vi.spyOn(f.adapter, "getPaneCommand").mockResolvedValue(shell);
+    expect(await f.adapter.sendShellCommand("pane", "claude", undefined, { sourceInPane: true, posix: true })).toEqual({ ok: true });
+    const quotedPath = shellQuote(f.scriptPath);
+    expect(vi.mocked(f.fileOps.writeFile).mock.calls[1]![1]).toBe(shell === "fish" ? `/bin/sh ${quotedPath}` : `( . ${quotedPath} )`);
   });
 
   it("uses only the existing sh dependency for the fish capability probe", async () => {
@@ -184,6 +198,73 @@ describe("shell launch transport", () => {
     expect(f.commands.at(-1)).toBe("tmux send-keys -t 'pane' 'Enter'");
   });
 
+  it("says a staged launch is unread until the pane's shell runs its script", async () => {
+    const root = mkdtempSync(join(tmpdir(), "launch-unread-"));
+    try {
+      const f = fixture(undefined, join(root, "launch.sh"));
+      expect(f.adapter.stagedLaunchUnread("pane")).toBe(false);
+      expect(await f.adapter.sendShellCommand("pane", "true", undefined, { sourceInPane: true })).toEqual({ ok: true });
+      writeFileSync(f.scriptPath, f.files.get(f.scriptPath)!, { mode: 0o600 }); // the staged script, as on disk
+      // A new pane's shell still running its startup files hasn't read the launch typed into it.
+      expect(f.adapter.stagedLaunchUnread("pane")).toBe(true);
+      expect(f.adapter.stagedLaunchUnread("other")).toBe(false);
+      // The shell reads the launch: the script's first step removes it.
+      execFileSync("/bin/sh", ["-c", vi.mocked(f.fileOps.writeFile).mock.calls[1]![1]]);
+      expect(existsSync(f.scriptPath)).toBe(false);
+      expect(f.adapter.stagedLaunchUnread("pane")).toBe(false);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  // #3843: the line typed to run a staged launch names its script, unique to the launch, so it marks the launch in the pane
+  // and a resume can tell its own "No conversation found" (below that line) from an earlier launch's (above it). It's kept
+  // after the shell reads the launch.
+  it("keeps the exact line it typed to run a staged launch, after the shell reads it, until the next launch", async () => {
+    const root = mkdtempSync(join(tmpdir(), "launch-line-"));
+    try {
+      const f = fixture(undefined, join(root, "launch 'quoted'.sh"));
+      expect(f.adapter.stagedLaunchTypedLine("pane")).toBeUndefined();
+      expect(await f.adapter.sendShellCommand("pane", "true", undefined, { sourceInPane: true })).toEqual({ ok: true });
+      const typed = vi.mocked(f.fileOps.writeFile).mock.calls[1]![1];
+      expect(typed).toBe(`( . ${shellQuote(f.scriptPath)} )`);
+      expect(f.adapter.stagedLaunchTypedLine("pane")).toBe(typed);
+      expect(f.adapter.stagedLaunchTypedLine("other")).toBeUndefined();
+      writeFileSync(f.scriptPath, f.files.get(f.scriptPath)!, { mode: 0o600 });
+      expect(f.adapter.stagedLaunchUnread("pane")).toBe(true);
+      execFileSync("/bin/sh", ["-c", typed]);
+      // Read: no longer unread, and still kept.
+      expect(f.adapter.stagedLaunchUnread("pane")).toBe(false);
+      expect(f.adapter.stagedLaunchTypedLine("pane")).toBe(typed);
+      // The next staged launch to the target replaces it; one sent inline leaves none.
+      expect(await f.adapter.sendShellCommand("pane", "true", undefined, { sourceInPane: true })).toEqual({ ok: true });
+      expect(f.adapter.stagedLaunchTypedLine("pane")).toBe("( . '/tmp/paste.txt' )");
+      expect(await f.adapter.sendShellCommand("pane", "true", undefined, { stageIfLong: true })).toEqual({ ok: true });
+      expect(f.adapter.stagedLaunchTypedLine("pane")).toBeUndefined();
+      expect(f.adapter.stagedLaunchUnread("pane")).toBe(false);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it.each([
+    ["/bin/sh", {}, undefined],
+    ["fish", { sourceInPane: true }, "fish"],
+  ] as const)("keeps the %s form of the typed line exactly as typed", async (_label, options, shell) => {
+    const f = fixture();
+    if (shell) vi.spyOn(f.adapter, "getPaneCommand").mockResolvedValue(shell);
+    expect(await f.adapter.sendShellCommand("pane", "claude", undefined, options)).toEqual({ ok: true });
+    const typed = vi.mocked(f.fileOps.writeFile).mock.calls[1]![1];
+    expect(typed).toContain(shellQuote(f.scriptPath));
+    expect(f.adapter.stagedLaunchTypedLine("pane")).toBe(typed);
+  });
+
+  it("keeps the line the default staging types, naming its script", async () => {
+    const files = new Map<string, string>();
+    const fileOps: TmuxFileOps = { ...defaultTmuxFileOps(), writeFile: vi.fn(async (path, text) => { files.set(path, text); }), unlink: vi.fn(async () => {}) };
+    const adapter = new TmuxAdapter(vi.fn(async (command: string) => command.includes("#{pane_current_command}") ? "zsh" : ""), fileOps);
+    expect(await adapter.sendShellCommand("pane", "true", undefined, { sourceInPane: true })).toEqual({ ok: true });
+    const [script] = [...files.keys()].filter(path => path.endsWith(".txt") && files.get(path)!.startsWith("/bin/rm"));
+    expect(script!.split("/").pop()).toMatch(/^openrig-tmux-send-\d+-[0-9a-f-]{36}\.txt$/);
+    expect(adapter.stagedLaunchTypedLine("pane")).toBe(`( . '${script}' )`);
+  });
+
   it("sources a long classic command in a pane-shell subshell using the same short-input bound", async () => {
     const f = fixture();
     const command = `OPENRIG_HOME='/instance' claude --model '${"m".repeat(4096)}'`;
@@ -203,6 +284,74 @@ describe("shell launch transport", () => {
     expect(f.files.size).toBe(0);
     expect(f.commands.some(command => command.endsWith("'C-c'"))).toBe(failure === "'Enter'");
     expect(f.commands.some(command => command.endsWith("'Enter'"))).toBe(failure === "'Enter'");
+  });
+
+  describe("when the caller's check refuses the Enter after the invocation was pasted", () => {
+    // The check passes for the paste and refuses the Enter that follows it, as a selection that changed in between does.
+    const refusingAfterPaste = () => { let calls = 0; return () => { if (++calls > 1) throw new Error("selection changed"); }; };
+    const withdrawn = (f: ReturnType<typeof fixture>) => f.commands.some(command => command.endsWith("'C-c'"));
+    const entered = (f: ReturnType<typeof fixture>) => f.commands.some(command => command.endsWith("'Enter'"));
+
+    it.each(["unchanged", "prefix edit", "edit during lookup"])("checks the complete input after pane lookup: %s", async scenario => {
+      let prefix = scenario === "prefix edit" ? "mine " : "";
+      const f = fixture(undefined, undefined, typed => `$ ${prefix}${typed}\n`);
+      const check = refuseEnterDuringLaunch(f.adapter, () => {
+        if (scenario === "edit during lookup") prefix = "mine ";
+      });
+      const result = await f.adapter.sendShellCommand("pane", "inert launch", check);
+      expect(withdrawn(f)).toBe(scenario === "unchanged");
+      expect(result).toMatchObject({ ok: false, message: scenario === "unchanged" ? "selection changed" : expect.stringContaining("remains in the pane") });
+    });
+
+    it.each(["$ mine ", "$ mine $ ", "custom> "])("leaves an unverified pre-paste line alone: %s", async baseline => {
+      const f = fixture(undefined, undefined, typed => baseline + typed + "\n", baseline);
+      const result = await f.adapter.sendShellCommand("pane", "inert launch", refusingAfterPaste());
+      expect(withdrawn(f)).toBe(false);
+      expect(result).toMatchObject({ ok: false, message: expect.stringContaining("remains in the pane") });
+    });
+
+    it("clears the typed invocation while the pane's input is still exactly it", async () => {
+      const f = fixture(undefined, undefined, typed => `$ ${typed}\n`);
+      const result = await f.adapter.sendShellCommand("pane", "inert launch", refusingAfterPaste());
+      expect(result).toMatchObject({ ok: false, message: "selection changed" });
+      expect(withdrawn(f)).toBe(true);
+      expect(entered(f)).toBe(false);
+      expect(f.files.size).toBe(0);
+    });
+
+    it.each([true, false])("warns about a remaining command without claiming removal (inline: %s)", async (inline) => {
+      const f = fixture("'C-c'", undefined, typed => `$ ${inline ? "inert launch" : typed}\n`);
+      if (!inline) vi.mocked(f.fileOps.unlink).mockImplementation(async path => {
+        if (path === f.scriptPath) throw new Error("busy");
+        f.files.delete(path);
+      });
+      const result = await f.adapter.sendShellCommand("pane", "inert launch", refusingAfterPaste(), { stageIfLong: inline });
+      expect(result).toMatchObject({ ok: false, message: expect.stringContaining("remains in the pane's input") });
+      expect(result).not.toMatchObject({ message: expect.stringContaining("was removed") });
+      expect(result).toMatchObject({ message: expect.stringContaining("Pressing Enter may run it") });
+      expect(f.files.has(f.scriptPath)).toBe(!inline);
+    });
+
+    it("clears an invocation the pane wrapped over two lines", async () => {
+      const f = fixture(undefined, undefined, typed => `$ ${typed.slice(0, 20)}\n${typed.slice(20)}\n`);
+      await f.adapter.sendShellCommand("pane", "inert launch", refusingAfterPaste());
+      expect(withdrawn(f)).toBe(true);
+    });
+
+    it.each([
+      ["the pane's input is not exactly it any more", undefined, (typed: string) => `$ ${typed} and more\n`, "no longer exactly"],
+      ["the pane can't be read", undefined, () => "", "no longer exactly"],
+      ["the clearing key is refused", "'C-c'", (typed: string) => `$ ${typed}\n`, "transport refused"],
+    ])("sends no further key and reports that the invocation remains when %s", async (_name, fail, screen, why) => {
+      const f = fixture(fail, undefined, screen);
+      const result = await f.adapter.sendShellCommand("pane", "inert launch", refusingAfterPaste());
+      expect(result).toMatchObject({ ok: false, message: expect.stringContaining("selection changed") });
+      expect(result).toMatchObject({ ok: false, message: expect.stringContaining(why) });
+      expect(result).toMatchObject({ ok: false, message: expect.stringContaining("remains in the pane's input") });
+      expect(withdrawn(f)).toBe(fail === "'C-c'");
+      expect(entered(f)).toBe(false);
+      expect(f.files.size).toBe(0);
+    });
   });
 
   it("refuses an oversized bootstrap path before writing or sending", async () => {

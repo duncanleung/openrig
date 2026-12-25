@@ -7,7 +7,7 @@ who wants the detail. The short version for people is [Getting started](quicksta
 
 The `rigs` skill is the procedure: follow it in order. This page is what it looks things up in.
 
-- **Done** means the person is talking to the operator in a visible OpenRig view. A healthy daemon, a started kernel
+- **Done** means the person is talking to the Operator, OpenRig's own agent, in a visible OpenRig view. A healthy daemon, a started kernel
   or an opened window isn't done on its own. If they'd rather talk later, the handoff is still pending: say so, and
   leave them the exact command.
 - **Read readiness; don't assume it:**
@@ -35,9 +35,18 @@ The `rigs` skill is the procedure: follow it in order. This page is what it look
 - **Don't:**
   - relaunch a team to reopen its view;
   - start another seat to clear a prompt;
-  - build the person's project yourself. Give the goal to the operator.
+  - build the person's project yourself. Give the goal to the Operator.
 
 ## Before you start
+
+Setup and launch are separate: declining `rig setup` avoids its `~/.tmux.conf` change, but starting Codex seats can
+still write workspace trust and selected MCP/config fragments. `runtime.codex.hooks_enabled=false` controls hooks;
+it isn't a no-global-config option. Setup has no project-only mode. Trusted project `.codex/config.toml` settings
+don't redirect OpenRig's home-config writes. A separate selected `CODEX_HOME` keeps Codex config, login and sessions
+together in that home; it needs its own working sign-in and doesn't relocate `~/.tmux.conf`. A new home, such as one
+made inside a project to avoid these writes, has no login, so a team can't start on it until it's signed in. To keep
+your existing login, keep your home (`~/.codex`, or `~/.claude` for Claude Code) and accept these few writes there.
+Don't copy credentials into a project to get around them.
 
 > **What OpenRig changes on your machine**
 > - **Install:** `@openrig/cli` goes in globally with npm.
@@ -46,9 +55,18 @@ The `rigs` skill is the procedure: follow it in order. This page is what it look
 >   Claude Code and Codex and may install a missing one; `rig setup --providers claude` (or `codex`) limits it to
 >   yours.
 > - **Starting OpenRig, for the coding agent you use** (paths are the usual defaults):
->   - Codex: hooks and trust in `~/.codex/config.toml`.
->   - Claude Code: workspace trust in `~/.claude.json`, and activity hooks in the project's
->     `.claude/settings.local.json`, plus a status line unless you already have your own.
+>   - Codex: hooks, workspace trust and team-selected config fragments (including MCP) in the selected
+>     `CODEX_HOME/config.toml`, default `~/.codex/config.toml`. These affect other Codex sessions using that home.
+>     OpenRig's activity hooks go in `hooks.json` beside it instead when that file exists, unless your own hooks are
+>     only in `config.toml`; when that changes they move, keeping any you turned off and their trust.
+>     Activity hooks use a daemon-owned relay copy under `OPENRIG_HOME/runtime/assets/`. Existing hooks migrate
+>     once to that stable path; moving the same OpenRig version to another Node installation then leaves hook
+>     commands and trust records unchanged. The daemon refreshes the copy from its own shipped relay at startup.
+>   - Claude Code: workspace trust in `~/.claude.json`, plus activity hooks and context collection in each managed
+>     launch's own settings, not your project's files; your own status line takes precedence. A Claude session that's
+>     already running and joins a team inside tmux (with `rig attach --self`, for example) gets OpenRig's status line
+>     in the project's `.claude/settings.local.json` instead, unless that file already sets your own. `rig down` takes
+>     OpenRig's entries back out of that file once no Claude seat uses that directory.
 >   - Discovery skills go in `~/.claude/skills` and `~/.agents/skills`.
 >   - Each seat's `CLAUDE.md` or `AGENTS.md` gets OpenRig's managed blocks (culture, identity, onboarding). One more
 >     line, pointing an agent at its seat skills, is added only on a yes: saved at setup, or set where the daemon runs
@@ -64,12 +82,41 @@ The `rigs` skill is the procedure: follow it in order. This page is what it look
 >
 > [Everything OpenRig writes, and why →](https://github.com/mvschwarz/openrig#what-openrig-changes-on-your-machine)
 
-You need Node.js 22 or 24 and tmux, on macOS or Linux, and one working Claude
-Code or Codex account: one is enough, since the kernel operator adapts the
+You need Node.js 22 (22.14.0 or newer) or 24 and tmux, on macOS or Linux, and one working Claude
+Code or Codex account: one is enough, since the kernel Operator adapts the
 shipped `starter` team to whichever you have. On Linux, the distribution's own
 Node.js can be older (Ubuntu 24.04's is 18); install a supported version with
-[nvm](https://github.com/nvm-sh/nvm) (`nvm install 22`) or NodeSource. On a Mac
-with Apple silicon, use Node.js 22 (see the [compatibility
+[nvm](https://github.com/nvm-sh/nvm) (`nvm install 22`) or NodeSource. Studio, the
+web page OpenRig serves, needs Python 3 (the `python3` command) for signing agents in
+from its Sign-ins, and `ttyd` for its Terminal app's Shell tab ([what Studio needs](studio-local-install.md#what-studio-needs)).
+
+For a tarball or manual Node install on Linux, put its bin directory on PATH in
+`~/.profile`, for example `export PATH="/path/to/node/bin:$PATH"`, rather than only
+in an interactive `~/.bashrc`. Bash reads the first of `~/.bash_profile`,
+`~/.bash_login` and `~/.profile`; if one of the first two exists, source `~/.profile`
+there. Other shells use their own login file (for example, zsh's `~/.zprofile`).
+Check `env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin bash -lc 'command -v node rig'`: both
+paths must appear in the output. It starts from the PATH an app starts with on Linux, so only your login file can add
+to it; a login shell started from this terminal would also find what this terminal's PATH already has. Use Codex's tool
+shell for this check if it differs from Bash. For `rig`, `rig doctor`'s `rig_login_shell` row below is the same check.
+`rig doctor`, and the end of `rig setup`, check `rig` in your own login shell (the `rig_login_shell` row): that's where
+an app started outside a terminal, such as Claude Desktop's Code tab, looks it up. When none of `OPENRIG_RIG_BIN`, the
+app's PATH, the project's own install and a login shell finds it, the openrig plugin runs the `rig` OpenRig's daemon
+recorded in OpenRig's home (the one the app uses) when it last started, so starting the daemon
+with the `rig` you installed (`rig daemon start`, after `rig daemon stop` if one is already running) is enough. The app
+reads that home from the environment it starts with (`OPENRIG_HOME`, else `~/.openrig`): if your terminal sets
+`OPENRIG_HOME` and the app doesn't, set the same `OPENRIG_HOME` in the environment the app starts with, so the app and
+the daemon use one home. An install from before this record doesn't write it however often its daemon restarts: update
+that same install where it is, then stop and start its daemon, or use `OPENRIG_RIG_BIN`. For an npm global install (its
+`rig` in a `bin` folder whose parent holds `lib/node_modules/@openrig/cli`), run
+`npm install -g --prefix <that parent folder> @openrig/cli`, so the update replaces that copy instead of adding one
+(`npm prefix -g` prints where npm installs now, which needn't be that folder). For an install in a project's
+`node_modules`, update that project's dependency with its own package manager; for any other install, use its own way
+of updating. A warning there gives the daemon step, the line for your
+shell and the `OPENRIG_RIG_BIN` alternative. Then reconnect the plugin's server where the app has `/mcp` (openrig,
+Reconnect): Claude Code doesn't retry a plugin server that failed to start for about 15 minutes, even after a restart.
+
+On a Mac with Apple silicon, use Node.js 22 (see the [compatibility
 history](../releases/v0.5.15.md#known-compatibility-limitation)). On a Mac where
 you aren't an administrator, or where Homebrew belongs to another account (its
 `brew install` is refused), install Node.js in your own home folder with
@@ -92,16 +139,25 @@ On Linux, if Codex cannot run commands and reports `bwrap: loopback: Failed RTM_
 ask the machine owner to follow [OpenAI's sandbox prerequisites](https://developers.openai.com/codex/concepts/sandboxing#prerequisites),
 including its `bwrap` AppArmor profile guidance; changes to AppArmor are the owner's choice.
 
-**Choose permissions before starting the team.** Ordinary OpenRig launches use
-Codex's `-s workspace-write`, with approval policy from your native configuration,
-or Claude Code's `acceptEdits`, which still leaves commands subject to native
-rules and prompts. A team seat with no permission policy, per-seat choice or
-(for Codex) named profile also gets a per-launch
-[team default](rig-spec.md#team-launch-defaults): Claude runs ordinary `rig`
-commands, project reads and common tests without prompting, while lifecycle
-commands such as `rig up` and `rig down` still ask; Codex also gets the OpenRig
-workspace root and its pod's state directory as writable directories. The
-kernel's own seats get a wider operational default. Codex's
+**New Claude teams start in native Auto.** With no explicit policy, native rules
+or saved seat choice, OpenRig records Auto for each new Claude seat, including
+starter and factory, and passes `--permission-mode auto`. Auto lets Claude decide
+which actions can proceed; it is not bypass and can still prompt. You do not
+have to choose a mode before starting. To choose Manual, ask the Operator or use
+`rig seat set-permissions <seat> --mode manual --reason "Prefer Manual" --operator <your-name>`
+for its next managed launch. `--operator` records who made the choice when you
+run the command outside a managed seat. See [team launch defaults](rig-spec.md#team-launch-defaults)
+to select Manual before a team's first launch. Existing teams and explicit
+Manual/custom choices keep their settings. Auto uses the [managed launch
+environment](rig-spec.md#launch-environment), so declare any extra shell variables
+in the rig's `env:`. If Auto support or its launch context is unavailable, OpenRig
+reports why and launches with the earlier defaults; it keeps the saved choice.
+
+Codex keeps `-s workspace-write` with its native approval configuration. A
+Codex seat without a policy, per-seat choice or named profile also gets the
+OpenRig workspace root and its pod's state directory as writable directories.
+Older Claude teams retain their allowance-based default; declared policies
+keep their existing meaning. Kernel defaults are unchanged. Codex's
 sandbox normally blocks network access, including the local OpenRig daemon, so
 before that plain launch OpenRig asks Codex for its own configuration and adds
 network access inside the sandbox only when Codex answers that no configuration
@@ -109,7 +165,9 @@ layer sets `sandbox_workspace_write.network_access` and no managed requirement
 could restrict it; if Codex can't be asked or doesn't answer in time, the launch
 is left unchanged. To keep it off, set `network_access = false` under
 `[sandbox_workspace_write]` in your Codex configuration. If Codex does not answer
-within a few seconds, the seat starts without it. A command allowance does not
+within a few seconds, the seat starts without it. The workspace-write sandbox limits the seat's direct file edits;
+with network access on, it isn't isolation from the trusted OpenRig service or the agents the seat works with.
+A command allowance does not
 change general sandbox/network settings. The starter's `profile: default` selects OpenRig resources, not a native
 permission profile.
 Agent-guided setup [recommends keeping the team default](#have-your-agent-configure-permissions)
@@ -132,8 +190,7 @@ before-install view explain that access before you choose it.
 
 WSL2 is the Windows route OpenRig supports. OpenRig's automated tests don't run on
 it yet; this is one user's working setup.
-[dajiaohuang](https://github.com/dajiaohuang)
-[ran OpenRig 0.6.6 under WSL2](https://github.com/mvschwarz/openrig/issues/88#issuecomment-6043925546)
+Wu Shuwen ran OpenRig 0.6.6 under WSL2
 on Ubuntu 24.04, with Node.js 24.14.1, tmux 3.4, Codex CLI 0.161.0 and Pi
 (`@earendil-works/pi-coding-agent`) 1.0.4, headless, as the distribution's root
 user.
@@ -156,44 +213,63 @@ user.
     goes in the seat's agent directory;
   - the current `@earendil-works/pi-coding-agent` package in its own npm prefix,
     not the deprecated `@mariozechner` one.
-- **Not tested:** the kernel and operator, herdr, reboot, suspend and resume,
+- **Not tested:** the kernel and the Operator, herdr, reboot, suspend and resume,
   cross-host operation and long-running work.
 
 ## Install and sign in
 
 **Agents:** if you're setting OpenRig up for someone, load the `rigs` skill and follow it. It carries the install, the
-OpenRig view and the handoff to the operator as one procedure. From 0.6.7, OpenRig installs it as `rigs` in
-`~/.claude/skills` and `~/.agents/skills` when the daemon starts. To add it manually, use the release tag matching
-your installed `rig --version`: replace `<release-tag>` below with that tag, including its `v` prefix.
-`rig --version` prints the version and a commit, for example `0.6.11 (379f0a0d)`; the tag is `v0.6.11`.
-The skill is in the repository from v0.6.6; on an older install, use the v0.6.6 tag or upgrade first.
-Choose the command for the agent doing the setup:
+OpenRig view and the handoff to the Operator as one procedure. From 0.6.7, OpenRig installs it as `rigs` in
+`~/.claude/skills` and `~/.agents/skills` when the daemon starts. For a new install, add it with the command for the
+agent doing the setup. These use this release's tag:
 
 ```sh
 # Claude Code
-npx skills add "https://github.com/mvschwarz/openrig/tree/<release-tag>/skills/rigs" --skill rigs --agent claude-code
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.8.0/skills/rigs" --skill rigs --agent claude-code
 
 # Codex
-npx skills add "https://github.com/mvschwarz/openrig/tree/<release-tag>/skills/rigs" --skill rigs --agent codex
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.8.0/skills/rigs" --skill rigs --agent codex
+# OMP (Oh My Pi): the pi target installs to .agents/skills, which OMP reads
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.8.0/skills/rigs" --skill rigs --agent pi
 ```
 
-These are the pinned, per-agent forms used on the [rigs pages](https://openrig.dev/rigs).
+**OMP:** this pin installs the shared skill only. The `v0.8.0` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
+but complete setup from OMP has not been verified. OMP isn't a kernel provider; Claude Code or Codex must still be
+signed in. To invoke the skill in OMP, type `/skill:rigs`; if OMP was already open when you installed it, type
+`/reload-plugins` first.
+
+If OpenRig is already installed, use the release tag matching your installed `rig --version` instead: replace the tag
+after `tree/` with it, including its `v` prefix. `rig --version` prints the version and a commit, for example
+`0.6.11 (379f0a0d)`; the tag is `v0.6.11`. The skill is in the repository from v0.6.6; on an older install, use the
+v0.6.6 tag or upgrade first.
+
+A Claude Code session that was already running doesn't see a skills folder created after it started: neither the
+project's `.claude/skills` that this command adds nor the `~/.claude/skills` the daemon fills on its first start. In
+that session, type `/reload-skills` (Claude Code 2.1.152 or later), or start a new one, before `/rigs`.
+
+**Agents: if you ran that command yourself, in the session that's running now,** your skill tool may not list the
+skill yet, and `/reload-skills` is the person's to type. Read the `SKILL.md` the command just wrote (it prints the
+folder, such as `~/project/.claude/skills/rigs`) with your file-read tool now, and follow it from there. It carries the
+install, the OpenRig view and the handoff to the Operator, so adding it isn't the last setup step: it's the first.
+
+The Claude Code and Codex lines are the pinned, per-agent forms used on the [rigs pages](https://openrig.dev/rigs).
 You can also read [`skills/rigs/SKILL.md`](../../skills/rigs/SKILL.md) directly.
 
-**One command, for the full setup.** It needs Node.js 22 or 24 with npm already installed. The preview prints what the
-script will do and changes nothing:
+**One command, for the full setup.** It needs Node.js 22 (22.14.0 or newer) or 24 with npm already installed. The
+preview prints what the script will do and changes nothing:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.0/scripts/install.sh | sh -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.0/scripts/install.sh | sh -s -- --dry-run
 ```
 
 The same command without `--dry-run`,
-`curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.0/scripts/install.sh | sh`, installs the
-latest published `@openrig/cli` with `npm install -g`,
-runs the Node.js and SQLite check, then `rig setup --dry-run` and `rig setup`. `rig setup` checks both Claude Code and
+`curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.0/scripts/install.sh | sh`, installs the
+latest published `@openrig/cli` with `npm install -g`, runs the Node.js and SQLite check if the installed checker is
+present (otherwise it reports the check skipped), then runs `rig setup --dry-run` and `rig setup`. `rig setup` checks both Claude Code and
 Codex and may install a missing one, as described below. A failed step prints
-`FAILED [n/4] <command or check> (exit <code>)`. Where a provider isn't signed in yet, step 4 ends that way and
-`rig setup` lists each sign-in under "Some steps need attention". If the only remaining failures are provider
+`FAILED [n/4] <command or check> (exit <code>)` for steps 1–3. If step 4 is not ready, it reports
+`INSTALLED, SETUP NOT COMPLETE` and points to the details from `rig setup` above. Follow that output and any Fix, then rerun
+`rig setup`; the CLI does not need reinstalling. If the only remaining failures are provider
 sign-ins, the install steps finished: sign in to each selected provider as below, then continue at
 [Start the kernel](#start-the-kernel-and-check-its-state). To install only what the selected providers need, go step
 by step instead:
@@ -230,10 +306,16 @@ Setup also prints the one line OpenRig can add to each seat's `CLAUDE.md` or
 `AGENTS.md`, plus OpenRig's markers around it so it can be removed cleanly: the
 exact text it writes, which files it goes in, and what a no gives up. Show the person,
 ask, and save their answer with `rig setup --router-line yes` or
-`rig setup --router-line no`. No answer isn't a yes: with nothing saved and
+`rig setup --router-line no`. On its own, that saves only the answer and says so; no
+other setup step runs again. No answer isn't a yes: with nothing saved and
 nothing set in the environment, the line isn't added. The answer covers only
 that line, and so does what setup says a no gives up; setup's "OpenRig may
 modify" list names the other writes.
+
+When Tailscale is active on the machine and no daemon address is set, setup also
+says that the daemon's default bind adds this machine's Tailscale address, so your
+other OpenRig machines can reach it, and how to keep it on this
+machine only: `rig config set daemon.host 127.0.0.1`. The default itself doesn't change.
 
 The block keeps `terminal.history_limit` rows of scrollback per pane (default
 10000). To keep more, run `rig config set terminal.history_limit 50000`, then
@@ -252,9 +334,23 @@ opt in with
 `rig config set terminal.inherit_tmux_environment true`. Setup points out this option
 when it detects custom tmux configuration; it never enables it automatically. The setting
 applies to future launches and successors, not running agents or your personal tmux server.
+
+Managed Codex seats run tool commands in a non-login shell: OpenRig passes Codex
+`-c allow_login_shell=false`. Tool commands inherit the environment their pane's shell set up,
+OpenRig's command folder included, so plain `rig` works however OpenRig was installed.
+Inherited setup isn't re-run for each command. Setup that lives only in login or rc files, such as
+lines in `~/.bashrc` that your login file doesn't source, or a tmux `default-command` that doesn't
+start a login shell, may be missing from tool commands, and so may shell functions and aliases.
+To defer to Codex's own setting instead, run `rig config set launch.codex_login_shell true`. That
+omits OpenRig's override rather than forcing login shells, and a login file that sets `PATH`
+outright can then hide `rig`. It applies at each seat's next launch; a restart in place keeps
+the running choice.
 If the scoped environment cannot be prepared, launch keeps its previous environment and
 reports a warning in fresh launch results and the daemon log. For handovers, check
 that log for this warning. This is not a promise that shell startup cannot add or override values.
+On Linux, a seat also gets the daemon's `XDG_RUNTIME_DIR`, so tools whose sockets live there work in seats,
+with `DBUS_SESSION_BUS_ADDRESS=disabled:` so its D-Bus clients don't find your session bus on their own. A seat's
+own `env:` value for either name wins. See "The runtime directory, on Linux" in the rig spec reference.
 
 
 ## Start the kernel and check its state
@@ -268,17 +364,29 @@ rig status
 rig ps --nodes --rig kernel
 ```
 
-Starting the kernel, including its operator and advisor, is part of installing
+Starting the kernel, including the Operator and your Advisor (the agent that helps you think through what you want), is part of installing
 OpenRig. Keep it for a normal install: it helps you choose and start your project
 team. `rig daemon start --no-kernel` is for automation or an explicit request to
-omit the kernel; it leaves you without that operator.
+omit the kernel; it leaves you without the Operator.
 
 On a fresh instance, explicit daemon startup chooses the kernel variant from
-successful native auth probes: Claude alone, Codex alone, or both. It starts the
-kernel in the background without a project starter. An absent unused provider is
-fine; if both accounts are authenticated, the kernel uses both even when your
-later project uses just one. A request to use only one provider for everything
-is a separate choice.
+the providers selected by `rig setup --providers` that pass native auth probes:
+Claude alone, Codex alone, or both. If no choice was recorded, it considers every
+signed-in provider. `OPENRIG_PROVIDER_SELECTED` in the daemon's environment
+overrides the saved choice. It starts the kernel in the background without a
+project starter. An absent unused provider is fine. The kernel choice and a
+later project's provider choice are separate.
+
+`/api/kernel/status` retains the chosen template (`rig.yaml`,
+`rig-claude-only.yaml` or `rig-codex-only.yaml`) across daemon restarts and
+recovery, including starts with `--no-kernel`. It reads the rig's latest rig-spec
+bootstrap record, including a partial launch, so an older kernel's recorded
+selection is also available. This is the original selection; the rig's live spec
+describes its current configuration. The saved source must match a template under
+the current installation’s built-in specs directory. A custom project path with
+the same directory suffix, an old source path that can no longer be verified
+(for example, after a Node version change moves the global install), or a kernel
+without bootstrap history reports an unknown variant.
 
 **Started is not ready.** Read the `Kernel:` boot state in `rig status` and the
 individual seat state in `rig ps --nodes --rig kernel`. The view may open while
@@ -299,14 +407,40 @@ startup reconcile leaves when every kernel terminal is gone, for example after a
 reboot. It does not detect a reboot as such. It uses the same restore as
 `rig up kernel --existing`, and `rig status` reports it as `Kernel: booting`
 until the seats are ready. A kernel stopped with `rig down kernel`, including
-one whose seats were already detached, stays down on later starts. So do a kernel
-with only some seats stopped and seats you unclaimed. Start one again with
-`rig up kernel --existing`.
+one whose seats were already detached, stays down on later starts; start it again
+with `rig up kernel --existing`. A seat you stopped or unclaimed also stays down.
+Other rigs aren't restored at daemon start; only their seats that declare
+`keep_alive` and are gone come back, one seat at a time, once the daemon runs
+([Keep a seat running](rig-spec.md#keep-a-seat-running-keep_alive)).
+While the kernel's other seats are running, `rig up kernel --existing` refuses
+(it restores only a kernel with no live session), so start one stopped seat with
+`rig launch kernel <logical id>` (`--plan` first). It restores that seat from the
+kernel snapshot that restore ranks first: the newest usable automatic one (taken
+before `rig down`, on the periodic schedule, at a runtime switch, at a fresh launch
+or at a handover), even when a manual one is newer, and otherwise the newest usable
+one. `--plan` names the snapshot it picked and any newer usable one, but not the
+conversation the launch will resume. Under the default restore policy, which the
+kernel's seats keep, it resumes the seat's saved conversation, or the seat's current
+conversation when that snapshot predates it: the result names the one it followed
+(`followedCurrentSession`) and warns that the snapshot is older. A seat whose current
+conversation has no recorded id, or that it can't resume, is reported as waiting for
+a decision, not as started. `--snapshot-id <id>` picks a snapshot yourself, and the
+launch then resumes that snapshot's conversation, not a newer current one.
+After `/clear` in a Claude Code seat in a pod, if the seat stops before an automatic
+snapshot saves its new conversation, a plain launch can resume the older conversation
+without warning. A newer manual snapshot made with `rig snapshot` does not override an
+older automatic one on a plain launch: to use a manual snapshot that recorded the new
+conversation, name it with `--snapshot-id <id>`.
+`rig seat launch <seat> --fresh --reason "…"` instead starts a new conversation
+with no continuity source: use it only when you want a fresh occupant, since the
+seat's earlier conversation isn't carried.
 When the tmux server is gone, an explicit `rig down` of any rig can start an
-empty server and probe again. It records the stop and clears eligible bindings
+empty server and probe again. It records the stop request on each selected seat
+before it stops anything, and confirms the stop and clears eligible bindings
 only after confirming the sessions are absent. This can leave an empty tmux
 server running; it never launches an agent or provider session. Unreadable or
-permission results and changed occupants leave the stop bookkeeping unchanged.
+permission results and changed occupants leave the stop unconfirmed; the
+request recorded on the session `rig down` selected stays.
 
 While that automatic restore runs, `rig start` continues to your other rigs and
 says the kernel is still restoring (`kernelRestore.state: "restoring"` with
@@ -320,6 +454,51 @@ the saved non-interruptive choice, made during the restore, or after it restored
 every seat while those seats still run the sessions it started, reports that
 restore's outcome instead of starting another. Explicitly repeating the saved
 `--non-interruptive` or `--no-non-interruptive` choice also joins that restore.
+
+`rig start --last` restores a rig unless every seat it launched was stopped on
+purpose with `rig down` or `rig seat stop`. A rig whose stop was never recorded
+counts as last running: one taken down with `rig down` before OpenRig 0.6.12, or
+one whose seats exited or were lost without `rig down`. So does a rig with no snapshot
+whose saved state can be restored. To keep such a rig down, run `rig down <rig>`
+once, by rig id when names are shared; it records the stop, and `--last` then
+leaves the rig down. `--last` never selects the kernel. Under `--no-kernel`
+(`OPENRIG_NO_KERNEL=1`) the daemon skips the kernel's automatic restore too;
+bring it back with `rig up kernel --existing`.
+
+A rig the daemon has nothing to restore from is left out and named with the
+daemon's reason and, when it sends them, the blockers that kept its saved state
+from standing in. With `--json` these rigs are listed under `leftOut`, each with
+its `code`, `message` and `blockers`; `neverLaunched` marks a rig none of whose
+seats has ever run. A preview that failed outright stays under `previewErrors`.
+Left-out rigs don't change the exit code.
+
+Under the default restore policy (`resume_if_possible`), a seat with neither
+saved startup context nor a resume token doesn't hold back the rest of its rig
+when OpenRig can still tell which session is that seat's current one. The other
+seats resume their own conversations, and that seat isn't started: it reads
+`awaiting-decision`, and the run exits 1 as for any seat awaiting a decision.
+Without saved startup context it can't be started fresh, so no fresh start is
+offered; restore its original session by hand. For a Claude Code, Codex, Pi or
+OMP seat whose session is the newest one under its name, the reason also names
+the command that records that session's resume token: pipe the token to
+`rig seat set-resume-token <session> --token-stdin --reason "<why>"`. A seat
+whose current session has no resume token waits the same way even with saved
+startup context. A seat set to start fresh still leaves the rig out, as does a rig
+where every seat lacks both, or where which session is current is unclear.
+
+Restore requests run one at a time by default. To keep up to two requests
+outstanding, for example, use `rig start --last --concurrency 2`. A request that
+times out can keep running in the daemon, so more than two restores can still be
+running; check `rig ps` before retrying. Each rig reports its own result, and
+interactive fresh-start decisions remain serialized.
+
+To deliberately start individual seats with fresh conversations during a multi-rig
+restore, name each logical ID and rig: `rig start --last --fresh '<logical-id>@<rig-name>'`.
+Every named seat must belong to one selected rig. Use its rig ID when names are
+ambiguous. Unknown or ambiguous seats stop the selected-rig restore before it starts.
+An externally attached seat is left attached and reported as not fresh. With
+`--last`, a seat in a running or deliberately stopped rig is reported as skipped;
+other selected rigs still restore. Other seats use their normal restore behavior.
 
 An explicit `rig up kernel --existing --fresh <seat...>` waits for startup's
 restore to finish, then replaces only the named seats that still hold the exact
@@ -340,10 +519,10 @@ when it starts the daemon.
 ## Open the kernel conversations
 
 This is the **OpenRig view**, in a new terminal window or tab.
-Below 120 measured columns, the operator fills the first page; from 120, the dashboard and operator share it equally.
-The advisor always has a separate tab or tmux window.
+Below 120 measured columns, the Operator fills the first page; from 120, the dashboard and the Operator share it equally.
+Your Advisor always has a separate tab or tmux window.
 **Agents:** the `rigs` skill says when to open it, what to check, what to do when it can't open, and how to hand the
-person's goal to the operator; [Install and sign in](#install-and-sign-in) says how to load it.
+person's goal to the Operator; [Install and sign in](#install-and-sign-in) says how to load it.
 
 `rig setup` installs Herdr by default on macOS and Linux. If the person declines
 Herdr, use `rig setup --no-herdr`; the OpenRig view can use plain tmux. Setup
@@ -376,7 +555,7 @@ on macOS's one-time control prompt is fine: it lets OpenRig open the requested
 OpenRig view. A denied or uncertain action is reported once, not replayed in
 another app. If macOS remembers a denial, enable the calling app in System Settings
 → Privacy & Security → Automation, or use the printed command in a terminal yourself.
-Unknown width keeps the operator-only layout.
+Unknown width keeps the Operator-only layout.
 
 When the agent already runs inside Herdr, the command focuses a space with the
 same view and plan, or creates one if none matches, preserving its config and existing spaces. The
@@ -384,13 +563,14 @@ caller's Herdr endpoint must match the daemon's endpoint; a mismatch is reported
 without opening a window or putting the view in another session.
 
 The shared TUI (`rig tui --shared`) runs in the daemon's tmux server, so its own environment never
-carries the Herdr you are looking at; the markers are on the tmux client attached to it. When you
+carries the Herdr or Rex you are looking at; the markers are on the tmux client attached to it. When you
 open a terminal view from it on Linux, the TUI passes the markers of the client that was active last
-(normally the one that pressed the key) to the command, which then opens the view in that Herdr. The
+(normally the one that pressed the key) to the command, which then opens the view in that Herdr, or as
+a new session on that Rex server. The
 chosen client may belong to a different viewer: tmux only counts keys a client types, so a key sent
 by an agent (`send-keys`) or by a control-mode client doesn't count as any client's activity, and the
-view opens in the Herdr of the interactive client that typed last, however long ago. With no client
-attached, more than one client active in the same second, or a client that isn't in Herdr or can't be
+view opens in the Herdr or Rex of the interactive client that typed last, however long ago. With no client
+attached, more than one client active in the same second, or a client that is in neither or can't be
 read, nothing is passed and the result is what it was before. Other platforms, and every other way of
 running `rig terminal open`, keep the previous result too.
 
@@ -399,6 +579,12 @@ On Linux, a local graphical display and a supported hosting terminal are require
 what actually appeared. SSH, headless, CI and unsupported Linux hosts get a
 no-window result with the reason, a command for the person to run, and any
 follow-up the agent needs to perform.
+
+On native Windows, `--window` without `--provider herdr` asks Windows Terminal (`wt.exe`) for one
+new window: a tab per page and a pane per local seat, each running the same psmux attach as
+`rig attach` (read-only seats with `-r`). It reports a window request, as on Linux; verify what
+appeared. Seats on other hosts are listed as degraded rather than attached. `rig terminal open --all`
+without `--provider herdr` requests one such window per non-empty local rig.
 
 OpenRig's Herdr launch and its printed manual command keep your personal Herdr
 config when present. If it is absent, OpenRig creates private sidebar defaults;
@@ -431,9 +617,9 @@ and collapsed below that width. Unknown widths use the collapsed default.
 
 For Claude-only, Codex-only and mixed kernels, the default `saved:kernel` layout
 uses the viewing terminal's measured width. Below 120 columns (or when width is
-unknown), **the operator** fills the first page, followed by dashboard and advisor
-pages. From 120 columns, dashboard and operator share the first page equally, with
-the advisor on a separate page. Select a Herdr tab to switch; in plain tmux, press
+unknown), **the Operator** fills the first page, followed by dashboard and Advisor
+pages. From 120 columns, dashboard and the Operator share the first page equally, with
+your Advisor on a separate page. Select a Herdr tab to switch; in plain tmux, press
 **Ctrl-b, then w** and choose a `view-*` window; `view-1` is the OpenRig view's first page.
 Missing roles are reported rather than filled with another conversation. The queue worker remains
 reachable through the dashboard. The composition uses the installed kernel's current
@@ -441,7 +627,7 @@ bindings; no YAML edit, seat launch or daemon restart is needed. A custom saved
 view named `kernel` still takes precedence.
 
 Inspect `opened`, `absent`, `degraded`, `window` and any notes. Confirm the new
-surface visibly shows the operator, with the dashboard and advisor reachable,
+surface visibly shows the Operator, with the dashboard and your Advisor reachable,
 and that the original terminal remains intact. The person sees Herdr only in a terminal they can see.
 Creating its workspace or switching the shared TUI to `:terminals` does not open
 that terminal. A created window or successful CLI response alone is not visual
@@ -461,14 +647,14 @@ different points in the same journey:
 | What you see | Why and what to do next |
 | --- | --- |
 | Codex offers to switch to a cheaper model near a rate limit | This is Codex's own menu. Ask the person to choose in the seat's terminal; do not silently change the team's configured model. OpenRig disables Codex's startup update check for managed launches, but does not answer this model-choice menu. |
-| A missing Node.js, npm or tmux; an install download or command fails | The named prerequisite or install step did not finish. Read its error and the [platform and provider instructions](#install-and-sign-in), resolve that step, then recheck it. `FAILED [4/4]` with only selected-provider sign-ins outstanding means the package installed but those logins still need the person. |
+| A missing Node.js, npm or tmux; an install download or command fails | The named prerequisite or install step did not finish. Read its error and the [platform and provider instructions](#install-and-sign-in), resolve that step, then recheck it. `INSTALLED, SETUP NOT COMPLETE` means the CLI is installed but setup needs attention; follow its output and any Fix, then rerun `rig setup`. |
 | The installing harness refuses a tool call or asks for permission | Its native rules, sandbox or automatic permission decision apply before OpenRig can run. Claude Code's [auto mode can deny calls](https://code.claude.com/docs/en/auto-mode-config) as well as approve them. Show the specific refusal and ask the person to review it in the harness permission controls or run that named step themselves. Keep their chosen restrictions; a refused call does not prove the OpenRig command failed. |
 | Herdr or Ghostty installation is unavailable or declined | Herdr is optional for the view: `--window` uses plain tmux when Herdr is absent, and its install failure is a warning. On macOS, Terminal.app is the fallback when supported Ghostty is absent. An explicitly requested Ghostty install can fail setup; resolve that install or decline it with `--no-ghostty`, preserving earlier choices. Address separate required-tool or login failures. Existing cmux remains supported. |
 | macOS asks for Automation access, or the window action is denied | The command asks the desktop terminal app to open a new surface. Let the person answer the system prompt. Read the error and inspect any new window before retrying an uncertain action; do not silently switch apps and open a duplicate. |
-| No local display, or the configured daemon is remote | `--window` needs the daemon's desktop. An SSH shell or remote daemon address alone does not give the agent that desktop. Explain the limit and use the [manual](#talk-to-the-operator-in-any-terminal) or [SSH handoff](#headless-or-ssh-handoff) with the actual operator binding. |
+| No local display, or the configured daemon is remote | `--window` needs the daemon's desktop. An SSH shell or remote daemon address alone does not give the agent that desktop. Explain the limit and use the [manual](#talk-to-the-operator-in-any-terminal) or [SSH handoff](#headless-or-ssh-handoff) with the actual Operator binding. |
 | Herdr shows its introduction or agent-integration panel | These are Herdr's first-run panels. Follow the displayed controls: Return continues the intro and Esc closes the integration panel. Opening this view does not require installing Herdr's agent integrations or changing your Claude/Codex settings. |
 | A saved layout is cramped in an 80×24 window | The default kernel view gives each role a full-width page. A custom saved `kernel` view still controls its own layout; adjust that saved view if needed. Changing or restarting the team is unnecessary. |
-| The command returned, but visibility is unconfirmed | With authorized desktop tools, inspect the new window and a screenshot of its contents. A window listing alone proves only that a window exists. If the agent has only shell access, report what the command confirmed and ask the person to confirm the visible operator and that the dashboard and advisor tabs or windows are available. Do not report visual success without seeing it. |
+| The command returned, but visibility is unconfirmed | With authorized desktop tools, inspect the new window and a screenshot of its contents. A window listing alone proves only that a window exists. If the agent has only shell access, report what the command confirmed and ask the person to confirm the visible Operator and that the dashboard and Advisor tabs or windows are available. Do not report visual success without seeing it. |
 | In a Claude Code seat's terminal, Shift+Enter submits instead of adding a newline | Whether Shift+Enter reaches Claude Code as its own key depends on the terminal and on tmux's extended-key support and settings ([`extended-keys`](https://man.openbsd.org/tmux.1#extended-keys), [`terminal-features`](https://man.openbsd.org/tmux.1#terminal-features__)). To add a newline anyway, press Ctrl+J, or type `\` and then press Enter. Claude Code's [tmux configuration guide](https://code.claude.com/docs/en/terminal-config#configure-tmux) covers the setup. |
 
 After a failure, inspect any newly opened surface before retrying. A tmux failure
@@ -488,16 +674,21 @@ rig terminal open saved:kernel --provider herdr --json
 rig terminal open saved:kernel --provider cmux --json
 ```
 
-Use `rig terminal status --json` to inspect provider availability and liveness.
+Use `rig terminal status --json` to inspect provider availability, liveness and the
+daemon's effective tmux server. To keep managed seats out of your personal tmux
+session list, opt into [an isolated server](tmux-servers.md) with
+`rig config set terminal.tmux_server isolated`; existing live seats defer the
+switch until they are stopped and the daemon restarts.
+
 To keep rigs in separate Herdr sessions, select one explicitly:
 `rig terminal open future-prod-rig --provider herdr --session future-prod`.
 `--session default` selects Herdr's default session; omitting the option keeps
 the daemon's configured endpoint. See [named terminal sessions](terminal-sessions.md)
 for desktop windows, previews and session-specific status.
 For the first desktop handoff, use `--window`. Only if the window cannot open,
-`rig tui --shared` is the dashboard-only fallback, not the operator's conversation.
+`rig tui --shared` is the dashboard-only fallback, not the Operator's conversation.
 
-### Talk to the operator in any terminal
+### Talk to the Operator in any terminal
 
 For an explicitly requested manual attachment, inspect the current bindings:
 
@@ -520,7 +711,7 @@ is separate from the first-install desktop action above.
 ### Plain terminal: a new viewing session
 
 `rig terminal open saved:kernel --provider tmux --window --json` creates and opens
-the same width-based OpenRig view layout, with the advisor in a separate window. It reuses
+the same width-based OpenRig view layout, with your Advisor in a separate window. It reuses
 the daemon's composition and preserves existing sessions. The result names the viewing session. No pane names or shell
 commands need to be assembled by the person.
 
@@ -528,8 +719,8 @@ commands need to be assembled by the person.
 
 A provider running on the server opens no window on the person's desktop. From a new terminal window or tab on their
 own machine, connect over SSH with the known host and account, then attach:
-- **the operator's conversation**, with the command in
-  [Talk to the operator in any terminal](#talk-to-the-operator-in-any-terminal);
+- **the Operator's conversation**, with the command in
+  [Talk to the Operator in any terminal](#talk-to-the-operator-in-any-terminal);
 - **the Herdr view**, with the command that `rig terminal open saved:kernel --window` prints when it can't open a
   window. It names the installed Herdr, wherever setup put it, and the daemon's socket. Then
   `rig terminal open saved:kernel --provider herdr --json` selects the view in it.
@@ -539,23 +730,23 @@ filled-in command.
 
 ### Installing-agent handoff
 
-The kernel's operator takes the person's goal and project folder, helps them choose and start a team, and hands the
-goal to the team's lead. The person can type the goal in the operator's pane (attach with the command
+The kernel's Operator takes the person's goal and project folder, helps them choose and start a team, and hands the
+goal to the team's lead. The person can type the goal in the Operator's pane (attach with the command
 [above](#talk-to-the-operator-in-any-terminal)), or the agent that installed OpenRig sends it. The `rig tui --shared`
-fallback shows the dashboard, not this conversation. If the operator needs attention, use the
+fallback shows the dashboard, not this conversation. If the Operator needs attention, use the
 [recovery routes](#incomplete-setup-and-restart).
 
-**Agents:** the `rigs` skill's step 2 has the exact `rig send` to the operator and says when installation is finished.
+**Agents:** the `rigs` skill's step 2 has the exact `rig send` to the Operator and says when installation is finished.
 
 Stopping OpenRig keeps a team's work, and the branch a team makes is your
 change: an agent tidying up says what's on it before offering to remove it. The
-operator starts a team when you ask for one in its conversation, so an agent
+Operator starts a team when you ask for one in its conversation, so an agent
 reporting back checks `rig ps` or the team's tasks before saying a team started
 on its own.
 
 ## Choose your first team
 
-Tell the kernel operator what you want to do. It asks about your goal, presents
+Tell the kernel Operator what you want to do. It asks about your goal, presents
 three teams with one recommendation, and fits the team to the providers you have.
 Review that choice before launching it.
 
@@ -566,11 +757,11 @@ picked; previewing a spec does not launch it.
 | Team | Talk to | Agents and purpose |
 | --- | --- | --- |
 | `starter` | `dev-build@starter` | `dev-build` (Claude Code) and `dev-review` (Codex, pinned `gpt-6-astra`) for one bounded change |
-| `workshop` | `orch-lead@workshop` | A lead, builder, QA and reviewer for ongoing work in one repository. It's a rig bundle, not built in: the operator installs it from its pinned listing |
+| `workshop` | `orch-lead@workshop` | A lead, builder, QA and reviewer for ongoing work in one repository. It's a rig bundle, not built in: the Operator installs it from its pinned listing |
 | `factory` | `orch-lead@factory` | Seven: a lead, advisor, build, QA, design and two independent reviewers for sustained product work. It uses the most concurrent capacity |
 
 As shipped, `starter` needs both Claude Code and Codex. With only one of them, the
-operator writes an adapted copy of the team for your providers and keeps its name;
+Operator writes an adapted copy of the team for your providers and keeps its name;
 there are no per-provider variants. `first-project` is starter's old name and
 still starts it, so an old `rig up first-project` now starts a Claude builder and a
 Codex reviewer. If you already have a rig named `first-project` (or `starter`),
@@ -597,12 +788,22 @@ rig ps --nodes --rig starter
 Preview the selected seats, models and resources. Plan checks resolution and
 preflight for the working directory. The kernel is already your entry point; this step starts the chosen project
 team. Read readiness for the project seats, not only daemon health. Have the person answer a named authentication, trust, hook-review or
-permission prompt before giving that seat work; a launch default, or their answer for another seat, isn't their answer to this one. When a seat stops at such a prompt, `rig up` reports
+permission prompt before giving that seat work; a launch default, or their answer for another seat, isn't their answer to this one. When the person works through their own agent, the `rigs` skill tells that agent to bring each trust, hook-review or permission prompt to them as a question and to send their choice itself, rather than have them open that seat's terminal or type into it; a sign-in still needs the person. When a seat stops at such a prompt, `rig up` reports
 `Status: partial`, prints `Startup attention (<seat>): <reason>` and exits 1;
 `rig ps --nodes` repeats it as "Startup details". The reason ends with the command
 to run once the prompt is answered: `rig seat continue <seat>`, which delivers the
 seat's startup context in the same conversation. No new team is needed when
 returning to an existing project.
+
+Once the person's first team is ready, tell them once that Studio, OpenRig's web
+page, is open on their computer. Give them its address: `studio.url` in
+`curl -s http://127.0.0.1:<daemon port>/healthz`. The daemon's own address,
+`http://127.0.0.1:<daemon port>` (7433 by default), also forwards a browser on
+this machine to it, and `rig ui open` opens it there. Say that Needs you is where their team asks them things, and
+the Press is where its posts and front page appear. Studio sets them up by itself once their first team
+starts: each team's post comes at 05:00 and the front page at 07:00, in their time zone. If `/healthz` has no `studio` field, Studio is off or not installed; don't
+mention it. Over SSH, the address works only through a forwarded port, so say so
+rather than give an address their browser can't reach.
 
 When a seat pauses, open its existing terminal with **o** in the startup view.
 Read the proposed command, working directory and target instance. For an intended
@@ -664,7 +865,7 @@ finish by suggesting a dashboard command for the person to type.
 
 **Only if that window cannot open**, `rig tui --shared` is the dashboard-only
 fallback. Explain the window failure and help with this fallback if chosen;
-it does not show the advisor or operator conversation.
+it does not show the Advisor or Operator conversation.
 
 A fresh kernel runs the ordinary TUI in its existing `operator-human` terminal.
 This command attaches another client to that terminal. **Ctrl-b, then d**
@@ -683,9 +884,15 @@ Herdr, use `rig terminal open starter --provider herdr`; for the shared
 dashboard together with the kernel conversations, use the
 [saved first view](#open-the-kernel-conversations). The equivalent
 cmux provider is also available. Read the opened/absent/degraded result: a
-partial terminal view is not a healthy team. Repeated terminal-open calls can
-create another provider workspace; return to the one already open when you
-want to preserve it. This is terminal integration, not native plugin enrollment.
+partial terminal view is not a healthy team. A `--provider herdr` open focuses a
+workspace that still shows this view live instead of adding a copy; otherwise it
+adds a new workspace, numbered when the name is taken. From inside Herdr, `rig terminal open <view> --window`
+focuses a matching space instead of adding one. Herdr's own status for a seat can
+read idle or unknown while OpenRig shows it waiting (`needs-input`), for example in
+a narrow tile that wraps Claude's footer, or in a tile that shows the inner tmux
+status line (with `terminal.status_bar` on, or for a seat session OpenRig
+adopted rather than created). Use OpenRig's view or the Feed to find waiting
+seats. This is terminal integration, not native plugin enrollment.
 
 For team views with interactive panes, the open result distinguishes the dashboard
 overview from the team's lead conversation and asks whether you can see the team.
@@ -735,9 +942,113 @@ with `rig grow` and no YAML, or optionally author a custom rig. It covers
 new-seat context/work ownership, concurrency costs and saving the expanded spec.
 This guide remains the short first-use path.
 
+## Move a seat to the other runtime
+
+When a provider reaches its usage limit, or a seat would do better on the other
+runtime, move that one seat instead of rebuilding the team. Ask the Operator
+agent, or run it yourself:
+
+```bash
+rig seat set-runtime dev-review@starter --runtime claude-code --reason "Codex limit" --dry-run
+rig seat set-runtime dev-review@starter --runtime claude-code --reason "Codex limit"
+```
+
+The dry run shows the target's settings and where each comes from (an explicit
+option, the seat's agent spec for the target runtime, or the runtime's own
+default), what is cleared, and the costs below. For a switch to Claude Code it also
+checks, by reading `claude --help`, that the installed Claude Code offers the selected
+permission mode, and names a blocker when it doesn't or can't tell; the real switch
+checks again before it launches. Nothing changes until you run it without `--dry-run`.
+
+Use `--runtime pi` to move a Claude Code or Codex seat to Pi; use `--runtime
+claude-code` or `--runtime codex` to move back. Pi uses a fresh managed state
+directory. Select a prepared Pi account with `--account-home /absolute/path`
+(the directory must contain readable `auth.json`), or use the target's configured
+login. A source account override or Claude token is cleared only at commit;
+credentials are never converted between runtimes. Pi-to-Pi account changes keep
+Pi settings, but cross-runtime switches resolve settings afresh for the target.
+
+Use `--runtime omp` for the OMP RPC runner or `--runtime omp-tui` for the
+native OMP terminal. Both accept a target `--model` and `--effort`.
+
+A runtime listed by `rig community-harness list` can be the target too: pass its
+name, for example `--runtime cursor`. The switch needs that harness's preset
+installed on the daemon, and refuses with `runtime_target_unavailable` when it
+isn't. A community harness places no guidance, skills or startup files, so a
+switch to one doesn't project the seat's skill loadout and says so in its notes.
+Moving the other way works the same: a seat on a community harness can switch to
+a built-in runtime while its own preset is still installed.
+
+A configured `launch_wrapper` carries across runtime switches among Pi, Codex
+and Claude Code. It must support each successor executable and preserve that
+runtime's credential environment. A wrapped Pi seat cannot switch to Claude
+Code; set `launch_wrapper: []` in the authored spec and re-apply it first.
+
+The new runtime takes over before the old one stops. Its successor starts beside
+the current occupant, reads a handover (the seat's recap, its open rows and the
+predecessor's screen), and confirms it with `rig seat set-runtime <seat>
+--confirm <switch-id> --note "<what it will do first>"`. Only then does the seat
+move: same address, connections and queue rows, with in-progress claims moved
+to the successor. If the successor doesn't confirm within 180 seconds
+(`--confirm-timeout`), nothing changes and the current occupant keeps the seat.
+A seat can switch itself. `rig seat status <seat>` shows an open or interrupted
+switch, and `rig seat set-runtime <seat> --recover` finishes one from its record.
+
+What it costs:
+
+- **A new conversation.** Native history isn't converted; only the handover
+  carries over.
+- **The same address, a different terminal.** The seat's pane and scrollback
+  change.
+- **The team file isn't rewritten.** The database and `rig export` show the new
+  runtime; the YAML you imported keeps the old one, so a later converge against
+  it reports a deferred `change_runtime`. Export the rig, or edit the member's
+  `runtime:`, to keep them in step.
+- **On a change of runtime, source settings are cleared, not mapped.** The model,
+  effort, Codex profile and an explicit native permission choice don't carry over,
+  and neither does a model or effort the agent spec declares for the source
+  runtime. Member and rig permission policy are kept.
+- **An account move within one runtime keeps the seat's own settings.** With
+  `--account-home`, or back to the configured account, the seat keeps its model,
+  effort, advisor, Codex profile and permission choice unless you give one, so a
+  seat set to Manual stays in Manual and one set to another model stays on it.
+- **Two processes until cutover.** The successor runs on the target's account
+  while the switch is open.
+- **OpenRig adds allow rules for the switch's own steps.** A Claude successor reads
+  its identity, confirms the handover and reads its queue under those rules, so in
+  any permission mode those steps don't normally ask. Two exceptions: Claude checks
+  a seat's own deny and ask rules before any allow rule, so a deny rule of the seat's
+  that matches a step still blocks it and a matching ask rule still prompts (in
+  Claude's `dontAsk` mode it denies the step instead, with no prompt to answer); and
+  the confirmation gets no rule when the seat's name can't be written literally in
+  one (it has characters other than letters, digits, `_`, `.`, `:`, `@` and `-`), so
+  it follows the seat's permission mode: it can ask, or under `dontAsk` be denied. The read-only ones (`rig whoami`, `rig queue whoami`,
+  `rig queue list`, `rig queue show`) stay allowed in that Claude conversation
+  until a fresh launch, including a relaunch that continues it unless the seat
+  records Claude rules of its own. Everything else follows the mode. Another
+  permission prompt from a Claude successor goes where the seat's own prompts go
+  (its person's Needs you, or its return route), and the switch waits up to an
+  hour from its start for the person, then gives the successor its usual time to
+  confirm, holding the seat's messages and queue wakes meanwhile.
+  `rig seat set-runtime` returns at once and names the question, and
+  `rig seat status` shows the switch and how it ended. If the question is still
+  open at the hour, the switch ends without moving the seat and withdraws it. If
+  no one can be asked, the switch ends at its usual deadline without moving the
+  seat. Either way it says which prompt it was waiting at.
+- **Messages are held during the switch.** A `rig send` to the seat while it
+  switches isn't typed; it says the seat is switching and until when. Send it
+  again afterwards to reach whoever holds the seat.
+- **Leftover files after a failed switch.** The target runtime's prepared seat
+  storage and projections can remain.
+- **Single-pane seats running Codex, Claude Code, Pi or either OMP mode.** Startup slash commands aren't
+  run by a switch; the dry run lists them.
+
 ## Stop your teams
 
 `rig down <rig-name>` ends that rig's agent sessions and work in progress.
+A terminal OpenRig didn't start, such as a seat joined with `rig attach --self`
+from a tmux pane, is left running: `rig down` names it with the commands to stop it by hand, and
+exits 2.
 Read `rig ps --nodes --rig <rig-name>` first so you can see who will stop;
 `rig down` also prints the rig's recorded agent sessions and their activity
 before stopping them.
@@ -748,15 +1059,21 @@ rig down starter
 ```
 
 For "stop everything", list the rigs with `rig ps --json` and run `rig down`
-for each one you want stopped. Include `kernel` last if you want its operator,
-advisor and queue worker stopped too; its operator cannot continue helping
+for each one you want stopped. Include `kernel` last if you want the Operator,
+your Advisor and the queue worker stopped too; the Operator cannot continue helping
 after its own session ends. Check each result before calling the shutdown done.
 
 `rig daemon stop` stops only the background service and preserves agent tmux
 sessions. If you also want that service stopped, run it after stopping the rigs.
-If the operator is handling this full shutdown and kernel is included, it gives you this
+A daemon stop isn't a stop of the seats: it changes no seat's desired state, so a
+seat that declares `keep_alive` and is gone when the daemon starts again is
+relaunched. To keep a seat or rig down, stop it with `rig seat stop` or
+`rig down`; each records the stop before it stops anything, so the seat stays
+down even if the daemon dies midway
+([Keep a seat running](rig-spec.md#keep-a-seat-running-keep_alive)).
+If the Operator is handling this full shutdown and kernel is included, it gives you this
 last step before running `rig down kernel`: once kernel is down, run
-`rig daemon stop` in your own shell and check the result. The operator's session
+`rig daemon stop` in your own shell and check the result. The Operator's session
 ends with kernel, so it cannot run that final command for you afterwards.
 If the daemon is already stopped, use `rig daemon start --no-kernel` to restore
 the lifecycle API without booting a new kernel, then stop the remaining rigs.
@@ -767,21 +1084,62 @@ the lifecycle API without booting a new kernel, then stop the remaining rigs.
 | --- | --- |
 | Tool missing or login fails | Use the specific setup/auth hint; recheck that executable in the launch shell. Do not send work to an unready seat. |
 | "Startup attention" or "Startup details" names a prompt | Answer the login, trust or bypass prompt in that seat's terminal, then run the `rig seat continue <seat>` it shows. |
+| A restored seat still counts as needing attention after its prompt was answered | After a full restore of a Claude or Codex seat, the daemon clears this by itself once the seat reads running or idle and passes its check. If it still counts, check its `restoreOutcome` in `rig ps --nodes --json` (the RESTORE column): when it is `attention_required`, run `rig seat clear-attention <seat>`, which says which check failed; answering the prompt again or running `rig seat continue` doesn't change it. For a partial restore, submit any startup text left in the input box without sending it again, and wait for the agent to respond before clearing attention. See [After a restored seat's prompt](agent-startup-guide.md#after-a-restored-seats-prompt). |
 | "Readiness timeout after 30s — harness did not become interactive" | The harness took longer than the readiness window. Raise it for the next launch with `rig config set runtime.readiness_timeout_seconds <1-600>`, then relaunch that seat. |
-| "Claude resume did not finish within Ns; Claude may still be starting, so the launch was kept" | A restored Claude seat was not interactive when the wait ended. Its pane and resume token are kept. Look at the pane; once Claude is up, run `rig seat clear-attention <seat>`. The wait is about `runtime.readiness_timeout_seconds` in total for each seat (default 30 s), counting the first 3.2 s, and the time adds up seat by seat in a restore. Raising the setting for slow fresh launches lengthens it. If `rig up` or `rig launch` times out at 120 s, that is not a rollback: check `rig ps` before running it again. |
+| "Claude resume did not finish within Ns; Claude may still be starting, so the launch was kept" | A restored Claude seat was not interactive when the wait ended. Its pane and resume token are kept. Look at the pane; once Claude is up, run `rig seat clear-attention <seat>`. The wait is about `runtime.readiness_timeout_seconds` in total for each seat (default 30 s), counting the first 3.2 s, and the time adds up seat by seat in a restore. Raising the setting for slow fresh launches lengthens it. For a long restore, choose a caller budget for the whole operation, for example `rig up <rig> --existing --timeout 900` (positive whole seconds; default 120). This also works with `--host` and `--plan`, and changes neither per-seat readiness nor retry behavior. If the caller's wait expires, that is not a rollback: check `rig ps` before running it again. `rig launch` still uses a 120 s caller wait. |
+| The daemon exits with code 69 after one `OPENRIG_LISTEN_FAILED <errno> <host:port> <guidance>` line | Its listener couldn't bind that address, so the daemon didn't start; it writes no shutdown receipt and records no stop. For `EADDRINUSE`, inspect what holds the port before stopping it, or run `rig daemon start --port <unused-port>`. A supervisor should treat exit 69 as needing a look before another start, not as a crash to restart. |
 | Daemon is healthy, kernel is still starting | Read `rig status` and `rig ps --nodes --rig kernel`; kernel readiness is separate. |
+| `rig status`, `rig terminal open` or `rig daemon start --wait-for-kernel` says a seat "needs attention" or "is waiting on a person" | The daemon flags that seat, and the line gives its recorded reason: a startup that failed or stopped at a sign-in, trust or other gate, a held message, a missing required file, or a question. "Is waiting on a person" means the daemon sees a live question you can answer in that seat's terminal. Look at it with `rig capture <seat>` or in its tile, then follow the row above that matches its message. "Couldn't check" means the check itself failed; it says nothing either way. |
+| A Codex seat, including the kernel's Operator, answers every turn with a model error such as "… not supported when using Codex with a ChatGPT account" | Its Codex sign-in works, but that account can't run the model; the kernel picks its runtimes from the providers chosen at setup and their sign-ins, not from which models an account can run. If Claude Code is signed in, move just that seat: `rig seat set-runtime <seat> --runtime claude-code --reason "<model> isn't available to this Codex account"` (`--dry-run` first). Otherwise give it a model the account can run with `rig seat set-model <seat> --model <id> --reason "…"`, then start it again with `rig seat launch <seat> --fresh --stop --reason "…"` and check the model it reports. |
 | Kernel seats fail within a second of the first start, and tmux reports "server exited unexpectedly" | Check that your tmux can capture a pane, then start the failed seats again; see the tmux check below this table. |
-| Shared terminal is absent | Inspect the existing kernel binding and recovery state; use standalone `rig tui` while resolving it. |
+| Shared terminal is absent | Check the kernel's `operator.human` terminal separately from its agents; recover only that seat as described below. Standalone `rig tui` remains available while resolving it. |
 | Viewing terminal was closed | Open the conversations again with `rig terminal open saved:kernel --window`; `rig tui --shared` is only the dashboard fallback if that window cannot open. Do not relaunch the team. |
 | Daemon restarted but tmux survived | Re-read `rig status` and the existing queue; a daemon restart is not a fresh project. |
-| Host reboot lost tmux sessions | Starting the daemon restores the kernel by itself when all of its seats were lost; check `rig status`, and if it reports the restore failed, run `rig up kernel --existing`. For other rigs, open `rig`, start the daemon if needed (press **S** if it opens on the work views), and select the existing rig and seats. Resume is the default; a fresh conversation needs a separate decision. |
+| Host reboot lost tmux sessions | Starting the daemon restores the kernel when that start finds all of its seats lost. It can also continue its own interrupted restore when the same occupants are recorded and tmux confirms their sessions are absent. A deliberately stopped kernel stays down. Check `rig status`. If the kernel is wholly down, restore it with `rig up kernel --existing`. If another kernel seat is running, preview recovery of one stopped seat with `rig launch kernel <logical id> --plan`, then run `rig launch kernel <logical id>`. For other rigs, open `rig`, start the daemon if needed (press **S** if it opens on the work views), and select the existing rig and seats. Resume is the default. A fresh conversation needs a separate decision. Seats that declare `keep_alive` and weren't stopped on purpose come back by themselves once the daemon runs. When a seat runs out of attempts, `rig ps --nodes -A` shows `attention_required` as `att` in the LIFECYCLE column. List those seats with `rig ps --nodes -A --filter lifecycleState=attention_required`. See [Keep a seat running](rig-spec.md#keep-a-seat-running-keep_alive). |
+| OpenRig's home moved (a new `HOME`, account or machine), and restoring an existing rig reports that no rig was found | A shell that exports `OPENRIG_HOME` (legacy `RIGGED_HOME`) or `OPENRIG_DB` still points `rig` and any daemon it starts at the old home, and a daemon started there makes an empty home at that path. Run `rig daemon stop` from that shell first. Then point `OPENRIG_HOME` at the new home folder and `OPENRIG_DB` at the database file in it, or unset them (an unset `OPENRIG_HOME` follows `HOME`), and start the daemon again. A seat whose saved folder isn't on this machine starts in another folder, which the restore names when it can read the seat's terminal; to choose the folder, run `rig up <rig> --existing --cwd <dir>`. |
 | Launch reports no usable snapshot | Inspect the existing rig and retained project files, then follow the same-seat recovery below. |
 | Work is waiting on a prompt or decision | Read the row, transition and named prompt; preserve the obligation until the missing decision arrives. |
 
+**When the shared kernel dashboard is missing.** The dashboard runs in the
+kernel's `operator.human` terminal seat. Restoring the Operator, your Advisor and
+the queue worker does not also restore an unselected terminal. Read
+`rig ps --nodes --rig kernel --json` and use the terminal's registered
+`canonicalSessionName` for the `operator.human` row. Replace `<dashboard-session>`
+in the commands below with that name. Check the actual pane with
+`rig capture "<dashboard-session>"`: a persisted running row alone does not prove
+that its tmux session is alive.
+A daemon or transport error is not proof that the terminal is absent.
+
+- If only the viewing window closed and the TUI is still running, reopen it
+  with `rig terminal open saved:kernel --window`.
+- If the TUI exited but its terminal shell remains, run `rig tui` once in that
+  existing pane. A fresh seat is unnecessary.
+- If the terminal session itself is absent, start only that existing seat:
+
+  ```sh
+  rig seat launch "<dashboard-session>" --fresh --reason "recover missing shared kernel dashboard"
+  ```
+
+  The terminal has no agent conversation to resume. Its fresh-start action
+  runs `rig tui` after the shell is ready; sibling agent sessions stay
+  unchanged. This command intentionally omits `--stop`, so it refuses to
+  replace a live occupant. Check the result before repeating it, then run
+  `rig capture "<dashboard-session>"` to confirm the TUI and
+  `rig ps --nodes --rig kernel --full` to check the seats. Once the dashboard
+  is running, open its view with `rig terminal open saved:kernel --window`.
+
+Opening `saved:kernel` places a view of existing sessions; it cannot create a
+missing terminal. Whole-kernel recovery is for the all-seats-lost case in the
+table, and `rig up kernel --existing` refuses a kernel with live sessions.
+A retained `excluded_from_subset` reason may come from an earlier subset
+restore; inspect its event before attributing it to the latest reboot.
+
 **When the kernel's seats all fail at the first start.** A report on Oracle Linux 10
 ([#980](https://github.com/mvschwarz/openrig/issues/980)) traced this to the distribution's packaged tmux, whose
-`tmux -V` prints `next-3.4`: its server exited on every `capture-pane -p`, also outside OpenRig. To check your tmux on
-a throwaway socket, without touching your own sessions:
+`tmux -V` prints `next-3.4`: its server exited on every `capture-pane -p`, also outside OpenRig. `rig setup` (its tmux
+step) and `rig doctor` (`tmux_capture` in `rig doctor --json`) run this check for you on a throwaway server and name the
+fix when capture fails; they test what tmux does, not its version. To run it by hand, without touching your own
+sessions:
 
 ```sh
 tmux -L "openrig-check-$$" -f /dev/null new-session -d -s check
@@ -837,10 +1195,10 @@ queue, project notes and observed result before continuing work.
 results; JSON output includes it as `nextSteps`. This guidance does not mean the
 kernel is ready: retain any named failures, check the actual seat state, then
 offer `rig terminal open saved:kernel --window`. If the person chooses a manual
-attachment after a failure, derive the exact command from the current operator
+attachment after a failure, derive the exact command from the current Operator
 binding [above](#talk-to-the-operator-in-any-terminal); not every failure prints
 one. Hand the goal and project folder to the ready
-operator rather than implementing the project during installation. `rig status`
+Operator rather than implementing the project during installation. `rig status`
 points back here while no rigs are registered.
 
 ### Use the startup and work TUI
@@ -849,7 +1207,7 @@ Type `rig` in an ordinary terminal to open the startup and work TUI. It shows
 the daemon address; **d** expands the selected instance path and diagnostics.
 If the daemon is stopped, press Enter
 to start that daemon, then choose the rigs and seats you want. Kernel is
-recommended first; selecting its operator does not start every kernel seat.
+recommended first; selecting the Operator does not start every kernel seat.
 The same view is available with **S** from ordinary TUI work.
 **?** opens Help even while connection checks are pending. **w** skips startup;
 **Esc** goes back, or leaves startup from its first page. These choices do not
@@ -876,6 +1234,214 @@ to return (tmux defaults to Ctrl-b, then d). Decide native trust/auth prompts
 there. If a fresh start paused before context delivery, **c** finishes that
 delivery to the same occupant (from a shell, `rig seat continue <seat>` does the
 same). **r** reads actual state again; **d** expands details.
+
+## Run the daemon under a supervisor
+
+A supervisor such as systemd or launchd keeps the daemon running. It runs the
+daemon entry itself, in the foreground, as in the samples below. Both expect the
+process they start to keep running, while `rig daemon start` returns once the
+daemon is ready and leaves it detached. These are the facts a supervisor needs.
+
+- **The daemon records itself.** Run as the entry with no `rig daemon start`
+  around it, the daemon checks the port of every listener it opens (the Tailscale
+  and guest activity listeners too) before it opens its database. Once every
+  listener is up, it writes `daemon.json`, as `rig daemon start` does for the
+  daemon it starts. So `rig status`, `rig daemon stop` and `rig crash-cart` read a
+  supervised daemon as they read any other. After a clean stop, it removes that
+  record if it still matches its own publication. A stop whose terminal-view cleanup
+  fails reports `failed`, not a clean stop, and writes no clean mark. After a failed shutdown the
+  record stays, as `rig daemon stop` keeps it, so `rig status` still reads it.
+- **Don't also run `rig daemon start` against a supervised daemon.** While the
+  supervised daemon runs, `rig daemon start` stops with `Daemon already running`.
+  A daemon it starts while the supervised one is down holds the port, so the
+  supervisor's next start exits 69 (below). Restart through the supervisor:
+  `systemctl --user restart openrig-daemon`, or
+  `launchctl kickstart -k gui/$(id -u)/local.openrig.daemon`. A daemon started
+  any other way (`rig daemon start` in a terminal, or `rig up`, `rig start` or
+  `rig context` starting one) gets that shell's environment, bearer tokens
+  included, not the unit's. `rig daemon status` says which bearer checks the
+  running daemon started with, the addresses it listens on, and whether one is
+  exposed without a bearer check or on a public address.
+- **Give the daemon its environment in the unit.** As the entry, it reads
+  `OPENRIG_HOME`, `OPENRIG_PORT` (default 7433) and `OPENRIG_DB` (default
+  `$OPENRIG_HOME/openrig.sqlite`) from its environment, not `daemon.port` or
+  `db.path` from the config file, so set them when yours differ. Set
+  `OPENRIG_AUTH_BEARER_TOKEN` and `OPENRIG_TERMINAL_BEARER_TOKEN` there too when
+  you use them ([Bearer tokens](daemon-http-clients.md#bearer-tokens)), for
+  example in a file the unit's `EnvironmentFile=` names, or in the launchd job's
+  `EnvironmentVariables`. systemd reads an environment file at each start, so a
+  restart picks up an edit to it. A change to the unit itself, such as a new
+  `EnvironmentFile=` line, needs `systemctl --user daemon-reload` before the
+  restart. launchd reads the plist only when it loads the job, and
+  `launchctl kickstart -k` restarts the job it already loaded, so after editing
+  the plist reload the job instead:
+  `launchctl bootout gui/$(id -u)/local.openrig.daemon`, then
+  `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.openrig.daemon.plist`
+  (the sample's `RunAtLoad` starts it). A supervisor
+  starts it with a minimal `PATH`. Give it one with `node`, `tmux`, `rig` and
+  your agents' CLIs, since seats start from the daemon's environment and `rig`
+  runs with the `node` it finds there. For a global npm install, `rig` is in
+  `$(npm prefix -g)/bin`.
+- **Keep seats running across a daemon restart.** The daemon's own stop leaves
+  the tmux server and its seats running. systemd's default,
+  `KillMode=control-group`, kills every process the unit started when the unit
+  stops or its daemon crashes, seats included. So the sample sets
+  `KillMode=process`. systemd calls that "not recommended", because what it leaves
+  running is outside its management: end seats with `rig down` before you stop the
+  unit, when you mean to end them. The launchd sample sets `AbandonProcessGroup`
+  for the same reason.
+- **Restart on a failure, not on exit 69 or a clean stop.** A daemon whose port
+  another process holds, on any of its listeners, writes one
+  `OPENRIG_LISTEN_FAILED <errno> <host:port> <guidance>` line and exits 69,
+  before it opens its database. One whose listener
+  can't bind for another reason writes the same line and exits 69 too. That needs
+  a look before another start, so the systemd sample sets
+  `RestartPreventExitStatus=69`. `rig daemon stop` or a
+  SIGTERM ends with a clean exit 0, which `Restart=on-failure` doesn't restart.
+  launchd has no exit-status exception: with `KeepAlive` → `SuccessfulExit` false,
+  it starts a daemon that exited 69 again after `ThrottleInterval` (10 seconds by
+  default). Each try on a held port stops at that check, before the database
+  opens. Unload the job
+  (`launchctl bootout gui/$(id -u)/local.openrig.daemon`) while you find what
+  holds the port.
+
+A systemd user unit, `~/.config/systemd/user/openrig-daemon.service`. `ExecStart`
+names your `node` (`command -v node`) and the daemon entry inside the installed
+CLI, `$(npm root -g)/@openrig/cli/daemon/dist/index.js` for a global npm install.
+The entry takes no arguments; its environment sets it up. If its arguments include
+`--help` or `--version`, it answers and exits 0, starting no daemon. Any other
+argument is ignored with a warning on stderr, and the daemon starts from its
+environment as it would without it.
+
+```ini
+[Unit]
+Description=OpenRig daemon
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/node /usr/lib/node_modules/@openrig/cli/daemon/dist/index.js
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartPreventExitStatus=69
+KillMode=process
+StandardOutput=append:%h/.openrig/daemon.log
+StandardError=append:%h/.openrig/daemon.log
+
+[Install]
+WantedBy=default.target
+```
+
+Enable it with `systemctl --user enable --now openrig-daemon`. Run
+`loginctl enable-linger "$USER"` once, so it keeps running while you aren't
+logged in. The log's folder must exist first (`mkdir -p ~/.openrig`): systemd
+can't open a file in a missing folder, so the start fails with status 209 and
+`Restart=on-failure` repeats it. `Type=exec` reports the unit started once the
+daemon process runs, not once it answers: `rig status --json` says when it's up.
+
+A launchd agent, `~/Library/LaunchAgents/local.openrig.daemon.plist`, loaded with
+`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.openrig.daemon.plist`.
+launchd doesn't expand `~`, so write the paths out:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.openrig.daemon</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/node</string>
+    <string>/opt/homebrew/lib/node_modules/@openrig/cli/daemon/dist/index.js</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string></dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>AbandonProcessGroup</key><true/>
+  <key>StandardOutPath</key><string>/Users/you/.openrig/daemon.log</string>
+  <key>StandardErrorPath</key><string>/Users/you/.openrig/daemon.log</string>
+</dict>
+</plist>
+```
+
+For anything that watches the daemon, and for a script that starts it with
+`rig daemon start`:
+
+- **Give `rig daemon start` time.** It waits up to
+  `daemon.start_readiness_wait_seconds` (default 180) for its child. Allow the
+  supervisor's own timeout for that command at least that wait plus 19 seconds.
+  When the wait runs out and the child is still alive, the start ends pending: the
+  child keeps running and the reservation is kept. Don't start again; check the
+  state first.
+- **Check liveness with `rig status --json`.** Its exit code doesn't say whether the
+  daemon is up (it is 1 only when the rig summary can't be read), so read its
+  `daemon` object. `state: "running"` is up, also with `healthy: false`, which means
+  busy. `reachable: null` isn't proof that it is down. `stopped` and `stale` mean
+  no daemon answers for `daemon.json`, but a start that is still pending can read
+  `stale` too, since it doesn't write `daemon.json` until it's ready: a new
+  `rig daemon start` then refuses with `Daemon startup is already reserved`, which
+  is that start, not a failure to retry. Don't use a short `/healthz` timeout of
+  your own as a death check: a busy daemon can take longer to answer.
+- **A `--json` command that got no usable answer says which failure it was.** It
+  exits 1 and prints `{"ok":false,"error":{"code":…,"outcome":…,"message":…}}` in
+  place of its result. When it sent its request and no usable answer came back:
+  - `daemon_timeout`: no answer in time, outcome `unknown`;
+  - `daemon_unreachable`: the connection was refused, outcome `not_delivered`;
+  - `daemon_connection_lost` or `daemon_bad_response`: outcome `unknown`;
+  - `daemon_connection_blocked`: this machine blocked the connection, outcome
+    `unknown`.
+
+  When the daemon is already known not to answer, the command stops before it
+  sends anything. `rig ps --json`, and the commands that already report that as
+  JSON (such as `rig archive --json`), print the same shape with outcome
+  `not_delivered`:
+  - `daemon_not_running`: stopped, or its record is stale;
+  - `daemon_starting`: a start is in progress and nothing listens yet;
+  - `daemon_connection_blocked`: this machine blocked the health check;
+  - `daemon_unreachable`: no connection.
+
+  Other commands print that check's message on stderr and exit 1, with nothing on
+  stdout. Branch on `code`, and on the exit status: a missing result is not an empty
+  fleet, and a timeout isn't proof the daemon is down.
+- **A request that never reached the daemon is sent again.** By default the CLI
+  sends a request again when it never reached the daemon (for example, the
+  connection was refused while the daemon restarted), and repeats a read whose
+  network route to the daemon was unreachable (`EHOSTUNREACH`, `ENETUNREACH`). It
+  makes up to 6 attempts, the first included, each after a random wait between
+  zero and a limit that starts at 1 second and doubles up to 30 seconds
+  (`transport.retry_attempts`, `transport.retry_base_ms` and
+  `transport.retry_cap_ms` change those numbers). All of it stays inside the
+  call's own time limit: 5 seconds unless the command sets another. A write that
+  may have reached the daemon is never sent again. Attempts and waits share that
+  one time limit: once it runs out, the call stops instead of starting a new
+  retry window. A command that finds no daemon when it starts still stops with
+  the check above. A refused connection can therefore take up to the call's
+  time limit to end as `daemon_unreachable`. Each retry prints a line on
+  stderr such as `[openrig] Daemon request retry: attempt 2/6, waiting 734ms.`,
+  and when the attempts or the time run out, a line such as
+  `[openrig] Gave up after 3 attempts over 5s; the last error follows.` comes
+  before the error. Turn it off with `rig config set transport.retry_enabled false`,
+  or with `OPENRIG_TRANSPORT_RETRY_ENABLED=false` in the command's environment.
+- **Restart after the process has exited.** After `rig daemon stop` or a SIGTERM,
+  wait until the PID is gone and the port refuses connections, not for a fixed
+  delay. The shutdown budget is 10 seconds, and `rig daemon stop` waits 12.
+- **Don't relaunch on a held port.** A start that finds the port in use stops with
+  the `EADDRINUSE` guidance before it spawns a child. A daemon whose listener can't
+  bind writes one `OPENRIG_LISTEN_FAILED <errno> <host:port> <guidance>` line and
+  exits with status 69, and `rig daemon start` puts that line in its error. Either
+  way `rig daemon start` exits non-zero with the port named: have the wrapper stop
+  relaunching on that error and find what holds the port first, rather than retrying
+  in a loop. `rig daemon start` exits 1 on every failure, so its exit code doesn't
+  tell failures apart; only the daemon's own bind failure has a status of its own,
+  69, and only a supervisor that runs the daemon process itself sees it (for
+  example, `RestartPreventExitStatus=69` in a systemd unit).
+- **Don't let the supervisor clear `daemon-start.lock`.** A reservation from an
+  earlier boot is archived by the next start, and so is one whose recorded launcher
+  and child are both gone in the same pid namespace, unless `rig daemon stop`
+  retained it. A start whose child became ready after its wait is finished by the
+  next `rig daemon start`, which retires that reservation itself. Any other
+  reservation stays; a person reads the start error, which says what to inspect and
+  when the reservation can be archived.
 
 ## Kernel framing (what `rig setup` does and does not do)
 
@@ -914,19 +1480,45 @@ with `rig workflow instantiate-lifecycle`. Compilation alone does not start work
 [OpenRig Software Factory](../../packages/daemon/specs/agents/shared/skills/core/openrig-software-factory/SKILL.md)
 shows a small reviewed example and how to retain custody through a genuine wait.
 
+### Check a workflow start after a lost response
+
+If the connection drops after you request a workflow start, the daemon may have
+already created the instance and its entry packet. Repeating an ordinary
+`rig workflow instantiate` can create another run.
+
+For ordinary starts, choose and save a unique tag for each intended run before
+calling `instantiate`. For example, add `--tags request:review-20261123-01` and
+look for that tag on the same daemon before deciding whether to retry.
+
+```bash
+rig workflow list --name review-flow --tag request:review-20261123-01 --json
+rig queue list --all --all-rigs --tag instance:INSTANCE_ID --json
+```
+
+Use the `instanceId` from the matching run in the second command to list its
+queue packets. The first packet is tagged `entry`, or `gate` if the run starts
+with a gate. Its queue and pickup state tell you what happened after creation.
+A tag helps you find the request's effects. It can match multiple runs if reused, and an
+empty result can still mean a request is in flight, so recheck before retrying.
+
+For `rig workflow instantiate-lifecycle`, keep the original `--operation-key`.
+Run `rig workflow operation <key>` on the same daemon to look up the committed
+instance and entry packet. If you retry the original command, reuse that key.
+
 ## Have your agent configure permissions
 
-For a team with no permission policy, your agent recommends keeping the
+For a new team with no explicit permission choice, your agent keeps the
 [team default](rig-spec.md#team-launch-defaults), unless you already made an
-explicit choice for these harnesses and this scope. It offers additional
+explicit choice for these harnesses and this scope. New Claude teams use native Auto
+without a choose-first question; ask for Manual if you prefer it. It offers additional
 remembered allowances only if you want them:
 
 > Remember these selected OpenRig commands in your native settings for this
 > project? This is separate from the team launch default; stricter rules and
-> Claude lifecycle asks remain. **Yes / No — keep the team default**
+> any existing lifecycle asks remain. **Yes / No — keep the team default**
 
-A remembered allowance can cover the whole `rig` family, but on Claude team
-seats lifecycle commands such as `rig up` and `rig down` still ask. It is not
+A remembered allowance can cover the whole `rig` family, but on older Claude teams
+retaining the allowance-based default, lifecycle commands such as `rig up` and `rig down` still ask. It is not
 global YOLO or permission to invent work. The scope is your personal settings
 for this project unless you explicitly choose user-wide sessions, which can
 affect your other projects.
@@ -1010,8 +1602,15 @@ rig up ./openrig-specs/rigs/launch/starter/rig.yaml --cwd .
 
 OpenRig's `permission_policy: builtin:yolo` setting selects
 `-s danger-full-access -a never` on fresh, resume and fork launches, replacing
-the named-profile argument. The profile recipe above remains useful when you
-want to maintain those choices in native configuration. The legacy
+the named-profile argument. That drops the whole profile, not only its sandbox
+and approval settings. To keep a named profile with full access, put full access
+in the profile itself and leave `permission_policy` absent, as in the recipe
+above. To keep it with a workspace-write or read-only posture that OpenRig
+records, use the member's `codex_permissions` (see
+[per-member Codex permissions](rig-spec.md#per-member-codex-permissions)):
+OpenRig passes `-p` and adds that envelope's flags, and for that seat the
+envelope replaces a policy posture such as `builtin:yolo`. Full access isn't an
+envelope. The legacy
 environment-only `OPENRIG_YOLO=1` path remains sandbox-only when no resolved
 policy is present. A standalone `codex --yolo` command is not an OpenRig setting.
 At full access, Codex can show its full-access and GPT-5.1 migration notices at
@@ -1049,7 +1648,10 @@ it without changing that inherited policy. `floor` selects the existing normal
 launch path (including a Codex named profile when configured); it does not
 rewrite a native profile or force its approval settings. An explicit `floor`
 also replaces any team or kernel launch default with the plain floor flags;
-`inherit` brings the default back.
+`inherit` clears the saved choice and returns to the current member/rig policy,
+or the earlier allowance-based team default when no policy is set. It does not
+re-create the native Auto choice recorded when a new Claude team was created;
+use `--mode auto` to choose Auto explicitly.
 
 Codex and Claude accept `floor` and `full_bypass`. Additional Claude native modes,
 including `auto`, require support advertised by the managed executable's help.
@@ -1057,6 +1659,24 @@ OpenRig resolves the first executable on its managed launch PATH at the seat's
 absolute working directory, then uses that exact path for discovery and launch.
 It does not use interactive shell aliases or a shell's modified PATH. Relative
 PATH entries and a relative `CLAUDE_CONFIG_DIR` resolve from the seat directory.
+
+That lookup decides a Claude seat's first launch: with a mode selected, OpenRig's
+managed launch PATH; otherwise the `claude` the pane's shell finds, a wrapper or
+shim first on that shell's PATH included. Each launch records the `claude` it
+started through, as found (`~/.local/bin/claude`, for example, never the versioned
+file it points to), and every later launch that names no executable reuses it: a
+move back, a mode change, `rig seat launch --fresh`, `rig up --existing` and a
+restart in place. So a seat keeps its Claude installation and wrapper, and picks up
+that installation's updates. To change which Claude a seat runs, change what that
+launcher runs; when the recorded launcher is gone, the next launch looks `claude`
+up again and records what it finds. A `claude` that is a shell alias or function
+runs only in that shell: a later launch without a mode looks it up there again,
+while a launch with a mode, or a restart in place, runs the file instead and says
+so.
+
+In `plan` mode Claude Code answers with Sonnet when the seat's model is the alias
+`haiku` (a full Haiku model id, set with `rig seat set-model`, keeps Haiku), and the
+launch result and `rig seat status` say so for that pairing.
 
 For these explicit native modes, fresh, resume, fork and legacy restore use the
 same managed environment: PATH, HOME, `CLAUDE_CONFIG_DIR` (default HOME/.claude)
@@ -1089,10 +1709,14 @@ and `off` for ordinary automatic sends (`--enabled false`).
 
 ### Claude Code: a different launch flag
 
-In the shipped `starter`, `dev-build` runs Claude Code. For a **Claude Code** seat,
-OpenRig normally passes `--permission-mode acceptEdits`: edits can proceed, while
-other actions follow native rules and prompts. For a seat with no permission
-policy or per-seat choice it also passes the per-launch team default (`--settings` allowing ordinary
+In a newly created `starter`, `dev-build` runs Claude Code in native Auto
+(`--permission-mode auto`) unless you select a policy, native rules or another
+seat mode. Auto can still prompt; user, project and managed settings apply.
+
+Existing Claude seats with no permission policy (or with `standard` or `open`)
+and no per-seat choice keep `--permission-mode acceptEdits`: edits can proceed,
+while other actions follow native rules and prompts. They also keep the
+per-launch team default (`--settings` allowing ordinary
 `rig` commands, project reads and common tests, with a session hook asking for
 lifecycle commands while allowing literal help forms such as `rig down --help`);
 personal and project rules still apply. Nothing is written to your settings files. To explicitly select the bypass launch flag for that rig:
@@ -1174,6 +1798,76 @@ it does not establish the socket's owner. Identity can change between observatio
 and connection, and equal UIDs do not distinguish separate instances belonging
 to one account. The check
 does not add authentication to the daemon or protect direct HTTP clients.
+
+## Optional database-conflict stop
+
+By default, daemon startup warns and continues when another live daemon is confirmed
+using the selected database. To stop before opening that database instead, run
+`rig config set daemon.db_conflict stop` (set it to `warn` for the default).
+The check requires an open-file holder, a matching `daemon.json`, and a listener
+reporting the same PID; missing or inconclusive evidence does not stop startup.
+When the check can't run (`lsof` is missing, fails or times out, or a recorded daemon's
+listener doesn't answer), startup warns that ownership is unknown rather than reporting
+no conflict, in either setting.
+Selecting a database outside `OPENRIG_HOME` alone only warns; a confirmed live-daemon
+conflict there still stops when `daemon.db_conflict` is `stop`.
+
+To proceed deliberately for one start, use
+`rig daemon start --allow-db-conflict` with the original start options.
+The flag sets the override on that child only and does not change the setting.
+The underlying `OPENRIG_ALLOW_DB_CONFLICT=1` environment override is also supported:
+exporting it applies to every later start from that shell, even after changing
+`OPENRIG_HOME`. An inherited copy can also bypass the stop in a later seat or test
+home. An inherited `OPENRIG_DAEMON_DB_CONFLICT` overrides that home's file setting;
+inspect or unset inherited overrides when changing homes.
+Separate instances should use separate databases; the check is a startup observation,
+not a lock against later concurrent starts. Changing the setting applies on the next
+daemon start.
+
+A second `OPENRIG_HOME` on the same user account isn't an isolated test environment.
+Unless its `HOME` and `CODEX_HOME` also point inside it, its daemon still refreshes
+OpenRig's own skills in that account's `~/.claude/skills` and `~/.agents/skills`. With
+Codex hooks enabled, its managed setup can also update `~/.codex/config.toml` and, when
+present, `~/.codex/hooks.json` with OpenRig's activity hooks. That setup runs at daemon
+start and at later Codex launches, so a Codex home that several daemons use follows
+whichever set it up most recently. The startup "home isolation advisory" names which of
+these apply. For a test that needs its own OpenRig, use another machine, such as a VM
+or VPS.
+
+## Daemon start wait
+
+`rig daemon start` waits up to 180 seconds for the child it started to answer on its
+listeners. `rig config set daemon.start_readiness_wait_seconds <seconds>` (an integer from
+1 up to 2147464, the longest a Node timer can hold for the TUI's call) or
+`OPENRIG_DAEMON_START_READINESS_WAIT_SECONDS` sets that wait for later starts:
+`rig daemon start`, `rig start`, the auto-start of `rig up` and `rig context add`, and the
+TUI's start, which allows its own call that wait plus the probe, cleanup and a margin
+(when it can't read the setting, it allows the longest accepted wait).
+A running daemon isn't affected.
+When the wait runs out and the child is still alive, the start ends pending as before:
+the child is left running and the start reservation is kept, so inspect before retrying.
+Once that child is ready, run `rig daemon start` again: it finishes the pending start
+instead of starting another daemon. It checks that the reservation still names the child
+(the same boot and pid namespace, the start gone, the same process) and that the child
+passes the usual startup readiness, publishes `daemon.json` for it (or keeps a
+`daemon.json` that already describes it in full), and retires that start's reservation as
+`daemon-start.lock.finished-<inode>`. A `daemon.json` left by an earlier daemon that is no
+longer running (after a crash, for example) is replaced, as an ordinary start replaces it.
+The child keeps the settings it was launched with: this `rig daemon start` doesn't
+reconfigure its port, host or database.
+Readiness alone isn't always enough. A reservation written by an OpenRig before this
+change doesn't record the child's database, so the finish publishes only the database a
+`daemon.json` already names, or this start's own (`--db` or the configured path), and only
+while the child has that file open. On an OS that gives no boot ID (Windows), the
+reservation can't be matched to this boot, so the finish doesn't apply there.
+Its output reports the publication, the reservation and the readiness on separate lines.
+When publication succeeds but the reservation can't be archived, the output says
+`Reservation: kept` and why, the start doesn't fail, and the next `rig daemon start`
+retires it. When any check fails, it changes nothing and the start error says why.
+A wait shorter than the host needs only makes the start end pending sooner; it doesn't
+stop the child.
+Set the wait to what the host and its supervisor expect. A longer wait doesn't make a slow
+start faster.
 
 ## Custom settings and precedence
 

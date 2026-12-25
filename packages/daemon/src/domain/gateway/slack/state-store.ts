@@ -84,6 +84,21 @@ export class SeenStore {
     return new Set(parseLines(raw).map((r) => (r as SeenRecord).id).filter((id) => typeof id === "string"));
   }
 
+  /** Each id's latest status, for a reader that must tell why an id is seen ("seeded-at-enable" isn't "posted"). Empty
+   *  only when the file doesn't exist; a file that exists but can't be read throws, so "unknown" never reads as "none". */
+  statuses(): Map<string, string> {
+    let raw: string;
+    try {
+      raw = this.fsops.readFileSync(this.file);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return new Map();
+      throw error;
+    }
+    const out = new Map<string, string>();
+    for (const r of parseLines(raw) as SeenRecord[]) if (typeof r.id === "string") out.set(r.id, String(r.status));
+    return out;
+  }
+
   /** Append a seen record. MUST be called only after the guarded side effect succeeds. */
   mark(id: string, status: string): void {
     this.fsops.mkdirp(path.dirname(this.file));
@@ -387,6 +402,8 @@ export interface ThreadCoverage {
   nextRetryAt?: number;
   /** Whether nextRetryAt came from Slack's rate limit, which holds the whole method. */
   rateLimited?: boolean;
+  /** When Slack last answered thread_not_found (ms). Saved, so a restart doesn't ask again at once. */
+  notFoundAt?: number;
 }
 
 /** Scan boundaries for tracked threads, keyed `channel:thread_ts`. A separate file, so a channel
@@ -394,6 +411,8 @@ export interface ThreadCoverage {
 export class ThreadCoverageStore {
   constructor(private readonly file: string, private readonly fsops: StateFsOps = nodeStateFs) {}
 
+  /** Every saved thread checkpoint, or none if the file doesn't exist yet. Throws on a malformed file or checkpoint, so a
+   *  bad file is never overwritten. */
   read(): Record<string, ThreadCoverage> {
     const raw = readOptional(this.file, this.fsops);
     if (raw === undefined) return {};
@@ -403,7 +422,8 @@ export class ThreadCoverageStore {
       const start = slackMicros(c?.coverageStart), through = slackMicros(c?.coveredThrough);
       if (start === null || through === null || start > through ||
         (c.rateLimited !== undefined && typeof c.rateLimited !== "boolean") ||
-        (c.nextRetryAt !== undefined && (!Number.isFinite(c.nextRetryAt) || c.nextRetryAt < 0))) throw new Error("invalid thread checkpoint");
+        (c.nextRetryAt !== undefined && (!Number.isFinite(c.nextRetryAt) || c.nextRetryAt < 0)) ||
+        (c.notFoundAt !== undefined && (!Number.isFinite(c.notFoundAt) || c.notFoundAt < 0))) throw new Error("invalid thread checkpoint");
       if (c.pending) {
         const upper = slackMicros(c.pending.upper);
         if (upper === null || upper <= through) throw new Error("invalid pending interval");

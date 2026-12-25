@@ -10,7 +10,7 @@
 //   GET /api/skills/:id/files/read?path=<rel>        → file content
 //
 // Why this exists: see velocity-qa BLOCKING verdict for slice 28 C-final
-// (qitem-20260513045711-39ccfdf3) — on the founder-walk VM the daemon's
+// — on the founder-walk VM the daemon's
 // allowlist doesn't include the openrig source tree, so the prior
 // useLibrarySkills 3-path probe over /api/files/list couldn't reach
 // `packages/daemon/specs/agents/shared/skills`. Daemon-owned discovery
@@ -164,14 +164,20 @@ export function skillsRoutes(): Hono {
     const db = c.get("db" as never) as Database.Database | undefined;
     if (!db) return { error: "the daemon database is unavailable" } as const;
     const resolved = resolveSeat(db, session);
-    if (!resolved.ok) return { error: resolved.error, notFound: true } as const;
+    if (!resolved.ok) return { error: resolved.error, notFound: true, unsupportedRuntime: resolved.unsupportedRuntime } as const;
     const registry = c.get("sessionRegistry" as never) as SessionRegistry | undefined;
     const occupant = registry?.currentOccupantTenure(resolved.seat.nodeId)?.generationUuid ?? null;
     return { seat: resolved.seat, occupant } as const;
   };
 
   router.get("/seat", (c) => {
-    const ctx = seatContext(c, c.req.query("session"));
+    const session = c.req.query("session");
+    const ctx = seatContext(c, session);
+    // #2895 (b): reading a seat that keeps no seat skills is not a failure; the note says why there is nothing to list.
+    if ("unsupportedRuntime" in ctx && ctx.unsupportedRuntime) {
+      return c.json({ seat: { sessionName: session, runtime: ctx.unsupportedRuntime }, unsupported: true, note: ctx.error,
+        storage: null, skills: [], catalogDigest: null, occupant: null, delivery: null });
+    }
     if ("error" in ctx) return c.json({ error: ctx.error }, "notFound" in ctx ? 404 : 400);
     const store = c.get("settingsStore" as never) as SettingsStore | undefined;
     const line = store ? bootstrapLineChoice(store) : null;
@@ -211,10 +217,10 @@ export function skillsRoutes(): Hono {
     const pluginsDir = c.get("pluginsDir" as never) as string | undefined ?? getDefaultOpenRigPath("plugins");
     const mirrorRepoRoot = c.get("mirrorRepoRoot" as never) as string | undefined;
 
-    // OPR.0.7.0.13: each Claude seat's own skills, audited per seat (seat output, never a source).
+    // OPR.0.7.0.13: each Claude and Codex seat's own skills, audited per seat (seat output, never a source).
     const { listSeatSkillRoots } = await import("../domain/seat-skill-storage.js");
     const claudeResult = await discoverSkillsWithProvenance({ runtime: "claude-code", homedir, cwd, seatSkillRoots: listSeatSkillRoots() });
-    const codexResult = await discoverSkillsWithProvenance({ runtime: "codex", homedir, cwd });
+    const codexResult = await discoverSkillsWithProvenance({ runtime: "codex", homedir, cwd, seatSkillRoots: listSeatSkillRoots(undefined, "codex") });
 
     const seenPaths = new Set<string>();
     const allSkills: typeof claudeResult.skills = [];

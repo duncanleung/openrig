@@ -1,0 +1,804 @@
+// OPR.0.4.1.29 — rig auth secret-safe core.
+//
+// This module operates directly on the operator's Codex auth files in a Codex home. The `rig auth` CLI command uses
+// it, and the daemon uses its list, save and switch for `rig provider switch --seat`, on the home the seat runs on.
+// A token never reaches a returned value (below), so none can enter the daemon queue / SSE stream / SQLite / event log.
+//
+// SECRET INVARIANTS (non-negotiable): no auth/refresh/access token value is ever returned in, or used
+// to build, any human-facing string. Functions return STRUCTURED, non-secret result objects
+// (presence / mode / parseability / login-state / names / counts); the auth FILE is snapshotted as a
+// file (mode-guarded byte copy), never read into a printed value. CODEX_HOME defaults to $HOME/.codex
+// and is env-overridable (tests point it at a fixture); no personal/operator path is baked in.
+import path from "node:path";
+import { parseTomlRoot } from "./toml-tables.js";
+import { userInfo } from "node:os";
+
+/** The account's home from the OS account database. Unlike os.homedir() this does not echo
+ *  an empty $HOME back, so a HOME="" process still lands under the real home. Empty string
+ *  when the OS reports no home at all: the caller keeps the historical cwd-relative
+ *  ".codex" rather than erroring. */
+function accountHome(): string {
+  try { return userInfo().homedir ?? ""; } catch { return ""; }
+}
+import fs from "node:fs";
+import { windowsAuthFile } from "./windows-owned-text.js";
+import { createPrivateTextFile } from "./private-text-file.js";
+import { resolveCodexCommand } from "./windows-provider-command.js";
+import { readPlatformEnv } from "./platform-env.js";
+import { spawnSync } from "node:child_process";
+import { prepareWindowsJobProcess } from "./windows-job-process.js";
+
+/** Strict profile-name whitelist: alnum-led, then [A-Za-z0-9._-], 1..64 chars. Excludes /, \, ~,
+ *  leading dot, whitespace, control, and shell metacharacters. Fail closed. */
+const PROFILE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+export function validateProfileName(name: unknown): name is string {
+  return typeof name === "string" && name.length > 0 && name.length <= 64 && PROFILE_NAME_RE.test(name);
+}
+
+export interface CodexAuthPaths {
+  /** Codex state dir — CODEX_HOME or $HOME/.codex. */
+  codexHome: string;
+  /** Saved-profile dir (0700). */
+  profileDir: string;
+  /** Active auth file the Codex CLI reads (0600). */
+  activeAuth: string;
+  /** Product-native seat->profile metadata registry (0600). */
+  registryPath: string;
+}
+
+/** Resolve the Codex paths from an env map (default process.env). CODEX_HOME wins; else $HOME/.codex. */
+export function resolveCodexHome(env: NodeJS.ProcessEnv = process.env): CodexAuthPaths {
+  const selectedHome = readPlatformEnv(env, "HOME");
+  const selectedCodexHome = readPlatformEnv(env, "CODEX_HOME");
+  const home = selectedHome || accountHome();
+  const codexHome =
+    selectedCodexHome
+      ? selectedCodexHome
+      // HOME unset/empty (cron, systemd, some CI/container shells) must not yield a
+      // cwd-relative ".codex" — auth files stay under the account's home.
+      : path.join(home, ".codex");
+  return {
+    codexHome,
+    profileDir: path.join(codexHome, "auth-profiles"),
+    activeAuth: path.join(codexHome, "auth.json"),
+    registryPath: path.join(codexHome, "auth-seat-registry.tsv"),
+  };
+}
+
+// --- secret-safe fs helpers (no contents ever read into a returned/printed value) ---
+
+function lstatSafe(p: string): fs.Stats | null {
+  try {
+    return fs.lstatSync(p);
+  } catch {
+    return null;
+  }
+}
+
+function sourceStat(p: string): fs.Stats | fs.BigIntStats | null {
+  if (process.platform !== "win32") return lstatSafe(p);
+  try { return fs.lstatSync(p, { bigint: true }); } catch { return null; }
+}
+
+function isDir(p: string): boolean {
+  const st = lstatSafe(p);
+  return st !== null && st.isDirectory();
+}
+
+function isFile(p: string): boolean {
+  const st = lstatSafe(p);
+  return st !== null && st.isFile();
+}
+
+/** Octal permission string (e.g. "600") or null when the path is absent/unstatable. */
+export function codexAuthFileMode(p: string): string | null {
+  const st = lstatSafe(p);
+  if (st === null) return null;
+  // Keep the existing safety token in the API; on Windows it represents an
+  // owner-only protected DACL verified on the opened file, never POSIX mode bits.
+  if (process.platform === "win32") {
+    try { return windowsAuthFile("auth-mode", p).trim(); } catch { return "unsafe"; }
+  }
+  return (st.mode & 0o777).toString(8).padStart(3, "0");
+}
+
+/** A profile file is safe iff it exists, is a regular file (not a symlink — which could redirect us
+ *  out of the profile dir), has link count 1 (a hardlink shares an inode that may live outside the
+ *  profile dir), and lives directly in profileDir. */
+function isSafeProfileFile(p: string, profileDir: string): boolean {
+  const st = lstatSafe(p);
+  if (st === null || st.isSymbolicLink() || !st.isFile() || st.nlink !== 1) return false;
+  return path.dirname(p) === profileDir;
+}
+
+/** True iff `dir` really resolves INSIDE realpath(codexHome). realpath follows every symlink in the
+ *  chain, so a symlinked parent (e.g. an auth-profiles dir pointing outside) resolves out and is
+ *  rejected — a lexical startsWith would be fooled. Returns false if either path can't be resolved. */
+function realDirContained(dir: string, codexHome: string): boolean {
+  try {
+    const root = fs.realpathSync(codexHome);
+    const resolved = fs.realpathSync(dir);
+    const relative = path.relative(root, resolved);
+    return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+  } catch {
+    return false;
+  }
+}
+
+/** A destination we are about to write SECRET bytes onto is safe to replace iff it is absent, or a
+ *  regular file (not a symlink) with link count 1. A symlink redirects the write; a hardlink (nlink>1)
+ *  shares an inode that may live outside CODEX_HOME — writing through either leaks secret bytes out. */
+function destReplaceable(p: string): boolean {
+  const st = lstatSafe(p);
+  if (st === null) return true;
+  return !st.isSymbolicLink() && st.isFile() && st.nlink === 1;
+}
+
+/** fd-first copy of `source` onto `dest` (OPR.0.4.3.23 secret-boundary B1 hardening). Closes the
+ *  check-then-use gap that a path-based copy leaves open: an earlier lstat guard, then a copy that
+ *  re-resolves the SOURCE PATH, can be redirected by an inode swap in the window (a crash, or a
+ *  concurrent legitimate rig on the same auth home) — reading the wrong inode, a torn file, or briefly
+ *  leaving a wider-than-0600 temp (CERT FIO45-C). Path-based pre-checks cannot close that race, so the
+ *  authoritative check moves onto the OPENED fd:
+ *   (1) SOURCE: openSync with O_NOFOLLOW (a final-component symlink swap fails closed), then fstat ON
+ *       THE FD and validate the opened inode (regular file, nlink === 1 — a hardlink shares an inode
+ *       that may live outside the boundary), and — when the caller passes its earlier lstat — confirm
+ *       dev/ino still match (the inode was not swapped in the window). Read bytes FROM the fd; the
+ *       source path is never re-resolved after the open.
+ *   (2) DEST: openSync the temp with O_CREAT|O_EXCL (fresh inode; never a pre-existing hardlink/symlink)
+ *       at 0600 AT creation (removes the create-then-chmod window), fchmod on the fd to pin 0600
+ *       regardless of umask, write the source bytes, fsync, then renameSync as the SOLE atomic publish
+ *       (a crash BEFORE the rename leaves the prior dest byte-intact — a strength we preserve).
+ *  The temp stays co-located in dest's dir so the rename never crosses devices. The transient byte
+ *  buffer is the only time secret bytes touch JS memory; it is never printed and is scrubbed in
+ *  `finally`. Caller must still have verified dest's parent containment and that dest is replaceable
+ *  (the lstat pre-checks stay as cheap fail-fast; this fd validation is the authoritative layer).
+ *  Exported for the fd-first / crash-safety leak-hunt tests. */
+export function copyOntoFresh(
+  source: string,
+  dest: string,
+  expectSrc?: { dev: number | bigint; ino: number | bigint },
+): boolean {
+  if (process.platform === "win32") {
+    if (expectSrc && [expectSrc.dev, expectSrc.ino].some(value => typeof value === "number" && !Number.isSafeInteger(value))) return false;
+    try { windowsAuthFile("auth-copy", source, dest, expectSrc); return true; } catch { return false; }
+  }
+  const tmp = `${dest}.tmp-${process.pid}`;
+  // O_NOFOLLOW fails the open closed if a final-component symlink was swapped in. (O_CLOEXEC is omitted:
+  // it is undefined on macOS Node and absent from @types/node, and no child process is spawned during
+  // this fd's synchronous lifetime, so close-on-exec would be a no-op here.)
+  const NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
+  let srcFd = -1;
+  let destFd = -1;
+  let data: Buffer | null = null;
+  try {
+    try {
+      fs.rmSync(tmp, { force: true }); // clear any stale temp so the O_EXCL create below succeeds
+    } catch {
+      /* ignore */
+    }
+    // (1) fd-first source read: open, then validate ON THE FD — never re-resolve the source path.
+    srcFd = fs.openSync(source, fs.constants.O_RDONLY | NOFOLLOW);
+    const st = fs.fstatSync(srcFd);
+    if (!st.isFile() || st.nlink !== 1) return false; // authoritative: regular file, single link
+    if (expectSrc && (st.dev !== expectSrc.dev || st.ino !== expectSrc.ino)) return false; // swapped in the window
+    const size = st.size;
+    data = Buffer.allocUnsafe(size);
+    let read = 0;
+    while (read < size) {
+      const n = fs.readSync(srcFd, data, read, size - read, read);
+      if (n === 0) break;
+      read += n;
+    }
+    if (read !== size) return false; // torn/truncated read (the source changed under us) → fail safe
+    // (2) fd-first dest temp: fresh inode (O_EXCL), 0600 AT creation, byte-copy, fsync, atomic rename.
+    destFd = fs.openSync(tmp, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | NOFOLLOW, 0o600);
+    fs.fchmodSync(destFd, 0o600); // pin 0600 on the fd regardless of umask (no path chmod window)
+    let written = 0;
+    while (written < size) {
+      written += fs.writeSync(destFd, data, written, size - written);
+    }
+    fs.fsyncSync(destFd); // durability before the sole atomic publish
+    fs.closeSync(destFd);
+    destFd = -1;
+    fs.renameSync(tmp, dest); // atomic dir-entry swap; any old dest inode is unlinked, never written
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (srcFd >= 0) {
+      try {
+        fs.closeSync(srcFd);
+      } catch {
+        /* ignore */
+      }
+    }
+    if (destFd >= 0) {
+      try {
+        fs.closeSync(destFd);
+      } catch {
+        /* ignore */
+      }
+    }
+    if (data) data.fill(0); // scrub the secret bytes out of the transient JS buffer
+    try {
+      fs.rmSync(tmp, { force: true }); // remove any orphan temp (no-op after a successful rename)
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function countProfiles(profileDir: string): number {
+  try {
+    return fs.readdirSync(profileDir).filter((n) => n.endsWith(".json") && isFile(path.join(profileDir, n))).length;
+  } catch {
+    return 0;
+  }
+}
+
+/** True iff the string contains a control character (<=0x1f or 0x7f), incl. tab/newline/CR which would
+ *  corrupt a TSV row. Printable chars (spaces, hyphens, '@', '/') are allowed. Regex-free on purpose. */
+function hasControlChar(v: string): boolean {
+  for (let i = 0; i < v.length; i++) {
+    const c = v.charCodeAt(i);
+    if (c <= 0x1f || c === 0x7f) return true;
+  }
+  return false;
+}
+
+export interface CodexAuthDeps {
+  /** Resolve the Codex login state using EXIT CODE ONLY — never the external command's stdout/stderr
+   *  (any future codex version could print a token there). Default: spawn `codex login status` with
+   *  stdio ignored and map the exit code. Injectable for hermetic tests. */
+  loginStatus?: (codexHome: string) => "logged_in" | "not_logged_in" | "unavailable";
+}
+
+/** Default login-state probe: exit code only, output never captured (stdio: ignore = no leak path). */
+function defaultLoginStatus(codexHome: string): "logged_in" | "not_logged_in" | "unavailable" {
+  const env = { ...process.env, CODEX_HOME: codexHome };
+  let launch: ReturnType<typeof resolveCodexCommand>;
+  try { launch = resolveCodexCommand(env); } catch { return "unavailable"; }
+  let probe: ReturnType<typeof prepareWindowsJobProcess> | undefined;
+  try {
+    const args = [...launch.prefix, "login", "status"];
+    if (process.platform === "win32") probe = prepareWindowsJobProcess(launch.command, args, { env });
+    const r = spawnSync(probe?.file ?? launch.command, probe?.args ?? args, {
+      ...probe?.options, stdio: "ignore", env: probe?.options.env ?? env, windowsHide: true,
+      ...(probe ? { timeout: 5000, killSignal: "SIGKILL" as const } : {}),
+    });
+    // 125 also names a native helper failure; it cannot prove a signed-out CLI.
+    if (r.error || (probe && r.status === 125)) return "unavailable";
+    return r.status === 0 ? "logged_in" : "not_logged_in";
+  } catch { return "unavailable"; }
+  finally { probe?.dispose(); }
+}
+
+export interface AuthStatusResult {
+  codexHome: string;
+  codexHomePresent: boolean;
+  profileDirPresent: boolean;
+  activeAuthPresent: boolean;
+  activeAuthMode: string | null;
+  activeAuthModeSafe: boolean | "unknown";
+  profileCount: number;
+  loginStatus: "logged_in" | "not_logged_in" | "unavailable";
+}
+
+/** Report auth-file presence/mode/safety + profile count + login-state. NEVER reads token contents. */
+export function authStatus(paths: CodexAuthPaths, deps: CodexAuthDeps = {}): AuthStatusResult {
+  const activeAuthPresent = isFile(paths.activeAuth);
+  const activeAuthMode = activeAuthPresent ? codexAuthFileMode(paths.activeAuth) : null;
+  return {
+    codexHome: paths.codexHome,
+    codexHomePresent: isDir(paths.codexHome),
+    profileDirPresent: isDir(paths.profileDir),
+    activeAuthPresent,
+    activeAuthMode,
+    activeAuthModeSafe: activeAuthMode === null ? "unknown" : activeAuthMode === "600",
+    profileCount: countProfiles(paths.profileDir),
+    loginStatus: (deps.loginStatus ?? defaultLoginStatus)(paths.codexHome),
+  };
+}
+
+export type AuthValidateResult =
+  | { ok: true; name: string; path: string; mode: string }
+  | {
+      ok: false;
+      reason: "invalid_profile" | "missing_profile" | "unsafe_path" | "unsafe_permissions" | "malformed_json" | "parse_check_unavailable";
+    };
+
+/** Validate a saved profile: name whitelist -> safe regular file -> 0600 -> JSON parseable. The
+ *  parse is in-memory and the result is discarded; on failure we return a FIXED reason and never the
+ *  JSON.parse error (its message can include a snippet of the file = a secret). */
+export function authValidate(paths: CodexAuthPaths, name: string): AuthValidateResult {
+  if (!validateProfileName(name)) return { ok: false, reason: "invalid_profile" };
+  const target = path.join(paths.profileDir, `${name}.json`);
+  if (lstatSafe(target) === null) return { ok: false, reason: "missing_profile" };
+  // Safe regular file (no symlink/hardlink) AND a profile dir that really resolves inside CODEX_HOME.
+  if (!isSafeProfileFile(target, paths.profileDir) || !realDirContained(paths.profileDir, paths.codexHome)) {
+    return { ok: false, reason: "unsafe_path" };
+  }
+  if (codexAuthFileMode(target) !== "600") return { ok: false, reason: "unsafe_permissions" };
+  let content: string;
+  try {
+    if (process.platform === "win32") {
+      const bytes = Buffer.from(windowsAuthFile("auth-read", target), "base64");
+      try { content = bytes.toString("utf8"); } finally { bytes.fill(0); }
+    } else content = fs.readFileSync(target, "utf8");
+  } catch {
+    return { ok: false, reason: "parse_check_unavailable" };
+  }
+  try {
+    JSON.parse(content);
+  } catch {
+    // Intentionally ignore the error object — its message can echo file content (a secret).
+    return { ok: false, reason: "malformed_json" };
+  }
+  return { ok: true, name, path: target, mode: "600" };
+}
+
+/** `cli_auth_credentials_store` from a Codex home's config.toml (top-level keys only): the value, null when the file or
+ *  key is absent, undefined when the file can't be read or parsed. Codex keeps the login in auth.json only for the file store. */
+export function codexCredentialStore(codexHome: string): string | null | undefined {
+  let text: string;
+  try { text = fs.readFileSync(path.join(codexHome, "config.toml"), "utf8"); } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? null : undefined;
+  }
+  const root = parseTomlRoot(text.split("\n"));
+  if (root === null) return undefined;
+  const store = root.cli_auth_credentials_store;
+  return typeof store === "string" ? store : null;
+}
+
+export type AuthSaveResult =
+  /** `replaced`: a profile of that name was there before, and this save replaced it. */
+  | { ok: true; name: string; path: string; mode: string; replaced: boolean }
+  /** `store`: with no active auth.json, the home's cli_auth_credentials_store when it names another store than the file. */
+  | { ok: false; reason: "invalid_profile" | "not_configured" | "unsafe_path" | "io_error"; store?: string };
+
+/** Snapshot the active auth file into a named profile (0600 file in the 0700 profile dir). Byte-copy
+ *  via copyFileSync — contents never enter JS memory; result reports name/path/mode only. */
+export function authSave(paths: CodexAuthPaths, name: string): AuthSaveResult {
+  if (!validateProfileName(name)) return { ok: false, reason: "invalid_profile" };
+  const srcStat = sourceStat(paths.activeAuth);
+  if (srcStat === null || !srcStat.isFile()) {
+    const store = codexCredentialStore(paths.codexHome);
+    return { ok: false, reason: "not_configured", ...(store && store !== "file" ? { store } : {}) };
+  }
+  const target = path.join(paths.profileDir, `${name}.json`);
+  // Refuse a symlinked profile-dir BEFORE mkdir/chmod so we never follow it out of CODEX_HOME or
+  // mutate the outside target's mode.
+  const pdStat = lstatSafe(paths.profileDir);
+  if (pdStat !== null && pdStat.isSymbolicLink()) return { ok: false, reason: "unsafe_path" };
+  try {
+    if (process.platform === "win32") {
+      fs.mkdirSync(paths.codexHome, { recursive: true });
+      windowsAuthFile("auth-directory", paths.profileDir);
+    } else {
+      fs.mkdirSync(paths.profileDir, { recursive: true });
+      fs.chmodSync(paths.profileDir, 0o700);
+    }
+  } catch {
+    return { ok: false, reason: "io_error" };
+  }
+  // Parent must REALLY resolve inside CODEX_HOME (defeats a symlinked auth-profiles parent), and the
+  // existing target must not be a symlink/hardlink/non-regular file (defeats writing secret bytes
+  // through an inode that lives outside CODEX_HOME).
+  if (!realDirContained(paths.profileDir, paths.codexHome)) return { ok: false, reason: "unsafe_path" };
+  if (!destReplaceable(target)) return { ok: false, reason: "unsafe_path" };
+  const replaced = lstatSafe(target) !== null;
+  // Thread the earlier lstat so copyOntoFresh can confirm the opened fd is still the same inode
+  // (dev/ino) it was checked as — a swap of the active auth in the check-then-use window fails safe.
+  if (!copyOntoFresh(paths.activeAuth, target, { dev: srcStat.dev, ino: srcStat.ino })) return { ok: false, reason: "io_error" };
+  return { ok: true, name, path: target, mode: "600", replaced };
+}
+
+export type AuthSwitchResult =
+  | { ok: true; name: string; activePath: string; mode: string; note: string }
+  | { ok: false; reason: "invalid_profile" | "missing_profile" | "unsafe_path" | "unsafe_permissions" | "io_error" };
+
+/** Activate a saved profile (copy it onto the active auth at 0600). Refuses to widen perms over an
+ *  existing unsafe active file. Byte-copy; no content echoed. */
+export function authSwitch(paths: CodexAuthPaths, name: string): AuthSwitchResult {
+  if (!validateProfileName(name)) return { ok: false, reason: "invalid_profile" };
+  const source = path.join(paths.profileDir, `${name}.json`);
+  const srcStat = sourceStat(source);
+  if (srcStat === null) return { ok: false, reason: "missing_profile" };
+  if (!isSafeProfileFile(source, paths.profileDir)) return { ok: false, reason: "unsafe_path" };
+  // Destination guard: a symlink/non-regular OR hardlinked (nlink>1) active auth would let the copy
+  // write the selected profile's SECRET bytes THROUGH an inode living outside CODEX_HOME. Refuse it
+  // (isFile() is false for a symlink, so the old isFile-gated check silently missed both cases).
+  if (!destReplaceable(paths.activeAuth)) return { ok: false, reason: "unsafe_path" };
+  if (isFile(paths.activeAuth)) {
+    const m = codexAuthFileMode(paths.activeAuth);
+    if (m !== null && m !== "600") return { ok: false, reason: "unsafe_permissions" };
+  }
+  try {
+    fs.mkdirSync(paths.codexHome, { recursive: true });
+  } catch {
+    return { ok: false, reason: "io_error" };
+  }
+  if (!realDirContained(paths.codexHome, paths.codexHome)) return { ok: false, reason: "unsafe_path" };
+  // dev/ino continuity: the opened profile fd must still be the inode we checked (swap in the window fails safe).
+  if (!copyOntoFresh(source, paths.activeAuth, { dev: srcStat.dev, ino: srcStat.ino })) return { ok: false, reason: "io_error" };
+  return {
+    ok: true,
+    name,
+    activePath: paths.activeAuth,
+    mode: "600",
+    note: "live Codex sessions do not switch accounts in place; restart the affected seats to pick up the new profile.",
+  };
+}
+
+/** List saved profile names (safe regular *.json files in the profile dir), sorted. No contents read.
+ *  Refuses to list through a symlinked / out-of-tree profile dir (returns []), so a redirected parent
+ *  never exposes file names from outside CODEX_HOME. */
+export function authList(paths: CodexAuthPaths): string[] {
+  if (!realDirContained(paths.profileDir, paths.codexHome)) return [];
+  try {
+    return fs
+      .readdirSync(paths.profileDir)
+      .filter((n) => n.endsWith(".json") && isSafeProfileFile(path.join(paths.profileDir, n), paths.profileDir))
+      .map((n) => n.slice(0, -".json".length))
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+export type AuthSignOutResult =
+  | {
+      ok: true;
+      /** "absent" when the selected file is gone; "unchecked" when its login could not be identified, so nothing was changed. */
+      target: "profile" | "active" | "absent" | "unchecked";
+      /** "incomplete" when anything was left unchecked or not removed; "absent" when the selected file is gone. */
+      outcome: "signed_out" | "incomplete" | "absent";
+      removedActive: boolean;
+      removedProfiles: string[];
+      /** Copies of the login that couldn't be removed (named by their place in the home). */
+      notRemoved: string[];
+      /** Saved profiles kept because they hold another login (another person, workspace or API key). */
+      keptProfiles: number;
+      /** Absent target only: saved profiles left in the home, not checked, since there was no login to compare them with. */
+      savedProfiles?: number;
+      /** Entries kept because whose login they hold couldn't be checked: not a plain file, unreadable, not a login, or a
+       *  login without the person or workspace needed to tell it apart. */
+      unchecked: string[];
+      note: string;
+    }
+  | { ok: false; reason: "invalid_profile" };
+
+export const SIGN_OUT_NOTE = "Checked locations: auth.json and auth-profiles/*.json in this Codex home. Other locations are not scanned. "
+  + "This local cleanup doesn't revoke the login at OpenAI. "
+  + "Native Codex logout, this local cleanup and revocation at the provider are separate operations.";
+
+/** A candidate login file's bytes, read through one descriptor opened without following a link and checked to be a plain,
+ *  single-link file, with the inode it was read from; null otherwise. The caller scrubs the buffer. */
+function readLoginFile(p: string): { bytes: Buffer; dev: number; ino: number } | null {
+  let fd = -1;
+  try {
+    const before = lstatSafe(p);
+    if (!before?.isFile() || before.nlink !== 1) return null;
+    // A non-regular entry must not wait for a writer, including one replacing the file after this check.
+    fd = fs.openSync(p, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+    const st = fs.fstatSync(fd);
+    return st.isFile() && st.nlink === 1 ? { bytes: fs.readFileSync(fd), dev: st.dev, ino: st.ino } : null;
+  } catch { return null; } finally { if (fd >= 0) try { fs.closeSync(fd); } catch { /* ignore */ } }
+}
+
+/** Whose login a Codex auth file holds: the ChatGPT workspace (tokens.account_id, else the id_token's chatgpt_account_id;
+ *  null when neither) and the person in it, read from the id_token's auth claims as Codex reads them (chatgpt_user_id,
+ *  else user_id; null when the record has none or the token doesn't decode). null for an API-key login, undefined when it
+ *  cannot identify a login. In memory only; never returned or printed. */
+function loginIdentity(bytes: Buffer): { workspace: string | null; person: string | null } | null | undefined {
+  try {
+    const login = JSON.parse(bytes.toString("utf8")) as {
+      tokens?: { account_id?: unknown; id_token?: unknown; access_token?: unknown; refresh_token?: unknown }; OPENAI_API_KEY?: unknown } | null;
+    const tokens = login?.tokens;
+    const claims = tokenAuthClaims(tokens?.id_token);
+    // Codex fills account_id from the id_token's chatgpt_account_id at login, and may store it as null.
+    const workspace = nonEmpty(tokens?.account_id) ?? nonEmpty(claims?.chatgpt_account_id);
+    const person = nonEmpty(typeof claims?.chatgpt_user_id === "string" ? claims.chatgpt_user_id : claims?.user_id);
+    if (workspace !== null || [tokens?.id_token, tokens?.access_token, tokens?.refresh_token].some((t) => nonEmpty(t) !== null)) return { workspace, person };
+    return nonEmpty(login?.OPENAI_API_KEY) !== null ? null : undefined;
+  } catch { return undefined; }
+}
+
+function nonEmpty(v: unknown): string | null {
+  return typeof v === "string" && v.length > 0 ? v : null;
+}
+
+/** The id_token payload's "https://api.openai.com/auth" claims; null when it doesn't decode as Codex decodes it. */
+function tokenAuthClaims(idToken: unknown): { chatgpt_user_id?: unknown; user_id?: unknown; chatgpt_account_id?: unknown } | null {
+  const parts = typeof idToken === "string" ? idToken.split(".") : [];
+  if (parts.length !== 3 || parts.some((p) => p.length === 0)) return null;
+  try {
+    const payload = Buffer.from(parts[1]!, "base64url");
+    // Buffer's decoder is forgiving; Codex requires canonical URL_SAFE_NO_PAD.
+    if (payload.toString("base64url") !== parts[1]) return null;
+    const auth = (JSON.parse(payload.toString("utf8")) as Record<string, unknown> | null)?.["https://api.openai.com/auth"];
+    return auth && typeof auth === "object" ? auth as { chatgpt_user_id?: unknown; user_id?: unknown; chatgpt_account_id?: unknown } : null;
+  } catch { return null; }
+}
+
+/** Sign out one login from one Codex home: remove the active auth.json and every saved profile holding the same login,
+ *  whatever saved it (rig auth save, a provider switch's before-switch copy, or a sign-in page's account pool). The login
+ *  is the named profile's, or the active auth.json's when none is named. Same login means the same person in the same
+ *  ChatGPT workspace (tokens.account_id, else the id_token's chatgpt_account_id, as Codex fills it), so a refreshed copy
+ *  counts and a colleague's login in that workspace stays. When a person or workspace needed to tell two logins apart is
+ *  missing, only the selected file and byte-identical copies go, and the logins it can't tell apart stay as unchecked. An
+ *  API-key login matches only byte-identical copies. Other logins, other homes and
+ *  anything not read as a login stay. Anything unchecked or not removed makes the outcome incomplete. Nothing is
+ *  revoked at the provider (SIGN_OUT_NOTE). A sign-in page keeping its own account pool in this store should match by
+ *  the same rule; change them together. */
+export function authSignOut(paths: CodexAuthPaths, profile?: string): AuthSignOutResult {
+  if (profile !== undefined && !validateProfileName(profile)) return { ok: false, reason: "invalid_profile" };
+  const targetPath = profile === undefined ? paths.activeAuth : path.join(paths.profileDir, `${profile}.json`);
+  const result = { ok: true as const, target: (profile === undefined ? "active" : "profile") as "profile" | "active",
+    outcome: "signed_out" as "signed_out" | "incomplete", removedActive: false, removedProfiles: [] as string[], notRemoved: [] as string[],
+    keptProfiles: 0, unchecked: [] as string[], note: SIGN_OUT_NOTE };
+  const targetLabel = profile === undefined ? "auth.json" : `auth-profiles/${profile}.json`;
+  const uncheckedTarget = (label = targetLabel): AuthSignOutResult => ({ ...result, target: "unchecked", outcome: "incomplete",
+    unchecked: [...new Set([...result.unchecked, label])] });
+  // A profile folder that is a link, or resolves outside the home, is never listed or read through: it is named unchecked.
+  // Recheck at each use: the folder can change after the selected or a candidate file was read.
+  // Once observed unchecked, leave it alone for the rest of this operation and name it only once.
+  let uncheckedProfiles = false;
+  const profileDirUnchecked = (): boolean => {
+    if (!uncheckedProfiles) {
+      const dir = lstatSafe(paths.profileDir);
+      if (dir !== null && (dir.isSymbolicLink() || !realDirContained(paths.profileDir, paths.codexHome))) {
+        uncheckedProfiles = true;
+        result.unchecked.push("auth-profiles/");
+      }
+    }
+    return uncheckedProfiles;
+  };
+  if (profileDirUnchecked() && profile !== undefined) return uncheckedTarget("auth-profiles/");
+  try { fs.lstatSync(targetPath); } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR"
+      ? { ...result, target: "absent", outcome: "absent", ...(profileDirUnchecked() ? {} : { savedProfiles: authList(paths).length }) } : uncheckedTarget();
+  }
+  const read = readLoginFile(targetPath);
+  if (read === null) return uncheckedTarget();
+  const target = read.bytes, id = loginIdentity(target);
+  if (id === undefined) { target.fill(0); return uncheckedTarget(); }
+  const candidates: Array<{ file: string; name: string | null; label: string }> = [];
+  if (lstatSafe(paths.activeAuth) !== null) candidates.push({ file: paths.activeAuth, name: null, label: "auth.json" });
+  if (!profileDirUnchecked()) try {
+    for (const n of fs.readdirSync(paths.profileDir).filter((f) => f.endsWith(".json")).sort()) {
+      candidates.push({ file: path.join(paths.profileDir, n), name: n.slice(0, -".json".length), label: `auth-profiles/${n}` });
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") result.unchecked.push("auth-profiles/");
+  }
+  // The selected file was already read. Use the listed name that is that same file (another spelling of it on a
+  // case-insensitive volume), or keep its identity even if it disappeared from the listing.
+  const selected = candidates.find((c) => c.file === targetPath)
+    ?? candidates.find((c) => {
+      if (c.name !== null && profileDirUnchecked()) return false;
+      const st = lstatSafe(c.file); return st !== null && st.dev === read.dev && st.ino === read.ino;
+    });
+  if (!selected) candidates.push({ file: targetPath, name: profile ?? null, label: targetLabel });
+  const selectedFile = selected?.file ?? targetPath;
+  try {
+    for (const c of candidates) {
+      if (c.name !== null && profileDirUnchecked()) continue;
+      const copy: ReturnType<typeof readLoginFile> = c.file === selectedFile ? read : readLoginFile(c.file);
+      if (copy === null) { result.unchecked.push(c.label); continue; }
+      if (c.name !== null && profileDirUnchecked()) {
+        if (copy !== read) copy.bytes.fill(0);
+        continue;
+      }
+      const held = loginIdentity(copy.bytes);
+      let same: boolean, unclassified = held === undefined;
+      if (id === null) same = copy.bytes.equals(target);
+      else if (!held) same = false;
+      // Another login: a known workspace or a known person differs.
+      else if ((id.workspace !== null && held.workspace !== null && held.workspace !== id.workspace)
+        || (id.person !== null && held.person !== null && held.person !== id.person)) same = false;
+      // The same login: the same known workspace and the same known person.
+      else if (id.workspace !== null && held.workspace !== null && id.person !== null && held.person !== null) same = true;
+      else { same = copy.bytes.equals(target); unclassified = !same; }   // not enough to tell: identical copies only
+      if (copy !== read) copy.bytes.fill(0);
+      if (!same) {
+        if (unclassified) result.unchecked.push(c.label);
+        else if (c.name !== null) result.keptProfiles++;
+        continue;
+      }
+      // Remove the file that was read: one swapped in since (another inode) is left alone and named.
+      const now = lstatSafe(c.file);
+      if (now === null || !now.isFile() || now.nlink !== 1 || now.dev !== copy.dev || now.ino !== copy.ino) { result.notRemoved.push(c.label); continue; }
+      if (c.name !== null && profileDirUnchecked()) continue;
+      try { fs.unlinkSync(c.file); } catch { result.notRemoved.push(c.label); continue; }
+      if (c.name === null) result.removedActive = true; else result.removedProfiles.push(c.name);
+    }
+  } finally { target.fill(0); }
+  if (result.unchecked.length || result.notRemoved.length) result.outcome = "incomplete";
+  return result;
+}
+
+// --- Auth-B: seat -> profile METADATA registry (product-native; NO resume_token per orch D2) ---
+
+/** Stated in command output + docs: a seat label is metadata, never proof of a live account. */
+export const SEAT_REGISTRY_DISCLAIMER =
+  "Seat labels are metadata only; they do NOT prove a running session is actually using that account/profile.";
+
+// 6 columns; NO resume_token (a print surface is the worst place to hold a secret-class token).
+const SEAT_COLUMNS = ["seat", "rig", "runtime", "cwd", "auth_profile", "updated_ts"] as const;
+const SEAT_HEADER = SEAT_COLUMNS.join("\t");
+const SEAT_TAB_COUNT = SEAT_COLUMNS.length - 1;
+
+export interface SeatRow {
+  seat: string;
+  rig: string;
+  runtime: string;
+  cwd: string;
+  authProfile: string;
+  updatedTs: string;
+}
+
+export interface SeatSetFields {
+  seat: string;
+  rig: string;
+  runtime: string;
+  cwd?: string;
+  authProfile?: string;
+}
+
+function isSafeRegistryFile(p: string): boolean {
+  const st = lstatSafe(p);
+  return st !== null && !st.isSymbolicLink() && st.isFile();
+}
+
+/** Reject empty + any control character (covers tab/newline/CR, which would corrupt the TSV). */
+function validRegistryField(v: string): boolean {
+  return v.length > 0 && !hasControlChar(v);
+}
+
+function rawRegistryLines(registryPath: string): string[] {
+  let text: string;
+  try {
+    text = fs.readFileSync(registryPath, "utf8");
+  } catch {
+    return [];
+  }
+  const out: string[] = [];
+  let first = true;
+  for (const line of text.split(/\r?\n/)) {
+    if (line === "" || line.startsWith("#")) continue;
+    if (first) {
+      first = false; // skip header
+      continue;
+    }
+    out.push(line);
+  }
+  return out;
+}
+
+function rowMalformed(line: string): boolean {
+  const tabs = (line.match(/\t/g) ?? []).length;
+  if (tabs !== SEAT_TAB_COUNT) return true;
+  return line.split("\t")[0] === "";
+}
+
+function parseRow(line: string): SeatRow {
+  // Callers pre-filter via rowMalformed (guaranteed 6 fields); ?? "" satisfies strict indexing.
+  const f = line.split("\t");
+  return {
+    seat: f[0] ?? "",
+    rig: f[1] ?? "",
+    runtime: f[2] ?? "",
+    cwd: f[3] ?? "",
+    authProfile: f[4] ?? "",
+    updatedTs: f[5] ?? "",
+  };
+}
+
+export type SeatSetResult =
+  | { ok: true; seat: string; registryPath: string; mode: string; disclaimer: string }
+  | { ok: false; reason: "invalid_seat" | "invalid_rig" | "invalid_runtime" | "invalid_cwd" | "invalid_profile" | "unsafe_path" | "io_error" };
+
+/** Atomic upsert of a seat metadata row (tmp + rename). Drops pre-existing malformed rows rather than
+ *  re-emitting fabricated metadata. `now` is injectable for deterministic tests. */
+export function authSeatSet(
+  paths: CodexAuthPaths,
+  fields: SeatSetFields,
+  now: () => string = () => new Date().toISOString(),
+): SeatSetResult {
+  if (!validRegistryField(fields.seat)) return { ok: false, reason: "invalid_seat" };
+  if (!validRegistryField(fields.rig)) return { ok: false, reason: "invalid_rig" };
+  if (fields.runtime !== "codex") return { ok: false, reason: "invalid_runtime" }; // v0 whitelist
+  const cwd = fields.cwd && fields.cwd.length > 0 ? fields.cwd : "unknown";
+  if (!validRegistryField(cwd)) return { ok: false, reason: "invalid_cwd" };
+  const profile = fields.authProfile && fields.authProfile.length > 0 ? fields.authProfile : "unknown";
+  if (profile !== "unknown" && !validateProfileName(profile)) return { ok: false, reason: "invalid_profile" };
+
+  if (lstatSafe(paths.registryPath) !== null && !isSafeRegistryFile(paths.registryPath)) {
+    return { ok: false, reason: "unsafe_path" };
+  }
+  const kept = rawRegistryLines(paths.registryPath)
+    .filter((l) => !rowMalformed(l))
+    .filter((l) => l.split("\t")[0] !== fields.seat);
+  const newRow = [fields.seat, fields.rig, "codex", cwd, profile, now()].join("\t");
+  const body = [SEAT_HEADER, ...kept, newRow].join("\n") + "\n";
+
+  const tmp = `${paths.registryPath}.${process.pid}.tmp`;
+  try {
+    fs.mkdirSync(path.dirname(paths.registryPath), { recursive: true });
+    if (process.platform === "win32") createPrivateTextFile(tmp, body);
+    else {
+      fs.writeFileSync(tmp, body, { mode: 0o600 });
+      fs.chmodSync(tmp, 0o600);
+    }
+    fs.renameSync(tmp, paths.registryPath);
+    if (process.platform !== "win32") fs.chmodSync(paths.registryPath, 0o600);
+  } catch {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      /* ignore */
+    }
+    return { ok: false, reason: "io_error" };
+  }
+  return { ok: true, seat: fields.seat, registryPath: paths.registryPath, mode: "600", disclaimer: SEAT_REGISTRY_DISCLAIMER };
+}
+
+/** List well-formed seat rows (malformed rows skipped). */
+export function authSeatsList(paths: CodexAuthPaths): SeatRow[] {
+  return rawRegistryLines(paths.registryPath)
+    .filter((l) => !rowMalformed(l))
+    .map(parseRow);
+}
+
+export type SeatShowResult = { ok: true; row: SeatRow } | { ok: false; reason: "invalid_seat" | "missing_seat" | "unsafe_path" };
+
+export function authSeatShow(paths: CodexAuthPaths, seat: string): SeatShowResult {
+  if (!validRegistryField(seat)) return { ok: false, reason: "invalid_seat" };
+  if (lstatSafe(paths.registryPath) !== null && !isSafeRegistryFile(paths.registryPath)) {
+    return { ok: false, reason: "unsafe_path" };
+  }
+  const row = authSeatsList(paths).find((r) => r.seat === seat);
+  return row ? { ok: true, row } : { ok: false, reason: "missing_seat" };
+}
+
+export interface SeatsReport {
+  registryPresent: boolean;
+  registryMode: string | null;
+  registryModeSafe: boolean | "unknown";
+  total: number;
+  known: number;
+  unknown: number;
+  malformed: number;
+}
+
+export function authSeatsReport(paths: CodexAuthPaths): SeatsReport {
+  const present = isFile(paths.registryPath);
+  const mode = present ? codexAuthFileMode(paths.registryPath) : null;
+  let total = 0;
+  let known = 0;
+  let unknown = 0;
+  let malformed = 0;
+  for (const line of rawRegistryLines(paths.registryPath)) {
+    if (rowMalformed(line)) {
+      malformed += 1;
+      continue;
+    }
+    total += 1;
+    const profile = line.split("\t")[4];
+    if (!profile || profile === "unknown") unknown += 1;
+    else known += 1;
+  }
+  return {
+    registryPresent: present,
+    registryMode: mode,
+    registryModeSafe: mode === null ? "unknown" : mode === "600",
+    total,
+    known,
+    unknown,
+    malformed,
+  };
+}

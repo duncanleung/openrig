@@ -1,4 +1,5 @@
 import { parse as parseYaml } from "yaml";
+import { isClaudeJsonFragmentType } from "./types.js";
 import type {
   AgentSpec, ImportSpec, StartupBlock, StartupFile, StartupAction,
   LifecycleDefaults, AgentResources, ProfileSpec,
@@ -105,6 +106,9 @@ function validateLifecycle(raw: unknown, prefix: string): { errors: string[]; ad
   if (obj["restore_policy"] !== undefined && !VALID_RESTORE_POLICIES.has(obj["restore_policy"] as string)) {
     errors.push(`${prefix}.restore_policy: must be one of ${[...VALID_RESTORE_POLICIES].join(", ")} (got "${obj["restore_policy"]}")`);
   }
+  if (obj["keep_alive"] !== undefined && typeof obj["keep_alive"] !== "boolean") {
+    errors.push(`${prefix}.keep_alive: must be true or false (got ${JSON.stringify(obj["keep_alive"])})`);
+  }
   return { errors, advisories };
 }
 
@@ -183,6 +187,11 @@ export function validateAgentSpec(raw: unknown): ValidationResult {
     }
   }
 
+  // #4314: a wrapper spec extends one stock spec: it adds resources and selections, and replaces nothing.
+  const wraps = obj["wraps"];
+  const isWrapper = wraps !== undefined;
+  if (isWrapper) errors.push(...validateWrapper(obj, advisories));
+
   // Defaults lifecycle + launch preference advisories
   if (obj["defaults"] && typeof obj["defaults"] === "object") {
     const defaults = obj["defaults"] as Record<string, unknown>;
@@ -210,7 +219,7 @@ export function validateAgentSpec(raw: unknown): ValidationResult {
   }
 
   // Profile startup + lifecycle + launch preference advisories
-  if (obj["profiles"] && typeof obj["profiles"] === "object" && !Array.isArray(obj["profiles"])) {
+  if (!isWrapper && obj["profiles"] && typeof obj["profiles"] === "object" && !Array.isArray(obj["profiles"])) {
     for (const [profileName, profileRaw] of Object.entries(obj["profiles"] as Record<string, unknown>)) {
       if (profileRaw && typeof profileRaw === "object") {
         const p = profileRaw as Record<string, unknown>;
@@ -279,6 +288,15 @@ export function validateAgentSpec(raw: unknown): ValidationResult {
             allLocalIds[category] = new Set(mappingEntries.map((e) => e["id"] as string).filter(Boolean));
           }
 
+          if (category === "skills") {
+            entries.forEach((entry, i) => {
+              const onRestore = entry && typeof entry === "object" ? entry["on_restore"] : undefined;
+              if (onRestore !== undefined && onRestore !== "keep_saved" && onRestore !== "follow_source") {
+                advisories.push(`resources.skills[${i}].on_restore: unknown value "${String(onRestore)}"; expected "keep_saved" | "follow_source"; using "keep_saved"`);
+              }
+            });
+          }
+
           // runtime_resources must have runtime field
           if (category === "runtime_resources") {
             for (let i = 0; i < entries.length; i++) {
@@ -288,6 +306,11 @@ export function validateAgentSpec(raw: unknown): ValidationResult {
               }
               if (!entries[i]!["type"] || typeof entries[i]!["type"] !== "string") {
                 errors.push(`resources.runtime_resources[${i}].type: required non-empty string`);
+              }
+              const onRestore = entries[i]!["on_restore"];
+              if (onRestore !== undefined && onRestore !== "keep_saved"
+                  && (onRestore !== "follow_source" || entries[i]!["runtime"] !== "claude-code" || !isClaudeJsonFragmentType(entries[i]!["type"]))) {
+                advisories.push(`resources.runtime_resources[${i}].on_restore: follow_source is supported for Claude MCP and settings fragments; using "keep_saved"`);
               }
             }
           }
@@ -303,37 +326,10 @@ export function validateAgentSpec(raw: unknown): ValidationResult {
     for (const [profileName, profileRaw] of Object.entries(obj["profiles"] as Record<string, unknown>)) {
       if (profileRaw && typeof profileRaw === "object") {
         const p = profileRaw as Record<string, unknown>;
-        if (p["uses"] && typeof p["uses"] === "object") {
-          const uses = p["uses"] as Record<string, unknown>;
-
-          // Reject legacy profile.uses.hooks field with explicit migration error.
-          // Per redo-guard-2 BLOCKING-CONCERN 2026-05-10.
-          if (uses["hooks"] !== undefined) {
-            errors.push(`profiles.${profileName}.uses.hooks: removed in plugin-primitive (Phase 3a). Reference plugins via profiles.${profileName}.uses.plugins[] instead.`);
-          }
-
-          for (const category of ["skills", "guidance", "subagents", "plugins", "runtime_resources"]) {
-            const refs = uses[category];
-            if (Array.isArray(refs)) {
-              for (const ref of refs as string[]) {
-                // Qualified refs (namespace:id) are accepted for later resolution
-                if (typeof ref === "string" && ref.includes(":")) {
-                  const parts = ref.split(":");
-                  if (parts.length < 2 || !parts[0] || !parts[1]) {
-                    errors.push(`profiles.${profileName}.uses.${category}: invalid qualified ref "${ref}" (must be namespace:id)`);
-                  }
-                  // Otherwise accepted — import resolution in AS-T03
-                } else if (typeof ref === "string") {
-                  // Skills can come from runtime/spec-directory discovery or the
-                  // managed catalog. Resolve them with that context before launch;
-                  // the syntax validator cannot decide their absence here.
-                  if (category !== "skills" && !allLocalIds[category]?.has(ref) && !hasImports) {
-                    errors.push(`profiles.${profileName}.uses.${category}: resource "${ref}" not found in declared resources`);
-                  }
-                }
-              }
-            }
-          }
+        if (p["uses"] != null && (typeof p["uses"] !== "object" || (Array.isArray(p["uses"]) && p["uses"].length > 0))) {
+          advisories.push(`profiles.${profileName}.uses: expected an object; ignored`);
+        } else if (p["uses"] && typeof p["uses"] === "object") {
+          validateUsesBlock(p["uses"] as Record<string, unknown>, `profiles.${profileName}.uses`, { errors, advisories, hasImports, allLocalIds, requireLocal: true });
         }
       }
     }
@@ -341,6 +337,110 @@ export function validateAgentSpec(raw: unknown): ValidationResult {
 
   return { valid: errors.length === 0, errors, ...(advisories.length > 0 ? { advisories } : {}) };
 }
+
+interface UsesCheck {
+  errors: string[];
+  advisories: string[];
+  hasImports: boolean;
+  allLocalIds: Record<string, Set<string>>;
+  /** An ordinary spec must find non-skill refs in its own resources or imports; a wrapper's additions resolve at resolve time. */
+  requireLocal: boolean;
+}
+
+/** One `uses` (or a wrapper's `adds.uses`) block: shape advisories and qualified-ref errors. `label` names it in messages. */
+function validateUsesBlock(uses: Record<string, unknown>, label: string, check: UsesCheck): void {
+  const { errors, advisories, hasImports, allLocalIds, requireLocal } = check;
+
+  // Reject legacy profile.uses.hooks field with explicit migration error.
+  // Per redo-guard-2 BLOCKING-CONCERN 2026-05-10.
+  if (uses["hooks"] !== undefined) {
+    errors.push(`${label}.hooks: removed in plugin-primitive (Phase 3a). Reference plugins via ${label}.plugins[] instead.`);
+  }
+
+  // Any other key selects nothing; say so rather than ignore it silently (a typo such as "skils").
+  for (const key of Object.keys(uses)) {
+    if (key !== "hooks" && !USES_CATEGORIES.includes(key)) {
+      advisories.push(`${label}.${key}: unknown key ignored; known keys are ${USES_CATEGORIES.join(", ")}`);
+    }
+  }
+
+  for (const category of USES_CATEGORIES) {
+    const refs = uses[category];
+    if (typeof refs === "string" && refs.trim()) {
+      advisories.push(`${label}.${category}: scalar ID accepted; use a list instead`);
+      continue;
+    }
+    if (refs != null && !Array.isArray(refs)) {
+      advisories.push(`${label}.${category}: expected an array of resource IDs; ignored`);
+      continue;
+    }
+    if (Array.isArray(refs)) {
+      for (const [index, ref] of refs.entries()) {
+        if (typeof ref !== "string" || !ref.trim()) {
+          advisories.push(`${label}.${category}[${index}]: expected a non-empty resource ID; a member using this profile fails to launch`);
+          continue;
+        }
+        // Qualified refs (namespace:id) are accepted for later resolution
+        if (ref.includes(":")) {
+          const parts = ref.split(":");
+          if (parts.length < 2 || !parts[0] || !parts[1]) {
+            errors.push(`${label}.${category}: invalid qualified ref "${ref}" (must be namespace:id)`);
+          }
+          // Otherwise accepted — import resolution in AS-T03
+        } else if (category !== "skills" && requireLocal && !allLocalIds[category]?.has(ref) && !hasImports) {
+          // Skills can come from runtime/spec-directory discovery or the managed catalog. Resolve them with that context
+          // before launch; the syntax validator cannot decide their absence here.
+          errors.push(`${label}.${category}: resource "${ref}" not found in declared resources`);
+        }
+      }
+    }
+  }
+}
+
+const WRAPPER_PROFILE_KEYS = new Set(["adds"]);
+
+/** #4314: what a wrapper spec may and may not say. Returns the errors; a wrapper's `adds.uses` shape advisories go to `advisories`,
+ *  as for an ordinary profile's `uses`. The base's profiles are checked at resolve time. */
+function validateWrapper(obj: Record<string, unknown>, advisories: string[]): string[] {
+  const errors: string[] = [];
+  const wraps = obj["wraps"];
+  if (!wraps || typeof wraps !== "object" || Array.isArray(wraps)) return ["wraps: must be an object with a ref"];
+  const w = wraps as Record<string, unknown>;
+  for (const key of Object.keys(w)) {
+    if (key !== "ref" && key !== "version") errors.push(`wraps.${key}: unknown key; a wrapper has one base: ref, and optionally an exact version`);
+  }
+  const refErr = validateImportRef(w["ref"] as string, 0);
+  if (refErr) errors.push(refErr.replace("imports[0].ref", "wraps.ref"));
+  const verErr = validateImportVersion(w["version"], 0);
+  if (verErr) errors.push(verErr.replace("imports[0].version", "wraps.version"));
+  if (obj["defaults"] !== undefined) errors.push("defaults: a wrapper keeps its base's defaults; it does not set its own");
+  if (obj["startup"] !== undefined && obj["startup"] !== null) errors.push("startup: a wrapper has no startup layer of its own; the base's startup is kept as it is");
+  const profiles = obj["profiles"];
+  if (profiles !== undefined && profiles !== null && (typeof profiles !== "object" || Array.isArray(profiles))) {
+    errors.push("profiles: must be a map (object), not an array or scalar");
+    return errors;
+  }
+  for (const [name, profileRaw] of Object.entries((profiles ?? {}) as Record<string, unknown>)) {
+    if (profileRaw === null) continue;
+    if (typeof profileRaw !== "object" || Array.isArray(profileRaw)) { errors.push(`profiles.${name}: must be an object with adds`); continue; }
+    const p = profileRaw as Record<string, unknown>;
+    for (const key of Object.keys(p)) {
+      if (!WRAPPER_PROFILE_KEYS.has(key)) errors.push(`profiles.${name}.${key}: a wrapper only adds to its base's profile (adds.uses); it does not set or replace ${key}`);
+    }
+    const adds = p["adds"];
+    if (adds === undefined || adds === null) continue;
+    if (typeof adds !== "object" || Array.isArray(adds)) { errors.push(`profiles.${name}.adds: must be an object with uses`); continue; }
+    for (const key of Object.keys(adds as Record<string, unknown>)) {
+      if (key !== "uses") errors.push(`profiles.${name}.adds.${key}: only adds.uses is supported`);
+    }
+    const uses = (adds as Record<string, unknown>)["uses"];
+    if (uses === undefined || uses === null) continue;
+    if (typeof uses !== "object" || Array.isArray(uses)) { errors.push(`profiles.${name}.adds.uses: must be an object`); continue; }
+    validateUsesBlock(uses as Record<string, unknown>, `profiles.${name}.adds.uses`, { errors, advisories, hasImports: true, allLocalIds: {}, requireLocal: false });
+  }
+  return errors;
+}
+
 
 /**
  * Normalize a validated AgentSpec into the canonical typed shape.
@@ -379,6 +479,10 @@ export function normalizeAgentSpec(raw: Record<string, unknown>): AgentSpec {
     resources,
     profiles,
   };
+  const wraps = raw["wraps"] as Record<string, unknown> | undefined;
+  if (wraps && typeof wraps === "object") {
+    result.wraps = { ref: wraps["ref"] as string, ...(typeof wraps["version"] === "string" ? { version: wraps["version"] } : {}) };
+  }
 
   if (defaults) {
     // OPR.0.5.6.20: lifecycle always materializes at the DEFAULTS level so the
@@ -427,9 +531,13 @@ function normalizeLifecycle(raw: Record<string, unknown>): LifecycleDefaults {
     restorePolicy: raw["restore_policy"] !== undefined
       ? (raw["restore_policy"] as LifecycleDefaults["restorePolicy"])
       : undefined,
+    // #2940: absent stays absent at every level, the defaults one included (off is the resolver's default), so a spec
+    // without keep_alive normalizes exactly as before.
+    ...(typeof raw["keep_alive"] === "boolean" ? { keepAlive: raw["keep_alive"] } : {}),
   };
 }
 
+/** Normalize validated resource declarations, retaining each skill's optional restore policy. */
 function normalizeResources(raw: unknown): AgentResources {
   if (!raw || typeof raw !== "object") {
     return { skills: [], guidance: [], subagents: [], plugins: [], runtimeResources: [] };
@@ -438,7 +546,8 @@ function normalizeResources(raw: unknown): AgentResources {
 
   return {
     skills: Array.isArray(obj["skills"])
-      ? (obj["skills"] as Record<string, unknown>[]).map((s) => ({ id: s["id"] as string, path: s["path"] as string }))
+      ? (obj["skills"] as Record<string, unknown>[]).map((s) => ({ id: s["id"] as string, path: s["path"] as string,
+          onRestore: s["on_restore"] === "follow_source" ? "follow_source" : "keep_saved" }))
       : [],
     guidance: Array.isArray(obj["guidance"])
       ? (obj["guidance"] as Record<string, unknown>[]).map((g) => ({
@@ -456,6 +565,8 @@ function normalizeResources(raw: unknown): AgentResources {
       ? (obj["runtime_resources"] as Record<string, unknown>[]).map((r) => ({
           id: r["id"] as string, path: r["path"] as string,
           runtime: r["runtime"] as string, type: r["type"] as string,
+          ...(r["on_restore"] === "follow_source" && r["runtime"] === "claude-code" && isClaudeJsonFragmentType(r["type"])
+            ? { onRestore: "follow_source" as const } : {}),
         }))
       : [],
   };
@@ -522,6 +633,14 @@ function validatePluginResources(entries: Array<Record<string, unknown>>): strin
   return errors;
 }
 
+/** The resource categories a profile's `uses` selects from. */
+const USES_CATEGORIES = ["skills", "guidance", "subagents", "plugins", "runtime_resources"];
+
+function normalizeUses(value: unknown): string[] {
+  if (Array.isArray(value)) return value as string[];
+  return typeof value === "string" && value.trim() ? [value] : [];
+}
+
 function normalizeProfile(raw: Record<string, unknown>): ProfileSpec {
   const uses = raw["uses"] as Record<string, unknown> | undefined;
   return {
@@ -541,13 +660,29 @@ function normalizeProfile(raw: Record<string, unknown>): ProfileSpec {
     startup: raw["startup"] ? normalizeStartupBlock(raw["startup"]) : undefined,
     lifecycle: raw["lifecycle"] ? normalizeLifecycle(raw["lifecycle"] as Record<string, unknown>) : undefined,
     uses: {
-      skills: Array.isArray(uses?.["skills"]) ? uses["skills"] as string[] : [],
-      guidance: Array.isArray(uses?.["guidance"]) ? uses["guidance"] as string[] : [],
-      subagents: Array.isArray(uses?.["subagents"]) ? uses["subagents"] as string[] : [],
-      plugins: Array.isArray(uses?.["plugins"]) ? uses["plugins"] as string[] : [],
-      runtimeResources: Array.isArray(uses?.["runtime_resources"]) ? uses["runtime_resources"] as string[] : [],
+      skills: normalizeUses(uses?.["skills"]),
+      guidance: normalizeUses(uses?.["guidance"]),
+      subagents: normalizeUses(uses?.["subagents"]),
+      plugins: normalizeUses(uses?.["plugins"]),
+      runtimeResources: normalizeUses(uses?.["runtime_resources"]),
     },
     activity: normalizeActivityBlock(raw["activity"]),
+    ...normalizeAdds(raw["adds"]),
+  };
+}
+
+/** #4314: a wrapper profile's `adds.uses`, in the same shape as `uses`; absent when the profile adds nothing. */
+function normalizeAdds(raw: unknown): { adds?: ProfileSpec["uses"] } {
+  const uses = raw && typeof raw === "object" ? (raw as Record<string, unknown>)["uses"] as Record<string, unknown> | undefined : undefined;
+  if (!uses || typeof uses !== "object") return {};
+  return {
+    adds: {
+      skills: normalizeUses(uses["skills"]),
+      guidance: normalizeUses(uses["guidance"]),
+      subagents: normalizeUses(uses["subagents"]),
+      plugins: normalizeUses(uses["plugins"]),
+      runtimeResources: normalizeUses(uses["runtime_resources"]),
+    },
   };
 }
 

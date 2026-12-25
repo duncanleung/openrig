@@ -7,6 +7,7 @@ import {
   type HealthScope,
 } from "@openrig/daemon/health-projection";
 import type { HealthListProjection } from "@openrig/daemon/health-detectors";
+import { turnResultLine } from "../lib/turn-results.js";
 import {
   DaemonClient,
   DaemonConnectionError,
@@ -257,6 +258,10 @@ function scopeLabel(scope: HealthScope): string {
 function renderList(projection: HealthListProjection): void {
   const evaluated = projection.evaluatedAt ?? "unavailable";
   console.log(`Fleet health — evaluated=${evaluated} findings=${projection.total} limit=${projection.limit}`);
+  for (const seat of projection.turnResults?.seats ?? []) {
+    console.log(turnResultLine(seat.sessionName ?? `${seat.logicalId}@${seat.rigName}`, seat.turnResults));
+  }
+  if (projection.turnResults?.truncated) console.log(`Turn results truncated at ${projection.turnResults.limit} seats; narrow the scope or raise --limit.`);
   for (const c of projection.coverage ?? []) {
     if (!c.partial) continue;
     if (c.status === "unavailable") {
@@ -592,7 +597,7 @@ list/explain never mutate. Diagnosis mutations use explicit subcommands; automat
     .option("--json", "Summary JSON with omitted fields, original byte size and exact full command")
     .option("--full", "Complete original record; use --full --json for lossless JSON (may be large)")
     .action(async (id: string, o: { json?: boolean; full?: boolean }) => diagnosisRequest(`/${encodeURIComponent(id)}`, o));
-  diagnosis.command("record <qitem-id>").requiredOption("--file <path>", "Disposition JSON with verdict, causalStart, steering, uncertainty, evidenceRefs").option("--json")
+  diagnosis.command("record <qitem-id>").description("Record an agent's disposition for one occurrence from a JSON --file").requiredOption("--file <path>", "Disposition JSON with verdict, causalStart, steering, uncertainty, evidenceRefs").option("--json")
     .action(async (id: string, o: { file: string; json?: boolean }) => diagnosisRequest(`/${encodeURIComponent(id)}/disposition`, o, { value: fromFile(o.file) }));
   diagnosis.command("notify <qitem-id>").description("Explicitly request human delivery under policy and verified connector readiness").option("--json")
     .action(async (id: string, o: { json?: boolean }) => diagnosisRequest(`/${encodeURIComponent(id)}/notify`, o, {}));

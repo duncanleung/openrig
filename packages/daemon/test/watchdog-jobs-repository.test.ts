@@ -1,4 +1,6 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { createHash } from "node:crypto";
+import { parse as parseYaml } from "yaml";
 import type Database from "better-sqlite3";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
@@ -15,6 +17,7 @@ import {
   PHASE_C_POLICIES,
   WatchdogJobsError,
   WatchdogJobsRepository,
+  sameSpecApartFromRecipient,
 } from "../src/domain/watchdog-jobs-repository.js";
 import { createFullTestDb } from "./helpers/test-app.js";
 
@@ -110,6 +113,13 @@ describe("WatchdogJobsRepository (PL-004 Phase C)", () => {
     const job = repo.register(validInput({ policy: "workflow-keepalive" }));
     expect(job.policy).toBe("workflow-keepalive");
     expect(job.state).toBe("active");
+  });
+
+  it("register accepts seat-pool, the job the daemon ensures for each pool model member", () => {
+    const job = repo.register(validInput({ policy: "seat-pool", targetSession: "dev-impl@pool-rig", registeredBySession: "daemon@kernel" }));
+    expect(job.policy).toBe("seat-pool");
+    expect(job.state).toBe("active");
+    expect(repo.getById(job.jobId)?.policy).toBe("seat-pool");
   });
 
   it("register rejects unknown policy with policy_unknown", () => {
@@ -369,6 +379,67 @@ describe("WatchdogJobsRepository — target-generation stamp (i-c, opt-in)", () 
     expect(repo.getById(genBound.jobId)!.targetGeneration).toBe("gen-9");
   });
 
+  it("retargets only the spec target with the expected old target and spec hash, preserving job schedule and history", () => {
+    const specYaml = "policy: periodic-reminder\ntarget:\n  session: a@rig\nmessage: keep me\ncontext:\n  watched_file: /tmp/keep\n";
+    const job = repo.register(input({ specYaml, targetSession: "a@rig", intervalSeconds: 73, targetGenerationUuid: "gen-old" }));
+    repo.recordEvaluation(job.jobId, "2026-01-01T00:01:00.000Z", false);
+    repo.recordEvaluation(job.jobId, "2026-01-01T00:02:00.000Z", true);
+    db.prepare(`INSERT INTO watchdog_history (history_id, job_id, evaluated_at, outcome, delivery_status)
+      VALUES ('history-retarget', ?, '2026-01-01T00:02:00.000Z', 'sent', 'ok')`).run(job.jobId);
+    const historyBefore = db.prepare("SELECT COUNT(*) AS n FROM watchdog_history WHERE job_id = ?").get(job.jobId) as { n: number };
+    const hash = createHash("sha256").update(specYaml).digest("hex");
+
+    expect(repo.retargetForMove({ jobId: job.jobId, expectedTargetSession: "wrong@rig", expectedSpecHash: hash, destinationSession: "b@rig" })).toBe(false);
+    expect(repo.retargetForMove({ jobId: job.jobId, expectedTargetSession: "a@rig", expectedSpecHash: "stale", destinationSession: "b@rig" })).toBe(false);
+    expect(repo.retargetForMove({ jobId: job.jobId, expectedTargetSession: "a@rig", expectedSpecHash: hash, destinationSession: "b@rig" })).toBe(true);
+
+    const moved = repo.getByIdOrThrow(job.jobId);
+    expect(moved).toMatchObject({ jobId: job.jobId, policy: "periodic-reminder", targetSession: "b@rig", intervalSeconds: 73,
+      lastEvaluationAt: "2026-01-01T00:02:00.000Z", lastFireAt: "2026-01-01T00:02:00.000Z", targetGeneration: null,
+      registeredBySession: job.registeredBySession });
+    expect(moved.specYaml).toContain("session: b@rig");
+    expect(moved.specYaml).toContain("message: keep me");
+    expect(moved.specYaml).toContain("watched_file: /tmp/keep");
+    expect(db.prepare("SELECT COUNT(*) AS n FROM watchdog_history WHERE job_id = ?").get(job.jobId)).toEqual(historyBefore);
+    expect(repo.retargetForMove({ jobId: job.jobId, expectedTargetSession: "a@rig", expectedSpecHash: hash, destinationSession: "c@rig" })).toBe(false);
+    expect(repo.getByIdOrThrow(job.jobId).targetSession).toBe("b@rig");
+  });
+
+  it("keeps a move retarget in-flight but treats an explicit recipient-only schedule edit as a reschedule", () => {
+    const specYaml = "policy: periodic-reminder\ntarget: { session: a@rig }\nmessage: keep me\n";
+    const job = repo.register(input({ specYaml, targetSession: "a@rig", intervalSeconds: 600, lastEvaluationAt: "2026-01-01T00:00:00.000Z" }));
+    const snapshot = repo.deliverySchedule(job.jobId);
+    const hash = createHash("sha256").update(specYaml).digest("hex");
+    expect(repo.retargetForMove({ jobId: job.jobId, expectedTargetSession: "a@rig", expectedSpecHash: hash, destinationSession: "b@rig" })).toBe(true);
+    expect(repo.scheduleUnchanged(repo.getByIdOrThrow(job.jobId), snapshot)).toBe(true);
+
+    const current = repo.getByIdOrThrow(job.jobId);
+    repo.updateSchedule(job.jobId, current.specYaml.replace("b@rig", "c@rig"), current.intervalSeconds, current.lastEvaluationAt);
+    expect(repo.scheduleUnchanged(repo.getByIdOrThrow(job.jobId), snapshot)).toBe(false);
+  });
+
+  it("does not mistake a non-session target edit for a recipient-only retarget", () => {
+    const original = "policy: periodic-reminder\ntarget: { session: a@rig, transport: tmux }\nmessage: keep me\n";
+    const job = repo.register(input({ specYaml: original, targetSession: "a@rig" }));
+    const snapshot = repo.deliverySchedule(job.jobId);
+    db.prepare("UPDATE watchdog_jobs SET spec_yaml = ? WHERE job_id = ?")
+      .run("policy: periodic-reminder\ntarget: { session: b@rig, transport: native }\nmessage: keep me\n", job.jobId);
+
+    expect(repo.scheduleUnchanged(repo.getByIdOrThrow(job.jobId), snapshot)).toBe(false);
+  });
+
+  it("does not rewrite an artifact pool path that aliases the recipient scalar", () => {
+    const specYaml = "policy: artifact-pool-ready\ntarget:\n  session: &recipient a@rig\ncontext:\n  pools:\n    - path: *recipient\n";
+    const job = repo.register(input({ policy: "artifact-pool-ready", targetSession: "a@rig", specYaml }));
+    const hash = createHash("sha256").update(specYaml).digest("hex");
+
+    expect(repo.retargetForMove({ jobId: job.jobId, expectedTargetSession: "a@rig", expectedSpecHash: hash, destinationSession: "b@rig" })).toBe(true);
+
+    const moved = parseYaml(repo.getByIdOrThrow(job.jobId).specYaml) as { target: { session: string }; context: { pools: Array<{ path: string }> } };
+    expect(moved.target.session).toBe("b@rig");
+    expect(moved.context.pools[0]!.path).toBe("a@rig");
+  });
+
   it("pre-066 db (no target-gen column) degrades: register succeeds, targetGeneration NULL", () => {
     const bareDb = createDb();
     migrate(bareDb, [coreSchema, eventsSchema, watchdogJobsSchema, watchdogHistorySchema]); // NO 066
@@ -548,5 +619,200 @@ describe("WatchdogJobsRepository — W2c exact-tuple auto-registration", () => {
         rows: [{ jobId: invalid.jobId, state: "paused" }],
       });
     }
+  });
+});
+
+// #3437 — stop-then-register left two nonterminal rows for an auto-registered tuple, and the next
+// daemon start threw auto_registration_ambiguous and exited.
+describe("WatchdogJobsRepository — duplicate auto-registration rows (#3437)", () => {
+  let db: Database.Database;
+  let repo: WatchdogJobsRepository;
+  let clock: number;
+
+  beforeEach(() => {
+    db = createFullTestDb();
+    clock = Date.parse("2026-11-01T00:00:00.000Z");
+    repo = new WatchdogJobsRepository(db, () => new Date((clock += 1000)));
+  });
+  afterEach(() => db.close());
+
+  const job = (registeredBySession: string) => ({
+    policy: "parked-owner-consumer",
+    targetSession: "parked-owner-consumer@demo",
+    registeredBySession,
+    intervalSeconds: 120,
+    activeWakeIntervalSeconds: null,
+    scanIntervalSeconds: null,
+    specYaml: "policy: parked-owner-consumer\ntarget:\n  session: parked-owner-consumer@demo\ncontext:\n  rig: demo\n",
+  });
+  const nonterminal = () => repo.listAll().filter((row) => row.state !== "terminal");
+
+  it("register over a stopped auto-registered row replaces it, so the next start finds one row", () => {
+    const first = repo.ensureAutoRegistration(job("daemon@kernel"));
+    repo.stop(first.jobId);
+    const { job: again, replaced } = repo.registerReplacing(job("operator@demo"));
+    expect(replaced).toEqual([{ jobId: first.jobId, state: "stopped" }]);
+    expect(repo.getById(first.jobId)).toMatchObject({ state: "terminal", terminalReason: expect.stringContaining(again.jobId) });
+    expect(repo.ensureAutoRegistration(job("daemon@kernel")).jobId).toBe(again.jobId);
+    expect(nonterminal()).toHaveLength(1);
+  });
+
+  it("register leaves other policies' rows for the same target alone", () => {
+    const reminder = { ...job("operator@demo"), policy: "periodic-reminder", specYaml: "policy: periodic-reminder\n" };
+    const first = repo.register(reminder);
+    const { replaced } = repo.registerReplacing(reminder);
+    expect(replaced).toEqual([]);
+    expect(repo.getById(first.jobId)?.state).toBe("active");
+    expect(nonterminal()).toHaveLength(2);
+  });
+
+  it("startup keeps the newest stopped row, retires the rest, warns, and does not throw", () => {
+    const stoppedOld = repo.register(job("daemon@kernel"));
+    repo.stop(stoppedOld.jobId);
+    const stoppedNew = repo.register(job("operator@demo"));
+    repo.stop(stoppedNew.jobId);
+    const active = repo.register(job("operator@demo"));
+    const warnings: string[] = [];
+    const kept = repo.ensureAutoRegistrationResolvingDuplicates(job("daemon@kernel"), (m) => warnings.push(m));
+    expect(kept).toMatchObject({ jobId: stoppedNew.jobId, state: "stopped" });
+    expect(repo.getById(stoppedOld.jobId)?.state).toBe("terminal");
+    expect(repo.getById(active.jobId)?.state).toBe("terminal");
+    expect(nonterminal()).toHaveLength(1);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain(stoppedNew.jobId);
+    expect(warnings[0]).toContain(stoppedOld.jobId);
+    expect(warnings[0]).toContain(active.jobId);
+    expect(warnings[0]).toContain("rig watchdog register");
+  });
+
+  it("startup keeps the newest row when none is stopped", () => {
+    const older = repo.register(job("daemon@kernel"));
+    const newer = repo.register(job("operator@demo"));
+    const warnings: string[] = [];
+    const kept = repo.ensureAutoRegistrationResolvingDuplicates(job("daemon@kernel"), (m) => warnings.push(m));
+    expect(kept).toMatchObject({ jobId: newer.jobId, state: "active" });
+    expect(repo.getById(older.jobId)?.state).toBe("terminal");
+    expect(warnings).toHaveLength(1);
+  });
+
+  it("startup warns on a target with a row in an unknown state, leaves it, and still ensures the next target", () => {
+    const bad = repo.register(job("daemon@kernel"));
+    db.prepare("UPDATE watchdog_jobs SET state = 'paused' WHERE job_id = ?").run(bad.jobId);
+    const healthy = { ...job("daemon@kernel"), targetSession: "parked-owner-consumer@other" };
+    const warnings: string[] = [];
+    expect(repo.ensureAutoRegistrationAtStartup(job("daemon@kernel"), (m) => warnings.push(m))).toBeNull();
+    expect(repo.ensureAutoRegistrationAtStartup(healthy, (m) => warnings.push(m))).toMatchObject({
+      targetSession: "parked-owner-consumer@other",
+      state: "active",
+    });
+    expect(db.prepare("SELECT state FROM watchdog_jobs WHERE job_id = ?").get(bad.jobId)).toEqual({ state: "paused" });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("parked-owner-consumer/parked-owner-consumer@demo");
+    expect(warnings[0]).toContain("auto_registration_state_invalid");
+    expect(warnings[0]).toContain(bad.jobId);
+  });
+
+  it("startup failing after the duplicates were retired keeps the retirement and claims no unchanged state", () => {
+    const older = repo.register(job("daemon@kernel"));
+    const newer = repo.register(job("operator@demo"));
+    const original = repo.ensureAutoRegistration.bind(repo);
+    let calls = 0;
+    vi.spyOn(repo, "ensureAutoRegistration").mockImplementation((input, historical) => {
+      calls += 1;
+      if (calls === 2) throw new Error("second ensure failed");
+      return original(input, historical);
+    });
+    const warnings: string[] = [];
+    expect(repo.ensureAutoRegistrationAtStartup(job("daemon@kernel"), (m) => warnings.push(m))).toBeNull();
+    expect(calls).toBe(2);
+    expect(repo.getById(older.jobId)?.state).toBe("terminal");
+    expect(repo.getById(newer.jobId)?.state).toBe("active");
+    expect(warnings).toHaveLength(2);
+    expect(warnings[0]).toContain(`retired ${older.jobId}`);
+    expect(warnings[1]).toContain("could not finish ensuring parked-owner-consumer/parked-owner-consumer@demo and continued: second ensure failed");
+    expect(warnings[1]).not.toMatch(/as they are|unchanged/);
+  });
+
+  it("register does not replace idle-gate-qitem rows, whose key is the seat's alias set", () => {
+    const idle = { ...job("operator@demo"), policy: "idle-gate-qitem", specYaml: "policy: idle-gate-qitem\n" };
+    const first = repo.register(idle);
+    expect(repo.registerReplacing(idle).replaced).toEqual([]);
+    expect(repo.getById(first.jobId)?.state).toBe("active");
+  });
+
+  it("startup given a target's other names counts the rows under every name as one tuple: of two rows under two names of the same member, the stopped row is kept at the target's name and the other retired; without the names, each name is its own tuple", () => {
+    const pool = {
+      policy: "seat-pool",
+      targetSession: "dev-impl@demo",
+      registeredBySession: "daemon@kernel",
+      intervalSeconds: 60,
+      activeWakeIntervalSeconds: null,
+      scanIntervalSeconds: null,
+      specYaml: "policy: seat-pool\ntarget:\n  session: dev-impl@demo\n",
+    };
+    const names = ["dev-impl@demo", "old-impl@demo"];
+    const elsewhere = repo.register({ ...pool, targetSession: "old-impl@demo", registeredBySession: "operator@demo" });
+    repo.stop(elsewhere.jobId);
+    const own = repo.register(pool);
+    const warnings: string[] = [];
+
+    // the default: only the target's own name, as before
+    expect(repo.ensureAutoRegistrationResolvingDuplicates(pool, (m) => warnings.push(m)).jobId).toBe(own.jobId);
+    expect(warnings).toEqual([]);
+    expect(nonterminal()).toHaveLength(2);
+
+    const kept = repo.ensureAutoRegistrationAtStartup(pool, (m) => warnings.push(m), names);
+    expect(kept).toMatchObject({ jobId: elsewhere.jobId, state: "stopped", targetSession: "dev-impl@demo" });
+    expect(repo.getById(own.jobId)).toMatchObject({ state: "terminal", terminalReason: expect.stringContaining(`duplicate of ${elsewhere.jobId}`) });
+    expect(nonterminal().map((row) => row.jobId)).toEqual([elsewhere.jobId]);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain(`kept ${elsewhere.jobId} (stopped)`);
+    expect(warnings[0]).toContain(`retired ${own.jobId} (active)`);
+  });
+
+  it("startup with one row does not warn", () => {
+    const first = repo.register(job("daemon@kernel"));
+    const warnings: string[] = [];
+    expect(repo.ensureAutoRegistrationResolvingDuplicates(job("daemon@kernel"), (m) => warnings.push(m)).jobId).toBe(first.jobId);
+    expect(warnings).toEqual([]);
+  });
+});
+
+// The maintainer, on the #4420 follow-up: a canonical comparison, so key order alone doesn't make otherwise equal
+// schedules differ; it reads the stored YAML and writes nothing back.
+describe("sameSpecApartFromRecipient", () => {
+  const spec = "target:\n  session: a@rig\nmessage: check CI\ncontext:\n  steps: !!set { build, test }\n  tries: 3\n";
+  // Five sets, each holding the next one and the one after it.
+  const setRing = "&a0 !!set { &a1 !!set { &a2 !!set { &a3 !!set { &a4 !!set { *a0, *a1 }, *a0 }, *a4 }, *a3 }, *a2, mark }";
+  it.each([
+    { name: "the same spec", other: spec, same: true },
+    { name: "only the recipient changed", other: spec.replace("a@rig", "b@rig"), same: true },
+    { name: "a target name in place of a target mapping", other: spec.replace("target:\n  session: a@rig\n", "target: b@rig\n"), same: true },
+    { name: "the same keys in another order", other: "context:\n  tries: 3\n  steps: !!set { build, test }\nmessage: check CI\ntarget:\n  session: b@rig\n", same: true },
+    { name: "another message", other: spec.replace("check CI", "check the release"), same: false },
+    { name: "a set with other members", other: spec.replace("{ build, test }", "{ build, lint }"), same: false },
+    { name: "a set with the same members in another order", other: spec.replace("{ build, test }", "{ test, build }"), same: true },
+    { name: "a set whose members match the other's only one way", first: spec.replace("{ build, test }", "{ [build], [build] }"),
+      other: spec.replace("{ build, test }", "{ [lint], [build] }"), same: false },
+    { name: "a set that holds one value twice", first: spec.replace("{ build, test }", "{ [build], [build] }"),
+      other: spec.replace("{ build, test }", "{ [build] }"), same: true },
+    // `&s [*s, 1]` matches no member of the first set; a failed try against `&p [*p]` must leave nothing that a later
+    // try against `[*p, 1]` reads as equal.
+    { name: "a recursive set member that matches none of the other's", first: spec.replace("{ build, test }", "{ &p [*p], [*p, 1] }"),
+      other: spec.replace("{ build, test }", "{ &r [*r], &s [*s, 1], [*r, 1] }"), same: false },
+    // `*x` and `*y` read as equal only while `m1` against `o1` is taken as equal; that try fails on `b`, so what it took
+    // as equal inside must not count when `*y` is matched later (`*y` matches nothing; `*x` matches `*x2`).
+    { name: "a set member that equals another only through a failed try", first: spec.replace("{ build, test }",
+      "{ &m1 { a: &x { back: *m1 }, b: 1 }, *x, &n1 { a: { back: *n1 }, b: 2 } }"), other: spec.replace("{ build, test }",
+      "{ &m2 { a: &x2 { back: *m2 }, b: 1 }, *x2, &o1 { a: &y { back: *o1 }, b: 2 }, *y }"), same: false },
+    { name: "a number written as a string", other: spec.replace("tries: 3", "tries: \"3\""), same: false },
+    { name: "another target fact beside the session", other: spec.replace("  session: a@rig\n", "  session: a@rig\n  pane: \"%2\"\n"), same: false },
+    { name: "the same recursive alias written in another shape", first: `${spec}loop: &a { next: *a }\n`,
+      other: `${spec.replace("a@rig", "b@rig")}loop: &a { next: &b { next: *a } }\n`, same: true },
+    { name: "a ring of sets that hold each other", first: `${spec}ring: ${setRing}\n`,
+      other: `${spec.replace("a@rig", "b@rig")}ring: ${setRing}\n`, same: true },
+  ])("compares two specs apart from the recipient: $name", ({ first = spec, other, same }) => {
+    expect(sameSpecApartFromRecipient(first, other)).toBe(same);
+    expect(sameSpecApartFromRecipient(other, first)).toBe(same);
   });
 });

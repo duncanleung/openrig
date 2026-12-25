@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
-import { authoredMapping, readDeclaredConfigurations, checkDeclaredConfigurations } from "./bundle-configuration.js";
+import { authoredMapping, readDeclaredConfigurations, checkDeclaredConfigurations, type DeclaredConfigurations } from "./bundle-configuration.js";
 import { authoredCompatibility } from "./bundle-source.js";
 
 interface Check {
@@ -9,6 +9,23 @@ interface Check {
   status: "pass" | "finding" | "not_checked";
   reason: string;
   path?: string;
+}
+
+function schemaNameProblem(declared: DeclaredConfigurations): string | undefined {
+  const memberName = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
+  const runtimeName = /^[a-z0-9][a-z0-9-]*$/;
+  for (const [member, seat] of Object.entries(declared.seats)) {
+    if (!memberName.test(member)) return `Invalid seat name '${member}'.`;
+    for (const runtime of Object.keys(seat.runtimes)) if (!runtimeName.test(runtime)) return `Invalid runtime '${runtime}'.`;
+  }
+  for (const [name, mapping] of Object.entries(declared.presets)) {
+    if (!runtimeName.test(name)) return `Invalid preset name '${name}'.`;
+    for (const [member, runtime] of Object.entries(mapping)) {
+      if (!memberName.test(member)) return `Invalid preset member '${member}'.`;
+      if (!runtimeName.test(runtime)) return `Invalid preset runtime '${runtime}'.`;
+    }
+  }
+  return undefined;
 }
 
 /** Advisory filesystem reads only. No daemon, bundler, preflight, provider or launch. */
@@ -94,7 +111,8 @@ export async function checkBundleFolder(folder: string) {
       if (!manifestPath) { agentFindings++; return; }
       const yaml = fs.readFileSync(manifestPath, "utf8");
       const valid = validateAgentSpecFromYaml(yaml);
-      if (!valid.valid) { agentFindings++; add("portable_agents", "finding", valid.errors.join("; "), path.relative(root, dir)); return; }
+      // No source context leaves wraps resolution unknown; only a structural failure stops the existing file checks.
+      if (valid.valid === false) { agentFindings++; add("portable_agents", "finding", valid.errors.join("; "), path.relative(root, dir)); return; }
       const a = parseYaml(yaml) as { imports?: Array<{ ref?: string }>; resources?: Record<string, unknown> };
       startupFiles(a, dir);
       for (const imp of a.imports ?? []) agent(imp.ref, dir);
@@ -110,7 +128,7 @@ export async function checkBundleFolder(folder: string) {
     } catch { agentFindings++; add("portable_agents", "finding", "Agent manifest could not be read or parsed.", path.relative(root, dir)); }
   };
   for (const pod of spec.pods as Array<{ members: Array<{ agent_ref?: string }> }>) for (const member of pod.members) agent(member.agent_ref);
-  if (!agentFindings) add("portable_agents", "pass", "Declared agent refs/imports resolve inside this folder and their manifests validate.");
+  if (!agentFindings) add("portable_agents", "pass", "Declared agent refs/imports resolve inside this folder and their manifest structure validates; wrapper reference chains are not checked here.");
   if (!checks.slice(beforeReferences).some(c => c.ruleId === "referenced_files")) add("referenced_files", "pass", "Declared docs, startup files and agent resource paths checked for readability.");
 
   try { authoredCompatibility(root); add("minimum_versions", "pass", "Authored minimum versions are absent or correctly shaped."); }
@@ -118,10 +136,14 @@ export async function checkBundleFolder(folder: string) {
   try {
     const declared = readDeclaredConfigurations(root);
     if (declared) {
-      const authored = authoredMapping(path.join(root, "rig.yaml"));
-      checkDeclaredConfigurations(declared, authored);
-    }
-    add("configurations", "pass", declared ? "Every declared preset resolves against the authored team." : "No alternate configurations declared; the authored team is used.");
+      const problem = schemaNameProblem(declared);
+      if (problem) { add("configurations", "finding", problem, "configurations.yaml"); }
+      else {
+        const authored = authoredMapping(path.join(root, "rig.yaml"));
+        checkDeclaredConfigurations(declared, authored);
+        add("configurations", "pass", "Every declared preset resolves against the authored team.");
+      }
+    } else add("configurations", "pass", "No alternate configurations declared; the authored team is used.");
   } catch { add("configurations", "finding", "configurations.yaml is unreadable or inconsistent with the authored team.", "configurations.yaml"); }
 
   let visitedFiles = 0;

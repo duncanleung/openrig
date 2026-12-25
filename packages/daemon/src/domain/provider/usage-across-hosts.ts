@@ -114,7 +114,7 @@ export interface UsageAcrossHosts extends AggregatedPayload<UsageAllowanceGroup>
 
 /** The key a host keyed this row by (the same functions the hosts use); null when unresolved or never read. */
 export function allowanceKey(row: ProviderUsageAllowance): string | null {
-  if (!row.identity) return null;
+  if (!row.identity || row.source.kind === "claude_token_probe") return null;
   return row.provider === "codex"
     ? codexUsageIdentityKey(row.identity as UsageAllowanceIdentity)
     : claudeUsageIdentityKey(row.identity as ClaudeUsageIdentity);
@@ -342,8 +342,25 @@ export function isUsageRow(v: unknown): v is ProviderUsageAllowance {
 
 const seatConfiguration: Check = (v) =>
   record({ source: oneOf("registry"), profileRef: str, recordedAt: str, profileSaved: nullable(bool) })(v)
-  || record({ source: oneOf("default_login"), home: nullable(str), homeNote: str })(v)
+  || record({ source: oneOf("claude_token"), label: str, kind: optional(oneOf("api-key")), note: str })(v)
+  || record({
+    source: oneOf("default_login"),
+    home: nullable(str),
+    homeNote: str,
+    homeFrom: optional(oneOf("member", "rig", "account-switch")),
+  })(v)
   || record({ source: oneOf("unknown"), reason: str })(v);
+
+/** #3625: a seat against its rig's assignment. Optional on a seat, so a host from before it stays valid. */
+const seatAssignment: Check = record({
+  provider: oneOf("claude", "codex"),
+  state: oneOf("follows", "override", "not_applied", "no_assignment"),
+  intended: nullable(record({ label: str, reference: str, requestedBy: nullable(str), at: str })),
+  applied: nullable(record({ kind: str, label: str, detail: str, at: str, recovery: optional(str), activity: optional(str) })),
+  override: optional(str),
+  asApplied: optional(oneOf(true)),
+  referenceMissing: optional(oneOf(true)),
+});
 
 /** A served seat account with every field the views read, typed as provider-types.ts says. */
 export const isSeat = record({
@@ -352,6 +369,7 @@ export const isSeat = record({
   runtime: str,
   configured: seatConfiguration,
   registryNotes: optional(listOf(str)),
+  ignoredHome: optional(record({ from: oneOf("member", "rig"), variable: str, value: str })),
   allowance: record({ linked: oneOf(false), reason: str }),
   observed: optional(record({
     windowsSampled: optional(bool),
@@ -360,6 +378,7 @@ export const isSeat = record({
     withheld: optional(oneOf(true)),
     note: optional(str),
   })),
+  assignment: optional(seatAssignment),
 });
 
 /** A served seat fallback entry with every field the views read, typed as provider-types.ts says. */
@@ -461,7 +480,8 @@ async function readHost(host: HostEntry, deps: UsageHostsDeps, now: () => string
       status: {
         hostId,
         status: "unsupported-transport",
-        error: `host '${hostId}' is ssh-declared; usage across hosts needs an http registry entry (url; bearer optional)`,
+        error: `host '${hostId}' is ssh-declared; usage across hosts needs an http registry entry (url; bearer optional). `
+          + `Its seats and assignments: rig provider status --host ${hostId}`,
         usage: "unavailable",
         usageReason: "not read",
         readAt: null,

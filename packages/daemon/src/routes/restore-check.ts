@@ -1,17 +1,20 @@
 import { existsSync, readFileSync } from "node:fs";
-import { dirname, isAbsolute, resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import type Database from "better-sqlite3";
 import { Hono } from "hono";
 import { OPENRIG_HOME } from "../openrig-compat.js";
 import { RestoreCheckService, type RestoreCheckDeps, type NodeInventoryEntry, type StartupContextProbeResult } from "../domain/restore-check-service.js";
-import { resolveAgentRef } from "../domain/agent-resolver.js";
-import { resolveProfileRuntimeResources } from "../domain/profile-resolver.js";
+import { createDesiredClaudeActivityHooksReader } from "../domain/desired-claude-activity-hooks.js";
 import { deriveRelayEvents } from "../domain/claude-activity-hooks.js";
 import { getNodeInventory } from "../domain/node-inventory.js";
+import { readMaterializedRoster } from "../domain/snapshot-capture.js";
 import { resolveLegacyTopologyRigsRoot } from "../domain/user-settings/settings-store.js";
 import type { RigRepository } from "../domain/rig-repository.js";
 import type { SnapshotRepository } from "../domain/snapshot-repository.js";
 import { assessCurrentStateRehydrateEligibility, snapshotMatchesCurrentOccupants } from "../domain/rehydrate-eligibility.js";
+import { readRestorePoolState } from "../domain/seat-pool-slots.js";
+import { seatsStoppedBeforeStart } from "../domain/seat-stop-before-start.js";
+import { readTopologyRoster } from "../domain/snapshot-capture.js";
 
 function getDeps(c: { get(key: never): unknown }): {
   rigRepo: RigRepository;
@@ -133,6 +136,7 @@ function getStartupContext(db: Database.Database, nodeId: string): StartupContex
           category: typeof candidate["category"] === "string" ? candidate["category"] : null,
           sourcePath: typeof candidate["sourcePath"] === "string" ? candidate["sourcePath"] : null,
           resourceType: typeof candidate["resourceType"] === "string" ? candidate["resourceType"] : null,
+          resourcePath: typeof candidate["resourcePath"] === "string" ? candidate["resourcePath"] : null,
         }];
       }),
     };
@@ -170,22 +174,9 @@ export function createRestoreCheckService(
         };
       }
     },
-    getDesiredClaudeActivityHooks: (nodeId) => {
-      const node = rigRepo.db.prepare("SELECT agent_ref, profile FROM nodes WHERE id = ?").get(nodeId) as
-        { agent_ref: string | null; profile: string | null } | undefined;
-      // Relative agent refs have no retained authoritative launch root here. Do not guess from cwd or rig name.
-      if (!node?.agent_ref?.startsWith("path:") || !isAbsolute(node.agent_ref.slice(5)) || !node.profile) {
-        return { status: "unknown", evidence: "Current agent reference/profile has no established absolute source location" };
-      }
-      const resolved = resolveAgentRef(node.agent_ref, dirname(node.agent_ref.slice(5)), {
-        exists: existsSync, readFile: (path) => readFileSync(path, "utf8"),
-      });
-      if (!resolved.ok) return { status: "unknown", evidence: "Current agent specification could not be resolved" };
-      const selected = resolveProfileRuntimeResources(resolved.resolved, resolved.imports, node.profile);
-      if (!selected.ok) return { status: "unknown", evidence: selected.errors.join("; ") };
-      return { status: "known", selected: selected.resources.some(({ resource }) =>
-        "type" in resource && resource.type === "claude_activity_hooks" && "runtime" in resource && resource.runtime === "claude-code") };
-    },
+    getDesiredClaudeActivityHooks: createDesiredClaudeActivityHooksReader(rigRepo.db, {
+      exists: existsSync, readFile: (path) => readFileSync(path, "utf8"),
+    }),
     getClaudeActivityHookEvents: () => deriveRelayEvents(
       { exists: existsSync, readFile: (path) => readFileSync(path, "utf-8") },
       resolve(import.meta.dirname, "../../assets/plugins/openrig-core/hooks/claude.json"),
@@ -204,9 +195,10 @@ export function createRestoreCheckService(
     getStartupContext: (nodeId: string) => {
       return getStartupContext(rigRepo.db, nodeId);
     },
-    hasSnapshot: (rigId: string) => {
-      return snapshotRepo.listSnapshots(rigId).length > 0;
-    },
+    // The roster a current-state restore uses: the latest recorded one, read as snapshot capture reads it (a malformed
+    // one throws, and restore-check reports the restore inputs as unknown).
+    getMaterializedRoster: (rigId: string) => readMaterializedRoster(rigRepo.db, rigId),
+    hasSnapshot: (rigId: string) => snapshotRepo.hasSnapshot(rigId),
     getLatestSnapshot: (rigId: string) => {
       const snapshot = snapshotRepo.getLatestSnapshot(rigId);
       return snapshot ? { id: snapshot.id, kind: snapshot.kind } : null;
@@ -214,14 +206,33 @@ export function createRestoreCheckService(
     getRestoreInputs: (rigId: string) => {
       const rig = rigRepo.getRig(rigId);
       if (!rig) return { unavailable: `Rig ${rigId} no longer exists` };
-      const selected = snapshotRepo.selectRestoreUsable(rigId);
-      if (!selected.ok || !snapshotMatchesCurrentOccupants(snapshotRepo.db, rig, selected.snapshot)) {
-        return {
-          currentStateRehydrate: assessCurrentStateRehydrateEligibility(snapshotRepo.db, rig),
-          reason: selected.ok ? "Selected snapshot names an older occupant" : selected.message,
-        };
+      const poolState = readRestorePoolState(rigRepo.db, rig.nodes);
+      // Restore keeps these seats down as it does drained pool agents. Read beside the pool state, so a failed input read
+      // below keeps them.
+      const stoppedBeforeStart = seatsStoppedBeforeStart(rigRepo.db, rig.nodes.map((node) => node.id));
+      try {
+        const selected = snapshotRepo.selectRestoreUsable(rigId);
+        if (!selected.ok || !snapshotMatchesCurrentOccupants(snapshotRepo.db, rig, selected.snapshot)) {
+          // A current-state rehydrate takes its roster from the rig's recorded topology roster, so a member outside it
+          // is left as it is there too. A malformed roster stops that restore; restore-check then claims nothing about it.
+          let notRestoredNodeIds: string[] | undefined;
+          try {
+            const roster = readTopologyRoster(snapshotRepo.db, rigId);
+            if (roster) notRestoredNodeIds = rig.nodes.map((node) => node.id).filter((nodeId) => !roster.includes(nodeId));
+          } catch { notRestoredNodeIds = undefined; }
+          return {
+            currentStateRehydrate: assessCurrentStateRehydrateEligibility(snapshotRepo.db, rig),
+            poolState,
+            stoppedBeforeStart,
+            reason: selected.ok ? "Selected snapshot names an older occupant" : selected.message,
+            ...(notRestoredNodeIds ? { notRestoredNodeIds } : {}),
+          };
+        }
+        return { snapshot: selected.snapshot, servicesRecord: rigRepo.getServicesRecord(rigId),
+          poolState, stoppedBeforeStart };
+      } catch (err) {
+        return { unavailable: err instanceof Error ? err.message : String(err), poolState, stoppedBeforeStart };
       }
-      return { snapshot: selected.snapshot, servicesRecord: rigRepo.getServicesRecord(rigId) };
     },
     probeDaemonHealth: () => {
       // We're inside the daemon — if this route is responding, daemon is healthy

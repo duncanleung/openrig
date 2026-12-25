@@ -9,6 +9,7 @@ import {
   isTailscaleBind,
   resolveToIpOrNull,
   findTailscaleIpInInterfaces,
+  resolveBearerChecks,
 } from "../src/middleware/auth-bearer-token.js";
 import type { NetworkInterfaceInfo } from "node:os";
 import dns from "node:dns";
@@ -85,7 +86,7 @@ describe("auth-bearer-token middleware (PL-005 Phase B)", () => {
     it("matches CGNAT IPv4 100.64.0.0/10 — second octet 64..127 inclusive", () => {
       expect(isTailscaleBind("100.64.0.0")).toBe(true);
       expect(isTailscaleBind("100.64.0.5")).toBe(true);
-      expect(isTailscaleBind("100.95.124.51")).toBe(true);
+      expect(isTailscaleBind("100.88.0.20")).toBe(true);
       expect(isTailscaleBind("100.127.255.255")).toBe(true);
     });
 
@@ -179,16 +180,16 @@ describe("auth-bearer-token middleware (PL-005 Phase B)", () => {
     });
 
     // Scenario 2: Tailscale IPv4 bind, no bearer → OK
-    it("(2) tailscale IPv4 100.95.124.51 with no bearer → OK", async () => {
+    it("(2) tailscale IPv4 100.88.0.20 with no bearer → OK", async () => {
       await expect(
-        assertBindAuthInvariant({ host: "100.95.124.51", bearerToken: null }),
+        assertBindAuthInvariant({ host: "100.88.0.20", bearerToken: null }),
       ).resolves.toBeUndefined();
     });
 
     // Scenario 3: Tailscale magicDNS hostname → OK (DNS resolves to tailscale IP)
     it("(3) magicDNS hostname that resolves to tailscale IP → OK", async () => {
       const dns = await import("node:dns");
-      const spy = vi.spyOn(dns.promises, "lookup").mockResolvedValue({ address: "100.95.124.51", family: 4 } as unknown as never);
+      const spy = vi.spyOn(dns.promises, "lookup").mockResolvedValue({ address: "100.88.0.20", family: 4 } as unknown as never);
       try {
         await expect(
           assertBindAuthInvariant({ host: "host.tail-scale-net.ts.net", bearerToken: null }),
@@ -221,9 +222,17 @@ describe("auth-bearer-token middleware (PL-005 Phase B)", () => {
 
     // Scenario 7: DNS-fails hostname, no bearer → THROW
     it("(7) DNS-unresolvable hostname with no bearer → THROW (HG-4)", async () => {
-      await expect(
-        assertBindAuthInvariant({ host: "this-host-does-not-exist.invalid", bearerToken: null }),
-      ).rejects.toThrow(AuthBearerTokenStartupError);
+      const lookup = vi.spyOn(dns.promises, "lookup").mockRejectedValue(
+        Object.assign(new Error("getaddrinfo ENOTFOUND this-host-does-not-exist.invalid"), { code: "ENOTFOUND" }),
+      );
+      try {
+        await expect(
+          assertBindAuthInvariant({ host: "this-host-does-not-exist.invalid", bearerToken: null }),
+        ).rejects.toThrow(AuthBearerTokenStartupError);
+        expect(lookup).toHaveBeenCalledWith("this-host-does-not-exist.invalid", { all: false });
+      } finally {
+        lookup.mockRestore();
+      }
     });
 
     // Existing-behavior preservation
@@ -283,9 +292,9 @@ describe("auth-bearer-token middleware (PL-005 Phase B)", () => {
       const result = findTailscaleIpInInterfaces({
         lo0: [iface({ address: "127.0.0.1", internal: true })],
         en0: [iface({ address: "192.168.1.5" })],
-        utun4: [iface({ address: "100.95.124.51" })],
+        utun4: [iface({ address: "100.88.0.20" })],
       });
-      expect(result).toBe("100.95.124.51");
+      expect(result).toBe("100.88.0.20");
     });
 
     it("returns the tailscale ULA IPv6 when only the IPv6 tailnet address is present", () => {
@@ -306,7 +315,7 @@ describe("auth-bearer-token middleware (PL-005 Phase B)", () => {
     it("skips internal interfaces (loopback) even if the address looked CGNAT-shaped", () => {
       // Defense in depth: an internal flag should win over IP match.
       const result = findTailscaleIpInInterfaces({
-        lo0: [iface({ address: "100.95.124.51", internal: true })],
+        lo0: [iface({ address: "100.88.0.20", internal: true })],
       });
       expect(result).toBeNull();
     });
@@ -377,5 +386,40 @@ describe("auth-bearer-token middleware (PL-005 Phase B)", () => {
       });
       expect(res.status).toBe(200);
     });
+  });
+});
+
+// #4181: the one derivation the daemon starts with and a launcher records, so what a record says can't drift from what
+// the daemon checks. The labels never carry a token.
+describe("resolveBearerChecks (#4181)", () => {
+  const OPERATOR = "op-disposable-4181";
+  const TERMINAL = "term-disposable-4181";
+
+  it.each([
+    ["no token, default bind", {}, undefined, null, null, { operator: "absent", terminal: "absent" }],
+    ["the operator token, default bind", { OPENRIG_AUTH_BEARER_TOKEN: OPERATOR }, undefined, OPERATOR, null, { operator: "configured", terminal: "absent" }],
+    ["both tokens, the terminal one trimmed", { OPENRIG_AUTH_BEARER_TOKEN: OPERATOR, OPENRIG_TERMINAL_BEARER_TOKEN: ` ${TERMINAL} ` }, "0.0.0.0", OPERATOR, TERMINAL, { operator: "configured", terminal: "configured" }],
+    ["a whitespace-only terminal token, which counts as unset", { OPENRIG_TERMINAL_BEARER_TOKEN: "  " }, undefined, null, null, { operator: "absent", terminal: "absent" }],
+    ["the operator token on an explicit loopback bind", { OPENRIG_AUTH_BEARER_TOKEN: OPERATOR }, "127.0.0.1", OPERATOR, null, { operator: "configured", terminal: "absent" }],
+    ["the operator token on an explicit tailnet bind", { OPENRIG_AUTH_BEARER_TOKEN: OPERATOR }, "100.64.0.5", OPERATOR, null, { operator: "configured", terminal: "absent" }],
+    ["the operator token on an explicit bind outside loopback and tailnet", { OPENRIG_AUTH_BEARER_TOKEN: OPERATOR }, "0.0.0.0", OPERATOR, OPERATOR, { operator: "configured", terminal: "operator" }],
+  ] as const)("%s", async (_case, env, host, operatorToken, terminalToken, checks) => {
+    const result = await resolveBearerChecks(env, host);
+    expect(result).toEqual({ operatorToken, terminalToken, checks });
+    expect(JSON.stringify(result.checks)).not.toContain(OPERATOR);
+    expect(JSON.stringify(result.checks)).not.toContain(TERMINAL);
+  });
+
+  it.each([
+    ["an empty", ""],
+    ["a blank", "   "],
+  ] as const)("%s operator token reads empty, and its check still answers 401 without a bearer, as the middleware has", async (_case, value) => {
+    const result = await resolveBearerChecks({ OPENRIG_AUTH_BEARER_TOKEN: value }, undefined);
+    expect(result.checks.operator).toBe("empty");
+    expect(result.operatorToken).toBe(value);
+    const app = new Hono();
+    app.use("/guarded", authBearerTokenMiddleware({ expectedToken: result.operatorToken }));
+    app.get("/guarded", (c) => c.text("ok"));
+    expect((await app.request("/guarded")).status).toBe(401);
   });
 });

@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import type Database from "better-sqlite3";
 import type { RigRepository } from "./rig-repository.js";
 import type { SessionRegistry } from "./session-registry.js";
@@ -7,6 +8,10 @@ import type { TmuxAdapter } from "../adapters/tmux.js";
 import type { QueueRepository } from "./queue-repository.js";
 import { findOtherSessionOwner } from "./session-owner.js";
 import { DeliveryGuardError } from "./seat-delivery-guard.js";
+import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
+import { isRosterReadyNotice, rosterReadyNoticeId } from "./roster-ready-notice.js";
+import { OPENRIG_SENDER } from "../lib/pane-envelope.js";
+import { cleanSeatSkills, seatSkillPaths } from "./seat-skill-storage.js";
 
 type ClaimedSessionRow = {
   session_id: string;
@@ -71,6 +76,8 @@ export type RemoveNodeResult =
       sessionKeptFor?: string;
       fallbackDestination?: string;
       reroutedQitemIds: string[];
+      /** #4713: what stayed in the removed seat's skill storage (edited or unrecorded files), or why it was kept. */
+      keptSkills?: string[];
     }
   | {
       ok: false;
@@ -91,6 +98,7 @@ type ShrinkNodeOutcome = {
   status: "removed" | "failed";
   sessionsKilled: number;
   sessionKeptFor?: string;
+  keptSkills?: string[];
   code?: Exclude<RemoveNodeResult, { ok: true }>["code"];
   retained?: true;
   sessionStopped?: boolean;
@@ -537,12 +545,17 @@ export class RigLifecycleService {
     }
 
     const preserveDetachedClaimedSession = node.latest_session_origin === "claimed" && node.latest_session_status === "detached";
-    const keepSession = preserveDetachedClaimedSession || sessionOwner !== null;
+    // Removing membership does not stop an external CLI's caller-owned process or require a tmux server.
+    const externallyOwned = seatProcessOwner(resolveSeatKind(this.sessionRegistry.getBindingForNode(node.node_id)?.attachmentType)) === "external";
+    const keepSession = externallyOwned || preserveDetachedClaimedSession || sessionOwner !== null;
     const sessionStopped = !keepSession && Boolean(node.latest_session_name);
 
     let sessionsKilled = 0;
+    // #4713: whether the seat's consumer is confirmed gone, so its skill storage can go with it (teardown's rule).
+    let consumerStopped = !node.latest_session_name;
     if (node.latest_session_name && !keepSession) {
       const kill = await this.tmuxAdapter?.killSession(node.latest_session_name);
+      consumerStopped = Boolean(kill && (kill.ok || kill.code === "session_not_found"));
       if (kill && !kill.ok && kill.code !== "session_not_found") {
         return {
           ok: false,
@@ -570,12 +583,22 @@ export class RigLifecycleService {
       }
     }
 
+    // Read before the node row goes. A released claimed session may still run and read the seat's skills.
+    const skillSeat = this.db.prepare(`SELECT runtime,
+        EXISTS (SELECT 1 FROM sessions s WHERE s.node_id = n.id AND s.origin = 'claimed' AND s.status = 'detached'
+          AND s.intentionally_stopped = 0) AS held
+      FROM nodes n WHERE n.id = ?`).get(node.node_id) as { runtime: string | null; held: number } | undefined;
+
+    const queueEvents: ReturnType<QueueRepository["updateWithinTransaction"]>["persistedEvents"] = [];
     const persisted: Array<{ type: "session.detached" | "node.removed"; seq: number; createdAt: string }> = [];
     let rosterEvent: ReturnType<EventBus["persistWithinTransaction"]> | null = null;
     const tx = this.db.transaction(() => {
       const remaining = this.activeQitemIdsForSessionNames(addressedSessions);
-      if (remaining.length > 0 && sessionStopped && node.latest_session_id) {
+      if (sessionStopped && node.latest_session_id && node.latest_session_name) {
         this.sessionRegistry.markIntentionallyStopped(node.latest_session_id);
+        this.eventBus.persistWithinTransaction({ type: "session.stopped", rigId, nodeId: node.node_id,
+          sessionId: node.latest_session_id, sessionName: node.latest_session_name,
+          operator: "rig remove", reason: "node_removal" });
         this.sessionRegistry.clearBinding(node.node_id);
       }
       if (node.latest_session_name && !keepSession) {
@@ -594,6 +617,16 @@ export class RigLifecycleService {
         nodeId: node.node_id,
       });
       persisted.push({ type: "node.removed", seq: removed.seq, createdAt: removed.createdAt });
+      const noticeSessions = node.latest_session_name ? [node.latest_session_name] : [];
+      for (const notice of this.activeQitemsForSessionNames(noticeSessions).filter(isRosterReadyNotice)) {
+        // A live replacement owns this shared name; close only the removed generation's notice.
+        if (sessionOwner && notice.qitem_id !== rosterReadyNoticeId(rigId, node.latest_session_name!)) continue;
+        const updated = this.queueRepo.updateWithinTransaction({
+          qitemId: notice.qitem_id, actorSession: OPENRIG_SENDER, state: "done",
+          closureReason: "no-follow-on", resolution: "seat removed", transitionNote: "seat removed",
+        });
+        queueEvents.push(...updated.persistedEvents);
+      }
       this.rigRepo.deleteNode(node.node_id);
       rosterEvent = this.eventBus.persistWithinTransaction({
         type: "topology.roster_recorded",
@@ -626,6 +659,7 @@ export class RigLifecycleService {
         });
       }
     }
+    for (const event of queueEvents) this.eventBus.notifySubscribers(event);
     if (rosterEvent) this.eventBus.notifySubscribers(rosterEvent);
 
     if (remaining.length > 0) {
@@ -649,12 +683,15 @@ export class RigLifecycleService {
       };
     }
 
+    const keptSkills = this.cleanupRemovedSeatSkills(rigId, node.logical_id, skillSeat, consumerStopped);
+
     return {
       ok: true,
       rigId,
       nodeId: node.node_id,
       logicalId: node.logical_id,
       sessionsKilled,
+      ...(keptSkills.length > 0 ? { keptSkills } : {}),
       ...(sessionOwner ? { sessionKeptFor: `${sessionOwner.logical_id}@${sessionOwner.rig_name}` } : {}),
       ...(fallbackDestination !== undefined ? { fallbackDestination } : {}),
       reroutedQitemIds: activeQitemIds,
@@ -786,6 +823,7 @@ export class RigLifecycleService {
         status: "removed",
         sessionsKilled: removed.sessionsKilled,
         ...(removed.sessionKeptFor ? { sessionKeptFor: removed.sessionKeptFor } : {}),
+        ...(removed.keptSkills ? { keptSkills: removed.keptSkills } : {}),
       });
     }
 
@@ -825,6 +863,29 @@ export class RigLifecycleService {
     };
   }
 
+  /**
+   * #4713: a seat removed from a rig that stays up takes its skill storage with it, under the rule `rig down --delete`
+   * uses: only once its consumer is confirmed stopped, and only OpenRig's unchanged files and, when nothing is kept,
+   * its records. The node is gone, so no restore of this rig rebuilds the seat from them. Returns what was kept.
+   */
+  private cleanupRemovedSeatSkills(
+    rigId: string,
+    logicalId: string,
+    seat: { runtime: string | null; held: number } | undefined,
+    consumerStopped: boolean,
+  ): string[] {
+    if (!seat || (seat.runtime !== "claude-code" && seat.runtime !== "codex")) return [];
+    const paths = seatSkillPaths({ rigId, logicalId, runtime: seat.runtime });
+    if (!fs.existsSync(paths.root)) return [];
+    if (!consumerStopped || seat.held === 1) return [`Seat skills for ${logicalId} kept: its consumer isn't confirmed stopped (${paths.root})`];
+    try {
+      const cleaned = cleanSeatSkills(paths, { dropRecords: true });
+      return [...cleaned.kept, ...cleaned.refused];
+    } catch (err) {
+      return [`Seat skill cleanup for ${logicalId}: ${(err as Error).message}`];
+    }
+  }
+
   /** A member failure during a shrink, restated so it doesn't deny effects the shrink already applied. */
   private withShrinkEffects(
     memberError: string,
@@ -844,16 +905,22 @@ Shrinking pod '${namespace}' already ${applied.join("; ")}; those changes were n
   }
 
   private activeQitemIdsForSessionNames(sessionNames: string[]): string[] {
+    return this.activeQitemsForSessionNames(sessionNames)
+      .filter(row => !isRosterReadyNotice(row))
+      .map(row => row.qitem_id);
+  }
+
+  private activeQitemsForSessionNames(sessionNames: string[]): Array<{ qitem_id: string; source_session: string }> {
     const uniqueSessionNames = [...new Set(sessionNames)];
     if (uniqueSessionNames.length === 0) return [];
     const placeholders = uniqueSessionNames.map(() => "?").join(", ");
-    return (this.db.prepare(`
-      SELECT qitem_id
+    return this.db.prepare(`
+      SELECT qitem_id, source_session
       FROM queue_items
       WHERE destination_session IN (${placeholders})
         AND state IN ('pending', 'in-progress', 'blocked')
       ORDER BY qitem_id
-    `).all(...uniqueSessionNames) as Array<{ qitem_id: string }>).map((row) => row.qitem_id);
+    `).all(...uniqueSessionNames) as Array<{ qitem_id: string; source_session: string }>;
   }
 
   private activeQitemsError(subject: string, activeQitemIds: string[], before = "removal"): string {

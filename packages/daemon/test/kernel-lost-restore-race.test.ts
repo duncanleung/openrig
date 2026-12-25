@@ -4,13 +4,14 @@
 
 import { describe, it, expect, vi } from "vitest";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
+import { BootstrapRepository } from "../src/domain/bootstrap-repository.js";
 import { Reconciler } from "../src/domain/reconciler.js";
 import { bootKernelIfNeeded } from "../src/domain/kernel-boot.js";
 import { restoreExistingRigUnattended } from "../src/domain/existing-rig-restore.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 
 describe("real automatic kernel restore and manual-up race", () => {
-  it.each(["auto-first", "manual-first", "auto-rehydrate", "auto-first-fresh"])("restores once: %s", async mode => {
+  it.each(["auto-first", "manual-first", "auto-rehydrate", "auto-first-fresh", "auto-first-blank-cwd"])("restores once: %s", async mode => {
     const db = createFullTestDb();
     const name = "operator-agent@kernel", token = "00000000-0000-4000-8000-000000001078";
     const live = new Set([name]);
@@ -47,6 +48,9 @@ describe("real automatic kernel restore and manual-up race", () => {
     const setup = createTestApp(db, { tmux, listProcesses, adapters: { "claude-code": adapter } as never });
     const { rigRepo, sessionRegistry, snapshotRepo, snapshotCapture, restoreOrchestrator, eventBus, app } = setup;
     const rig = rigRepo.createRig("kernel");
+    const history = new BootstrapRepository(db);
+    const run = history.createRun("rig_spec", "/tmp/rigs/launch/kernel/rig-claude-only.yaml");
+    history.updateRunStatus(run.id, "completed", { rigId: rig.id });
     db.prepare("INSERT INTO pods (id, rig_id, label) VALUES (?, ?, ?)").run("pod1078", rig.id, "Kernel");
     const node = rigRepo.addNode(rig.id, "operator.agent", { runtime: "claude-code", cwd: "/tmp", podId: "pod1078" });
     const old = sessionRegistry.registerSession(node.id, name);
@@ -58,9 +62,9 @@ describe("real automatic kernel restore and manual-up race", () => {
       .run(node.id, "[]", "[]", "[]", "claude-code");
     if (mode !== "auto-rehydrate") snapshotCapture.captureSnapshot(rig.id, "manual");
     live.clear();
-    await new Reconciler({ db, sessionRegistry, eventBus, tmuxAdapter: tmux }).reconcile(rig.id);
+    const detachedAtStart = new Set((await new Reconciler({ db, sessionRegistry, eventBus, tmuxAdapter: tmux }).reconcile(rig.id)).detachedSessionIds);
     let automatic!: Promise<{ errors: string[] }>;
-    const boot = () => bootKernelIfNeeded({ rigRepo, sessionRegistry, eventBus, bootstrapOrchestrator: setup.bootstrapOrchestrator,
+    const boot = () => bootKernelIfNeeded({ rigRepo, sessionRegistry, eventBus, bootstrapOrchestrator: setup.bootstrapOrchestrator, detachedAtStart,
       specsDir: "/tmp", cwdOverride: "/tmp", degradedTimeoutMs: 0, probeRuntimes: async () => ({ claudeCode: "ok", codex: "ok" }), log: () => {},
       restoreLostKernel: rigId => automatic = restoreExistingRigUnattended({ rigRepo, snapshotRepo, snapshotCapture, restoreOrchestrator,
         runtimeAdapters: { "claude-code": adapter } as never }, rigId, () => true),
@@ -90,9 +94,10 @@ describe("real automatic kernel restore and manual-up race", () => {
           expect(response.status).toBe(200);
           expect(await response.json()).toMatchObject({ nodes: [{ logicalId: "operator.agent", status: "fresh-primed" }] });
         } else {
-          // The same restore, asked for by hand: it waits for the running one instead of colliding.
+          // The same restore, asked for by hand: it waits for the running one instead of colliding. A blank --cwd is no
+          // override, as for a fresh launch, so it is still the same restore.
           let settled = false;
-          const manual = up().then((response) => { settled = true; return response; });
+          const manual = up(mode === "auto-first-blank-cwd" ? { cwdOverride: "   " } : {}).then((response) => { settled = true; return response; });
           await new Promise<void>(r => setTimeout(r, 20));
           expect(settled).toBe(false);
           release();
@@ -108,6 +113,8 @@ describe("real automatic kernel restore and manual-up race", () => {
       await new Promise<void>(r => setImmediate(r));
       const status = tracker.getStatus();
       expect(status.kernelState).toBe(mode === "manual-first" ? "skipped" : "ready");
+      expect(status.variant).toBe("rig-claude-only.yaml");
+      expect(rigRepo.getKernelVariantFromBootstrap(rig.id, "/tmp")).toBe("rig-claude-only.yaml");
       expect(tmux.createSession).toHaveBeenCalledTimes(mode === "auto-first-fresh" ? 2 : 1);
       expect(sessionRegistry.getSessionsForRig(rig.id).filter(s => s.status === "running")).toHaveLength(1);
       if (mode === "auto-rehydrate") {

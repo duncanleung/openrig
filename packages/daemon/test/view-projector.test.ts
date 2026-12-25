@@ -112,6 +112,28 @@ describe("ViewProjector (PL-004 Phase B; L5 read-only projections)", () => {
     expect(result.rows[0]!.state).toBe("blocked");
   });
 
+  it("show held lists only active rows, even when a closed row kept a stale blocked_on (#4006)", async () => {
+    const seed = async (body: string, state: string) => {
+      const item = await queueRepo.create({
+        sourceSession: "alice@product-lab",
+        destinationSession: "delivery@product-lab",
+        body,
+        nudge: false,
+      });
+      db.prepare("UPDATE queue_items SET state = ?, blocked_on = ? WHERE qitem_id = ?")
+        .run(state, "dep@product-lab", item.qitemId);
+    };
+    await seed("finished work", "done");
+    await seed("handed-off work", "handed-off");
+    await seed("canceled work", "canceled");
+    await seed("denied work", "denied");
+    await seed("failed work", "failed");
+    await seed("waiting work", "in-progress");
+    await seed("queued work", "pending");
+    const result = projector.show("held");
+    expect(result.rows.map((r) => r.state).sort()).toEqual(["blocked", "in-progress", "pending"]);
+  });
+
   it("show escalations returns qitems with closure_reason='escalation'", () => {
     // No escalations in fixture; should return 0.
     const result = projector.show("escalations");
@@ -229,15 +251,20 @@ describe("ViewProjector (PL-004 Phase B; L5 read-only projections)", () => {
     expect(result.custom[0]!.viewName).toBe("my-view");
   });
 
-  it("notifyViewChanged persists view.changed for the enclosing drain without direct delivery", () => {
+  it("notifyViewChanged delivers view.changed in memory and stores no row", () => {
     const captured: unknown[] = [];
     bus.subscribe((e) => captured.push(e));
+    const before = bus.maxSeq();
     projector.notifyViewChanged("recently-active", "queue.created");
-    expect(captured).toEqual([]);
-    expect(bus.replayAll(0).at(-1)).toMatchObject({
+    expect(captured).toHaveLength(1);
+    expect(captured[0]).toMatchObject({
       type: "view.changed",
       viewName: "recently-active",
       cause: "queue.created",
+      transient: true,
+      seq: before,
     });
+    expect(bus.replayAll(0).filter((event) => event.type === "view.changed")).toEqual([]);
+    expect(bus.maxSeq()).toBe(before);
   });
 });

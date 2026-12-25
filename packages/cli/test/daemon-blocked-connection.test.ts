@@ -118,7 +118,9 @@ describe("transport render: blocked is not down", () => {
     const { err } = render(await connectionError("EPERM"));
     expect(err).toMatch(/Codex sandbox/);
     expect(err).toMatch(/#275/);
-    expect(err).toMatch(/cannot change its own sandbox/);
+    expect(err).toMatch(/This session can't lift its own sandbox; only the user can, for one command or for the session/);
+    expect(err).toMatch(/Tell the user this session cannot reach OpenRig/);
+    expect(err).not.toMatch(/The seat cannot|this seat cannot/);
     expect(err).toContain("The agent is waiting for permission or can't reach the daemon");
     expect(err).toMatch(/docs\/reference\/help\.md/);
     expect(err).not.toMatch(DOWN_ADVICE);
@@ -158,6 +160,23 @@ describe("transport render: blocked is not down", () => {
 });
 
 describe("status probe keeps the cause; the precheck guard agrees with the transport render", () => {
+  it.each([
+    ["http://remote.example:7433", true],
+    ["http://127.0.0.1:7433", false],
+    ["http://localhost:7433", false],
+    ["http://[::1]:7433", false],
+  ])("marks blocked explicit remote targets for %s", async (url, remote) => {
+    vi.stubEnv("OPENRIG_URL", url);
+    try {
+      const status = await getDaemonStatus(lifecycleDeps({ fetch: probeFailing("EPERM") }));
+      expect(status.state).toBe("unverified");
+      expect(status.probeErrorCode).toBe("EPERM");
+      expect(status.explicitRemote === true).toBe(remote);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("records EPERM on every probe path, and never calls a blocked probe 'stopped'", async () => {
     process.env.OPENRIG_URL = URL;
     try {
@@ -202,12 +221,14 @@ describe("status probe keeps the cause; the precheck guard agrees with the trans
     }
   });
 
-  it("the guard and the transport render give the same blocked guidance (both entry points agree)", async () => {
+  it("both entry points share blocked guidance, while a transport failure keeps the outcome unknown", async () => {
     vi.stubEnv("CODEX_SANDBOX_NETWORK_DISABLED", "1");
     const guard = statusGuardMessage({ state: "unverified", probeErrorCode: "EPERM" } as DaemonStatus);
     const transport = JSON.parse(render(await connectionError("EPERM"), true).out).error;
-    expect(guard.action).toBe(transport.action);
-    const shared = transport.consequence.replace(/^The command was not delivered\. /, "");
+    // No write annotated its outcome, so there's no recovery ID to reconcile: the effect is checked instead.
+    expect(transport.action).toBe(`${guard.action} Then check the command's effect before repeating it; a read is safe to repeat.`);
+    expect(transport.outcome).toBe("unknown");
+    const shared = transport.consequence.replace(/^The command's outcome is UNKNOWN — the connection was lost before a usable response, so the request may have reached the daemon\. /, "");
     expect(guard.consequence.endsWith(shared)).toBe(true);
     expect(guard.action).toMatch(/#275|help\.md/);
   });
@@ -260,7 +281,7 @@ describe("sandboxed liveness: EPERM on kill(pid, 0) is not a dead daemon", () =>
     expect(live("sent", "Z")).toBe("dead");
     expect(live("sent", null)).toBe("unknown");
     expect(live("missing", "S")).toBe("dead");
-    expect(live("not-permitted", "S")).toBe("alive");
+    expect(live("not-permitted", "S")).toBe("unknown");
     expect(live("not-permitted", "Z")).toBe("dead");
     expect(live("not-permitted", null)).toBe("unknown");
   });
@@ -270,6 +291,12 @@ describe("sandboxed liveness: EPERM on kill(pid, 0) is not a dead daemon", () =>
     expect(signalProbe(1, () => true)).toBe("sent");
     expect(signalProbe(1, throwing("EPERM"))).toBe("not-permitted");
     expect(signalProbe(1, throwing("ESRCH"))).toBe("missing");
+  });
+
+  it("an error other than ESRCH is never evidence that the process is gone", () => {
+    const throwing = (code: string | undefined) => () => { throw Object.assign(new Error(String(code)), { code }); };
+    expect(signalProbe(1, throwing("EINVAL"))).toBe("not-permitted");
+    expect(signalProbe(1, throwing(undefined))).toBe("not-permitted");
   });
 
   it("unknown liveness plus a blocked probe is unverified with EPERM, never stale, and the guard says blocked", async () => {
@@ -287,14 +314,16 @@ describe("sandboxed liveness: EPERM on kill(pid, 0) is not a dead daemon", () =>
     expect(guard.fact).not.toMatch(/not running/i);
   });
 
-  it("unknown liveness plus a refused probe is still a stopped daemon with down advice", async () => {
+  // #2860: a refusal from a shell that can't inspect the pid is "stopped" only with the daemon's clean-shutdown receipt.
+  it("unknown liveness plus a refused probe and no clean shutdown is unverified, not stopped", async () => {
     const status = await getDaemonStatus(withState({
       isProcessAlive: () => false,
       processLiveness: sandboxLiveness,
       fetch: probeFailing("ECONNREFUSED"),
     }));
-    expect(status.state).toBe("stopped");
-    expect(statusGuardMessage(status).fact).toMatch(/not running/i);
+    expect(status.state).toBe("unverified");
+    expect(status.pidUnseen).toBe(true);
+    expect(statusGuardMessage(status).fact).toMatch(/couldn't connect.*from this shell/i);
   });
 
   it("unknown liveness plus a healthy probe is running", async () => {

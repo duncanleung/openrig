@@ -1,6 +1,9 @@
 import { execFile } from "node:child_process";
+import fs from "node:fs";
 import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
+import { parseLinuxProcessArguments } from "./native-process-arguments.js";
+import { readWindowsProcessesStrict } from "./windows-process-table.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -8,15 +11,32 @@ const execFileAsync = promisify(execFile);
 export interface ProcessTableRow {
   pid: number;
   ppid: number;
-  pgid: number;
-  tpgid: number;
+  /** POSIX-only; absent on Windows. Never use a synthetic foreground group. */
+  pgid?: number;
+  tpgid?: number;
+  platform?: "win32";
+  /** An observed Windows PID/parent with unreadable runtime identity; not an omitted process. */
+  identityReadable?: false;
+  executablePath?: string;
   executableName: string;
   /** lstart, in local time: the identity half of pid + start time. */
   startedAt: string;
   command: string;
+  /** Exact argv for Codex and foreground processes from this same /proc sample; null when unreadable or malformed. */
+  argv?: string[] | null;
+  /** The run state's letter from the same /proc stat line (`Z` is a zombie, proc_pid_stat(5) field 3). Absent where it
+   *  wasn't read: `ps` on other platforms isn't asked for it. */
+  state?: string;
+}
+
+/** Permission-hidden Linux processes make absence unprovable, without changing the rows a listing exposes. */
+export interface ProcessTableCensus {
+  rows: ProcessTableRow[];
+  permissionHiddenPids: number[];
 }
 
 let inFlight: Promise<ProcessTableRow[]> | null = null;
+let censusInFlight: Promise<ProcessTableCensus> | null = null;
 let procRoot = "/proc";
 
 /**
@@ -26,8 +46,56 @@ let procRoot = "/proc";
  * read.
  */
 export function readProcessTable(): Promise<ProcessTableRow[]> {
-  inFlight ??= (process.platform === "linux" ? readProcTable(procRoot) : readPsTable()).finally(() => { inFlight = null; });
+  inFlight ??= readProcessTableCensus().then(census => census.rows);
   return inFlight;
+}
+
+/** The same shared read, with the omissions relevant to a caller using absence as evidence. */
+export function readProcessTableCensus(): Promise<ProcessTableCensus> {
+  censusInFlight ??= (process.platform === "win32" ? readWindowsProcessesStrict().then(rows => ({ rows, permissionHiddenPids: [] }))
+    : process.platform === "linux" ? readProcCensus(procRoot)
+    : readPsTable().then(rows => ({ rows, permissionHiddenPids: [] }))).finally(() => {
+      censusInFlight = null;
+      inFlight = null;
+    });
+  return censusInFlight;
+}
+
+/** A census of the table that begins now and is shared with no other caller, for evidence that must be newer than this
+ *  moment: a shared read still in flight may have listed its processes before a process started. Its permission-hidden
+ *  pids are kept, so a caller using absence as evidence can tell it couldn't see every process. */
+export function readProcessTableCensusNow(): Promise<ProcessTableCensus> {
+  return process.platform === "win32" ? readWindowsProcessesStrict().then(rows => ({ rows, permissionHiddenPids: [] }))
+    : process.platform === "linux" ? readProcCensus(procRoot)
+    : readPsTable().then(rows => ({ rows, permissionHiddenPids: [] }));
+}
+
+/** A process's children as Linux lists them, read now: every owner's, including those /proc's hidepid=2 leaves out of
+ *  a census. Null where there's no such list (another platform, or a kernel without it). */
+export function readProcessChildrenNow(pid: number): Promise<number[] | null> {
+  return process.platform === "linux" ? readProcChildren(pid, procRoot) : Promise.resolve(null);
+}
+
+/** The pids in a process's `task/<tid>/children` files (`root` for tests). Each lists the children one thread started,
+ *  so every thread's is read; a thread that exited meanwhile has none. The files are the process's own, readable under
+ *  any hidepid. Null when no thread has one (a kernel without CONFIG_PROC_CHILDREN). Rejects when the threads can't be
+ *  listed (the process is gone) or a file that exists can't be read. */
+export async function readProcChildren(pid: number, root = "/proc"): Promise<number[] | null> {
+  const task = `${root}/${pid}/task`;
+  let listed = false;
+  const children: number[] = [];
+  for (const tid of await fs.promises.readdir(task)) {
+    let text: string;
+    try {
+      text = await fs.promises.readFile(`${task}/${tid}/children`, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
+    listed = true;
+    for (const child of text.split(/\s+/)) if (child) children.push(Number(child));
+  }
+  return listed ? children : null;
 }
 
 /** Points the Linux read at a /proc of a test's own, so a scenario's processes reach the observers through it; no
@@ -64,6 +132,34 @@ function lstart(epochSeconds: number): string {
   const d = new Date(epochSeconds * 1000);
   const two = (n: number) => String(n).padStart(2, "0");
   return `${DAYS[d.getDay()]} ${MONTHS[d.getMonth()]} ${String(d.getDate()).padStart(2, " ")} ${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())} ${d.getFullYear()}`;
+}
+
+/** Each process's start time as first read here, by /proc root and `pid:start ticks`, with the read that added it.
+ *  /proc/stat's btime is the wall clock less the uptime, so it moves when a VM's slow guest clock is stepped forward
+ *  (WSL2: a few seconds about every 35 s) though nothing rebooted. A start time is half a process's identity, so a
+ *  process keeps the one it was first read with; one first seen now is dated by the btime read now. An entry goes once
+ *  a whole read finishes without its process, unless a later read added it. A process whose stat that read was
+ *  denied still runs, so its entry stays. */
+const startTimes = new Map<string, Map<string, { startedAt: string; addedBy: number }>>();
+
+function startedAtFor(root: string, read: number, pid: string, ticks: number, bootTime: number): string {
+  let known = startTimes.get(root);
+  if (!known) startTimes.set(root, known = new Map());
+  const key = `${pid}:${ticks}`;
+  const entry = known.get(key);
+  if (entry) return entry.startedAt;
+  const startedAt = lstart(bootTime + Math.floor(ticks / TICKS_PER_SECOND));
+  known.set(key, { startedAt, addedBy: read });
+  return startedAt;
+}
+
+function forgetExited(root: string, read: number, seen: Set<string>, hiddenPids: number[]): void {
+  const known = startTimes.get(root);
+  if (!known) return;
+  const hidden = new Set(hiddenPids.map(String));
+  for (const [key, entry] of known) {
+    if (entry.addedBy < read && !seen.has(key) && !hidden.has(key.slice(0, key.indexOf(":")))) known.delete(key);
+  }
 }
 
 /** What ps prints in the C locale of a name or command line read one character a byte (latin1): a control character
@@ -129,18 +225,24 @@ const READER_SOURCE = String.raw`
 
 let reader: Worker | null = null;
 let lastAsk = 0;
-const asked = new Map<number, { worker: Worker; rows: ProcessTableRow[]; resolve: (rows: ProcessTableRow[]) => void; reject: (error: Error) => void }>();
+const asked = new Map<number, { worker: Worker; root: string; seen: Set<string>; census: ProcessTableCensus;
+  resolve: (census: ProcessTableCensus) => void; reject: (error: Error) => void }>();
 
 /** The process table read from /proc (`root` for tests): the rows ps would print, without a process of its own. The
  *  files are read on the reader's thread: a read that waits (a cmdline waits on its process's memory lock) holds that
  *  thread, never the daemon's event loop, which only parses what it is sent. */
 export function readProcTable(root = "/proc"): Promise<ProcessTableRow[]> {
+  return readProcCensus(root).then(census => census.rows);
+}
+
+/** A /proc read whose permission omissions stay distinct from processes that have exited. */
+export function readProcCensus(root = "/proc"): Promise<ProcessTableCensus> {
   const worker = reader ??= startReader();
   const id = ++lastAsk;
   // Idle, the reader keeps no process up; while an answer is owed it does.
   worker.ref();
   return new Promise((resolve, reject) => {
-    asked.set(id, { worker, rows: [], resolve, reject });
+    asked.set(id, { worker, root, seen: new Set(), census: { rows: [], permissionHiddenPids: [] }, resolve, reject });
     worker.postMessage({ id, root });
   });
 }
@@ -153,14 +255,23 @@ function startReader(): Worker {
     if (!ask) return;
     if ("files" in part) {
       for (const [pid, stat, cmdline] of part.files) {
-        const row = procRow(pid, stat, cmdline, part.bootTime);
-        if (row) ask.rows.push(row);
+        const row = procRow(pid, stat, cmdline, (ticks) => {
+          ask.seen.add(`${pid}:${ticks}`);
+          return startedAtFor(ask.root, part.id, pid, ticks, part.bootTime);
+        });
+        if (row) ask.census.rows.push(row);
+        if (typeof stat !== "string" && (stat.code === "EPERM" || stat.code === "EACCES")) {
+          ask.census.permissionHiddenPids.push(Number(pid));
+        }
       }
       if (!part.done) return;
     }
     asked.delete(part.id);
     if (asked.size === 0) worker.unref();
-    if ("files" in part) ask.resolve(ask.rows);
+    if ("files" in part) {
+      forgetExited(ask.root, part.id, ask.seen, ask.census.permissionHiddenPids);
+      ask.resolve(ask.census);
+    }
     else ask.reject(new Error(part.error));
   });
   // A reader lost fails what it owed, and only that: its `error` then its `exit` may come after the next read has
@@ -181,7 +292,7 @@ function startReader(): Worker {
 /** The errors of a read under /proc/<pid> once the process has exited. */
 const PROCESS_GONE = new Set(["ENOENT", "ESRCH"]);
 
-function procRow(pid: string, stat: ProcFile, cmdlineFile: ProcFile | null, bootTime: number): ProcessTableRow | null {
+function procRow(pid: string, stat: ProcFile, cmdlineFile: ProcFile | null, startedAt: (ticks: number) => string): ProcessTableRow | null {
   // Exited between the listing and the read, or hidden; without its stat ps lists nothing of it either.
   if (typeof stat !== "string" || cmdlineFile === null) return null;
   // Only a process that is gone is dropped. One whose command line cannot be read (denied, say) is still running, and
@@ -205,8 +316,11 @@ function procRow(pid: string, stat: ProcFile, cmdlineFile: ProcFile | null, boot
     tpgid: Number(fields[5]),
     // The kernel may give a worker thread a longer name; ucomm is the task name's 15 bytes.
     executableName: printable(comm.slice(0, 15)),
-    startedAt: lstart(bootTime + Math.floor(Number(fields[19]) / TICKS_PER_SECOND)),
+    state: fields[0],
+    startedAt: startedAt(Number(fields[19])),
     command,
+    ...(name === "codex" || (Number(fields[2]) > 0 && fields[2] === fields[5]) ? { argv: typeof cmdlineFile === "string"
+      ? parseLinuxProcessArguments(Buffer.from(cmdlineFile, "latin1")) : null } : {}),
   };
 }
 

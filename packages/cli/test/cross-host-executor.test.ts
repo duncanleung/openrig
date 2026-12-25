@@ -4,6 +4,7 @@ import { spawn as spawnChild } from "node:child_process";
 import {
   runCrossHostCommand,
   classifyResult,
+  KILL_GRACE_MS,
   shellQuote,
   type SpawnFn,
 } from "../src/cross-host-executor.js";
@@ -156,8 +157,10 @@ describe("runCrossHostCommand", () => {
     expect(capture.command).toBe("ssh");
     // D13 supersession: the remote command now runs under `sh -lc` (login-shell PATH
     // resolution) — the quoted argv rides inside one further quoting layer.
+    // SEP-1: `--` ends ssh's own option parsing before the target.
     expect(capture.args).toEqual([
       "-o", "ConnectTimeout=10",
+      "--",
       "vm-test.local",
       "sh -lc ''\\''rig'\\'' '\\''send'\\'' '\\''dev-impl@rig'\\'' '\\''hello world'\\'' '\\''--verify'\\'''",
     ]);
@@ -185,6 +188,21 @@ describe("runCrossHostCommand", () => {
     expect(line.indexOf("OPENRIG_SESSION_NAME=")).toBeLessThan(line.indexOf("send")); // env precedes the command
   });
 
+  // A relayed `rig send` for a caller on this host: the remote CLI tells its daemon, whose receipt is printed back here.
+  it("prefixes OPENRIG_SEND_FROM_ANOTHER_HOST=1 into the sh -lc line after any origin, through the same quoting", async () => {
+    const triple = "dev50@v-rig@origin-host";
+    const argv = ["rig", "send", "dev-impl@rig", "hi"];
+    for (const [opts, inner] of [
+      [{ fromAnotherHost: true }, `OPENRIG_SEND_FROM_ANOTHER_HOST=1 ${argv.map(shellQuote).join(" ")}`],
+      [{ fromAnotherHost: true, originTriple: triple }, `OPENRIG_SESSION_NAME=${shellQuote(triple)} OPENRIG_SEND_FROM_ANOTHER_HOST=1 ${argv.map(shellQuote).join(" ")}`],
+    ] as const) {
+      const capture: { command?: string; args?: readonly string[] } = {};
+      const spawn = mockSpawnFor({ exitCode: 0, stdout: "ok\n", capture });
+      await runCrossHostCommand(HOST, argv, { spawn, ...opts });
+      expect(String(capture.args?.[capture.args.length - 1] ?? "")).toBe(`sh -lc ${shellQuote(inner)}`);
+    }
+  });
+
   it("A2 — NO originTriple ⇒ NO env prefix (backward-compatible; the local/no-origin path is byte-unchanged)", async () => {
     const capture: { command?: string; args?: readonly string[] } = {};
     const spawn = mockSpawnFor({ exitCode: 0, stdout: "ok\n", capture });
@@ -200,6 +218,29 @@ describe("runCrossHostCommand", () => {
     await runCrossHostCommand(HOST_WITH_USER, ["rig", "ps"], { spawn });
     expect(capture.args?.[0]).toBe("-l");
     expect(capture.args?.[1]).toBe("ops");
+  });
+
+  it("SEP-1 — `--` separates the options from the target, whatever shape the target has", async () => {
+    const capture: { command?: string; args?: readonly string[] } = {};
+    const spawn = mockSpawnFor({ exitCode: 0, capture });
+    await runCrossHostCommand({ id: "vm-test", transport: "ssh", target: "-oProxyCommand=touch /tmp/nothing" }, ["rig", "ps"], { spawn });
+    const args = capture.args ?? [];
+    const separator = args.indexOf("--");
+    expect(separator).toBeGreaterThan(0);
+    // The whole target reaches ssh as one argument after the separator, so an option-shaped
+    // destination is a host ssh rejects rather than an option it obeys.
+    expect(args[separator + 1]).toBe("-oProxyCommand=touch /tmp/nothing");
+    // Everything we pass as an option stays before it.
+    expect(separator).toBeGreaterThan(args.indexOf("-o"));
+    expect(separator).toBeLessThan(args.length - 1);
+  });
+
+  it("SEP-1 — the separator sits after -l <user> too", async () => {
+    const capture: { command?: string; args?: readonly string[] } = {};
+    const spawn = mockSpawnFor({ exitCode: 0, capture });
+    await runCrossHostCommand(HOST_WITH_USER, ["rig", "ps"], { spawn });
+    const args = capture.args ?? [];
+    expect(args.slice(0, args.indexOf("--"))).toEqual(["-l", "ops", "-o", "ConnectTimeout=10"]);
   });
 
   it("happy path returns stdout/stderr verbatim", async () => {
@@ -389,5 +430,138 @@ describe("remote output byte boundaries", () => {
     const result = await runCrossHostCommand(HOST, ["rig", "capture", "dev@rig", "--json"], { spawn });
     expect(result).toMatchObject({ stdout, stderr });
     expect(result.failedStep).toBe(exitCode === 0 ? "none" : "remote-command-failed");
+  });
+});
+
+describe("runCrossHostCommand timeoutMs (#3269)", () => {
+  it("kills an ssh process that outlives the limit and reports it as timed out", async () => {
+    const child = makeMockChild() as MockChild & { kill: (signal?: string) => boolean };
+    const killed: Array<string | undefined> = [];
+    child.kill = (signal?: string) => { killed.push(signal); setImmediate(() => child.emit("close", null)); return true; };
+    const spawn = (() => child) as unknown as SpawnFn;
+    const result = await runCrossHostCommand(HOST, ["rig", "queue", "staged", "--for", "laptop", "--json"], { spawn, timeoutMs: 20 });
+    expect(killed).toEqual(["SIGTERM"]);
+    expect(result).toMatchObject({ ok: false, failedStep: "ssh-unreachable" });
+    expect(result.ok ? "" : "sshStderr" in result ? result.sshStderr : "").toMatch(/^timed out after 20 ms/);
+  });
+
+  it("an ssh that ignores SIGTERM gets SIGKILL after the grace period, not before", async () => {
+    vi.useFakeTimers();
+    try {
+      const child = makeMockChild() as MockChild & { kill: (signal?: string) => boolean };
+      const killed: Array<string | undefined> = [];
+      child.kill = (signal?: string) => {
+        killed.push(signal);
+        if (signal === "SIGKILL") queueMicrotask(() => child.emit("close", null));
+        return true;
+      };
+      const spawn = (() => child) as unknown as SpawnFn;
+      const pending = runCrossHostCommand(HOST, ["rig", "queue", "staged", "--for", "laptop", "--json"], { spawn, timeoutMs: 20 });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(killed).toEqual(["SIGTERM"]);
+      await vi.advanceTimersByTimeAsync(KILL_GRACE_MS - 1);
+      expect(killed).toEqual(["SIGTERM"]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(killed).toEqual(["SIGTERM", "SIGKILL"]);
+      const result = await pending;
+      expect(result.ok ? "" : "sshStderr" in result ? result.sshStderr : "").toMatch(/^timed out after 20 ms/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("an ssh whose close never comes after SIGKILL still settles at the end of the grace period, and its streams are released", async () => {
+    vi.useFakeTimers();
+    try {
+      const child = makeMockChild() as MockChild & { kill: (signal?: string) => boolean; unref: () => void };
+      const killed: Array<string | undefined> = [];
+      const destroyed: string[] = [];
+      // A helper holding a pipe open: close never follows the kill.
+      child.kill = (signal?: string) => { killed.push(signal); return true; };
+      child.unref = vi.fn();
+      Object.assign(child.stdin, { destroy: () => destroyed.push("stdin") });
+      Object.assign(child.stdout, { destroy: () => destroyed.push("stdout") });
+      Object.assign(child.stderr, { destroy: () => destroyed.push("stderr") });
+      const spawn = (() => child) as unknown as SpawnFn;
+      let settled = false;
+      const pending = runCrossHostCommand(HOST, ["rig", "queue", "staged", "--for", "laptop", "--json"], { spawn, timeoutMs: 20 })
+        .then((r) => { settled = true; return r; });
+      await vi.advanceTimersByTimeAsync(20 + KILL_GRACE_MS - 1);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toBe(true);
+      expect(killed).toEqual(["SIGTERM", "SIGKILL"]);
+      expect(destroyed.sort()).toEqual(["stderr", "stdin", "stdout"]);
+      expect(child.unref).toHaveBeenCalledTimes(1);
+      const result = await pending;
+      expect(result).toMatchObject({ ok: false, failedStep: "ssh-unreachable" });
+      expect(result.ok ? "" : "sshStderr" in result ? result.sshStderr : "").toMatch(/^timed out after 20 ms/);
+
+      // A late close and error are ignored.
+      child.emit("close", 0);
+      child.emit("error", new Error("late"));
+      expect(await pending).toBe(result);
+      expect(result.ok ? "" : "sshStderr" in result ? result.sshStderr : "").not.toContain("late");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("an error after SIGTERM and before close (a failed signal) keeps the forced SIGKILL and stream cleanup", async () => {
+    vi.useFakeTimers();
+    try {
+      const child = makeMockChild() as MockChild & { kill: (signal?: string) => boolean; unref: () => void };
+      const killed: Array<string | undefined> = [];
+      const destroyed: string[] = [];
+      child.kill = (signal?: string) => {
+        killed.push(signal);
+        // The SIGTERM fails: the child reports an error and stays open.
+        if (signal === "SIGTERM") queueMicrotask(() => child.emit("error", new Error("kill EPERM")));
+        return signal !== "SIGTERM";
+      };
+      child.unref = vi.fn();
+      Object.assign(child.stdin, { destroy: () => destroyed.push("stdin") });
+      Object.assign(child.stdout, { destroy: () => destroyed.push("stdout") });
+      Object.assign(child.stderr, { destroy: () => destroyed.push("stderr") });
+      const spawn = (() => child) as unknown as SpawnFn;
+      let settled = false;
+      const pending = runCrossHostCommand(HOST, ["rig", "queue", "staged", "--for", "laptop", "--json"], { spawn, timeoutMs: 20 })
+        .then((r) => { settled = true; return r; });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(killed).toEqual(["SIGTERM"]);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(KILL_GRACE_MS);
+      expect(settled).toBe(true);
+      expect(killed).toEqual(["SIGTERM", "SIGKILL"]);
+      expect(destroyed.sort()).toEqual(["stderr", "stdin", "stdout"]);
+      expect(child.unref).toHaveBeenCalledTimes(1);
+      const result = await pending;
+      expect(result.ok ? "" : "sshStderr" in result ? result.sshStderr : "").toMatch(/^timed out after 20 ms[\s\S]*kill EPERM/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("an ssh that closes stdin early (EPIPE on the write) is a result with the error in stderr, not a crash", async () => {
+    const child = makeMockChild();
+    const stdin = new EventEmitter() as EventEmitter & { write: (s: string) => void; end: () => void };
+    stdin.write = () => { queueMicrotask(() => stdin.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }))); };
+    stdin.end = () => {};
+    (child as unknown as { stdin: typeof stdin }).stdin = stdin;
+    const spawn = (() => {
+      setImmediate(() => { child.stderr.emit("data", "Connection closed by 10.0.0.5 port 22\n"); child.emit("close", 255); });
+      return child;
+    }) as unknown as SpawnFn;
+    const result = await runCrossHostCommand(HOST, ["rig", "queue", "staged-ack", "--for", "laptop", "--json"], { spawn, stdin: "{\"acks\":[]}" });
+    expect(result).toMatchObject({ ok: false, failedStep: "ssh-unreachable" });
+    expect(result.ok ? "" : "sshStderr" in result ? result.sshStderr : "").toContain("[stdin error] write EPIPE");
+  });
+
+  it("a command that ends inside the limit is classified as usual", async () => {
+    const child = makeMockChild() as MockChild & { kill: () => boolean };
+    child.kill = () => { throw new Error("must not be killed"); };
+    const spawn = (() => { setImmediate(() => { child.stdout.emit("data", "{}\n"); child.emit("close", 0); }); return child; }) as unknown as SpawnFn;
+    const result = await runCrossHostCommand(HOST, ["rig", "queue", "staged", "--for", "laptop", "--json"], { spawn, timeoutMs: 5_000 });
+    expect(result).toMatchObject({ ok: true, stdout: "{}\n" });
   });
 });

@@ -1,3 +1,4 @@
+import type { ConfiguredContextBudget } from "../lib/configured-context-budget.js";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { withHostParam } from "../lib/host-param.js";
 import { useSelectedHostId } from "./useHosts.js";
@@ -43,6 +44,7 @@ export interface NodeDetailData {
   restoreOutcome: string;
   tmuxAttachCommand: string | null;
   resumeCommand: string | null;
+  resumeCommandLabel?: string | null;
   recoveryGuidance: {
     summary: string;
     commands: string[];
@@ -75,6 +77,8 @@ export interface NodeDetailData {
   hasAssignedWork?: boolean;
   pendingWorkCount?: number;
   contextUsage?: {
+    configuredBudget?: ConfiguredContextBudget | null;
+    compactionUsedPercentage?: number | null;
     availability: string;
     reason?: string | null;
     usedPercentage?: number | null;

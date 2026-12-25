@@ -1,3 +1,4 @@
+import type { readRestorePoolState } from "./seat-pool-slots.js";
 import { restoreRuntimeCompatibilityError } from "./restore-runtime-compatibility.js";
 // OPR.0.3.4.4 — read-only restore plan preview.
 //
@@ -14,6 +15,7 @@ import { restoreRuntimeCompatibilityError } from "./restore-runtime-compatibilit
 import type Database from "better-sqlite3";
 import { resolveActiveSnapshotSession, deriveRehydrateOccupantsByNode, deriveRehydrateSessionIdByNode, activeOccupantAmbiguityError, absentSeatResumeHistory, absentSeatResumeHistoryError, type ActiveOccupantResolution } from "./active-occupant.js";
 import type { RigWithRelations, Snapshot } from "./types.js";
+import type { RestorePermissionPreview } from "./permission-account.js";
 import { readFreshOccupantRelations } from "./fresh-occupant-relation.js";
 import { parseSqliteUtcMs } from "./sqlite-time.js";
 import { communityLaunchOnlyRestoreReason, effectiveRestorePolicy, isOrdinaryTerminalSeat, type RestoreSeatFacts } from "./restore-policy.js";
@@ -21,6 +23,8 @@ import { communityHarnessOf } from "./built-in-runtimes.js";
 import { communityHarnessStopsRestore } from "./community-harness-presets.js";
 import { sessionCommunityHarnessSelect } from "./session-registry.js";
 import { assessSnapshotCurrentOccupants, stoppedSnapshotReason } from "./rehydrate-eligibility.js";
+import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
+import { stoppedBeforeStartReason } from "./seat-stop-before-start.js";
 
 /** OPR.0.4.3.20 FR-6 — a present token whose last verification is older than this
  *  is surfaced as `stale` (age-based staleness — the "stale while running" signal
@@ -36,8 +40,9 @@ export interface RestorePlanPreviewNode {
   occupantSessionId?: string | null;
   hasHistory?: boolean;
   /** The slice-02 vocabulary, as a forecast: what apply mode WOULD do. `leave-attached`: a seat joined with `rig attach` as
-   *  an external CLI, which restore leaves as it is (its result is `left_attached`). */
-  intendedAction: "resume-original" | "fresh-primed" | "awaiting-decision" | "leave-attached";
+   *  an external CLI, which restore leaves as it is (its result is `left_attached`). `kept-down`: a drained pool agent or a
+   *  seat stopped before its first start, which restore leaves down without asking (its result's `keptDown`). */
+  intendedAction: "resume-original" | "fresh-primed" | "awaiting-decision" | "leave-attached" | "kept-down";
   reason?: string;
   // OPR.0.4.3.20 FR-6 — per-seat token state + freshness (read-only forecast).
   /** present = verified + fresh; missing = no token; stale = probe failed OR
@@ -55,6 +60,9 @@ export interface RestorePlanPreviewNode {
   /** A runtime prompt the operator should expect at restore (Claude session
    *  picker, Codex auth/update) — a forecast, not an incidental surprise. */
   runtimePrompt?: string;
+  /** The permission restore will start this seat with, and where it comes from, when the caller can read it (planned,
+   *  not observed). Absent for a seat restore leaves attached. */
+  permission?: RestorePermissionPreview;
 }
 
 export interface RestorePlanPreview {
@@ -69,6 +77,8 @@ export interface RestorePlanPreview {
    *  reported, not performed (plan mode performs zero writes). */
   wouldCaptureCurrentState: boolean;
   nodes: RestorePlanPreviewNode[];
+  /** The same ordinary-seat fallback warnings as apply, if a pool read fails. */
+  warnings?: string[];
   /** Always false — the contract this preview exists to keep. */
   mutated: false;
 }
@@ -99,16 +109,20 @@ export interface PreviewSessionRow {
 /** OPR.0.4.3.20 FR-6 — compute a seat's token state (read-only). A present token
  *  whose probe failed (`not_resumable`/`inconclusive`) OR whose last-verified age
  *  is past the freshness threshold is `stale` — surfaced, never silently nulled. */
-function tokenStateFor(
+export function tokenStateFor(
   latest: PreviewSessionRow | null,
   nowMs: number,
 ): { tokenState: ResumeTokenState; provenance: string | null; lastVerified: string | null } {
-  if (!latest || !latest.resumeToken) {
+  if (!latest || typeof latest.resumeToken !== "string" || !latest.resumeToken) {
     return { tokenState: "missing", provenance: null, lastVerified: null };
   }
-  const provenance = latest.resumeProvenance ?? null;
-  const lastVerified = latest.resumeLastVerified ?? null;
-  const probe = latest.resumeLastProbeStatus ?? null;
+  const provenance = typeof latest.resumeProvenance === "string" ? latest.resumeProvenance : null;
+  const lastVerified = typeof latest.resumeLastVerified === "string" ? latest.resumeLastVerified : null;
+  const probe = typeof latest.resumeLastProbeStatus === "string" ? latest.resumeLastProbeStatus : null;
+  if ((latest.resumeLastVerified != null && lastVerified === null)
+    || (latest.resumeLastProbeStatus != null && probe === null)) {
+    return { tokenState: "unverified", provenance, lastVerified: null };
+  }
   if (probe === "not_resumable" || probe === "inconclusive") {
     return { tokenState: "stale", provenance, lastVerified };
   }
@@ -146,7 +160,8 @@ export function leftAttachedReason(name: string): string {
  *  seat (operation B, `--fresh <seat>`) forecasts `fresh-primed` BEFORE any
  *  resume-token logic, exactly as apply mode deliberately skips the resume. */
 function intendedActionFor(
-  resolution: ActiveOccupantResolution<PreviewSessionRow>,
+  occupant: PreviewSessionRow | null,
+  ambiguity: Extract<ActiveOccupantResolution<PreviewSessionRow>, { kind: "ambiguous" }> | null,
   freshRequested: boolean,
   seat: RestoreSeatFacts,
   absentHistory: { logicalId: string; rigName: string; row: PreviewSessionRow | null; stoppedCurrent: boolean },
@@ -154,10 +169,10 @@ function intendedActionFor(
   // OPR.0.5.7.1 — a broken authoritative relation beats --fresh, exactly as
   // execution fails loudly before its fresh check: --fresh cannot override
   // A1 ambiguity.
-  if (resolution.kind === "ambiguous") {
+  if (ambiguity) {
     return {
       intendedAction: "awaiting-decision",
-      reason: activeOccupantAmbiguityError(resolution.candidateIds, resolution.detail),
+      reason: activeOccupantAmbiguityError(ambiguity.candidateIds, ambiguity.detail),
     };
   }
   if (freshRequested) {
@@ -166,18 +181,17 @@ function intendedActionFor(
       reason: "listed in --fresh — apply would deliberately skip the resume (operation B)",
     };
   }
-  if (resolution.kind === "none" && absentHistory.stoppedCurrent) {
+  if (!occupant && absentHistory.stoppedCurrent) {
     return { intendedAction: "awaiting-decision", reason: stoppedSnapshotReason(absentHistory.logicalId, absentHistory.rigName) };
   }
-  // No occupant, but an earlier one left a resume token: apply stops for the same decision.
-  if (resolution.kind === "none" && absentHistory.row) {
+  const policy = effectiveRestorePolicy(seat, occupant?.restorePolicy);
+  // No occupant, but resumable history: apply stops for the same decision.
+  if (!occupant && absentHistory.row && (seat.declaredRestorePolicy ?? "resume_if_possible") === "resume_if_possible") {
     return {
       intendedAction: "awaiting-decision",
       reason: absentSeatResumeHistoryError(absentHistory.logicalId, absentHistory.row.resumeType, absentHistory.rigName),
     };
   }
-  const occupant = resolution.kind === "resolved" ? resolution.session : null;
-  const policy = effectiveRestorePolicy(seat, occupant?.restorePolicy);
   // As apply: a launch-only community harness (its preset declares no resume) forecasts a decision, not a resume.
   // The snapshot's saved runtime, as apply reads it.
   const savedRuntime = seat.savedRuntime ?? seat.currentRuntime;
@@ -198,6 +212,21 @@ function intendedActionFor(
   return { intendedAction: "fresh-primed" };
 }
 
+/** Classify one explicitly named captured history with the same pre-launch
+ * policy decision as the startup preview. This never changes occupancy. The
+ * caller must first verify the current snapshot and its authoritative active
+ * occupant relation, then supply the candidate from that snapshot. */
+export function classifyCapturedHistory(
+  candidate: PreviewSessionRow,
+  seat: RestoreSeatFacts,
+  options: { attached: boolean; adapterCanResume: boolean; nowMs?: number },
+): { eligible: boolean; tokenState: ResumeTokenState } {
+  const tokenState = tokenStateFor(candidate, options.nowMs ?? Date.now()).tokenState;
+  if (options.attached || !options.adapterCanResume || !candidate.resumeToken?.trim()) return { eligible: false, tokenState };
+  const action = intendedActionFor(candidate, null, false, seat, { logicalId: "", rigName: "", row: null, stoppedCurrent: false });
+  return { eligible: action.intendedAction === "resume-original", tokenState };
+}
+
 /** Gather the session rows the preview forecasts from — the snapshot's
  *  captured sessions when one exists, otherwise the live rows an
  *  auto-rehydrate capture WOULD snapshot (read-only SELECT; the capture
@@ -210,20 +239,7 @@ export function collectPreviewSessionRows(
 ): PreviewSessionRow[] {
   if (snapshot) {
     const { stoppedNodeIds } = assessSnapshotCurrentOccupants(db, rig, snapshot, preserveStoppedInitial);
-    return (snapshot.data.sessions ?? []).map((s) => ({
-      stoppedCurrent: stoppedNodeIds.has(s.nodeId),
-      nodeId: s.nodeId,
-      restorePolicy: s.restorePolicy ?? null,
-      resumeType: s.resumeType ?? null,
-      resumeToken: s.resumeToken ?? null,
-      communityHarness: s.communityHarness ?? null,
-      // OPR.0.4.3.20 FR-6 — degrade to null for snapshots serialized pre-45.
-      resumeProvenance: s.resumeProvenance ?? null,
-      resumeLastVerified: s.resumeLastVerified ?? null,
-      resumeLastProbeStatus: s.resumeLastProbeStatus ?? null,
-      id: s.id,
-      status: s.status ?? null,
-    }));
+    return capturedPreviewSessionRows(snapshot).map((s) => ({ ...s, stoppedCurrent: stoppedNodeIds.has(s.nodeId) }));
   }
   const nodeIds = rig.nodes.map((n) => n.id);
   if (nodeIds.length === 0) return [];
@@ -255,10 +271,56 @@ export function collectPreviewSessionRows(
   return sessions.map(session => ({ ...session, stoppedCurrent: stoppedNodeIds.has(session.nodeId) }));
 }
 
+/** Normalize saved rows once for both startup preview and history selection. */
+export function capturedPreviewSessionRows(snapshot: Snapshot): PreviewSessionRow[] {
+  return (snapshot.data.sessions ?? []).map((s) => ({
+      nodeId: s.nodeId,
+      restorePolicy: s.restorePolicy ?? null,
+      resumeType: s.resumeType ?? null,
+      resumeToken: s.resumeToken ?? null,
+      communityHarness: s.communityHarness ?? null,
+      // OPR.0.4.3.20 FR-6 — degrade to null for snapshots serialized pre-45.
+      resumeProvenance: s.resumeProvenance ?? null,
+      resumeLastVerified: s.resumeLastVerified ?? null,
+      resumeLastProbeStatus: s.resumeLastProbeStatus ?? null,
+      id: s.id,
+      status: s.status ?? null,
+  }));
+}
+
 /**
  * Forecast per-seat restore actions from current inventory and saved occupancy.
  * Report token state and guidance without launching or changing any sessions.
  */
+/** One seat's facts for a restore permission plan, from the snapshot restore reads: whether restore takes its pod-aware
+ *  path (the saved node's pod) and finds saved startup context (keyed by the saved node, as restore keys it), and the
+ *  runtime that context names. Undefined when there's no saved node to read them from. */
+export interface RestorePermissionSeat {
+  nodeId: string;
+  logicalId: string;
+  seat: string;
+  runtime: string | null;
+  podAware?: boolean;
+  startupContext?: boolean;
+  /** Restore's own runtime check (restoreRuntimeCompatibilityError): set, restore stops for a decision before launch. */
+  runtimeError?: string;
+}
+
+export function restorePermissionSeat(rigName: string, node: { id: string; logicalId: string; runtime: string | null; binding?: { tmuxSession: string | null } | null },
+  snapshot: Snapshot | null, savedNodeId: string): RestorePermissionSeat {
+  const saved = snapshot?.data.nodes?.find((entry) => entry.logicalId === node.logicalId);
+  const startup = saved ? snapshot?.data.nodeStartupContext?.[savedNodeId] : undefined;
+  const runtimeError = restoreRuntimeCompatibilityError(node.runtime, startup?.runtime);
+  return {
+    nodeId: node.id,
+    logicalId: node.logicalId,
+    seat: node.binding?.tmuxSession ?? `${node.logicalId.replace(".", "-")}@${rigName}`,
+    runtime: startup?.runtime ?? node.runtime,
+    ...(saved ? { podAware: !!saved.podId, startupContext: !!startup } : {}),
+    ...(runtimeError ? { runtimeError } : {}),
+  };
+}
+
 export function buildRestorePlanPreview(
   rig: RigWithRelations,
   snapshot: Snapshot | null,
@@ -266,6 +328,13 @@ export function buildRestorePlanPreview(
   freshLogicalIds?: string[],
   nowMs: number = Date.now(),
   recorded: Record<string, string | null> = {},
+  selectedHistory?: { nodeId: string; historySessionId: string },
+  /** Plans a seat's restore permission (planRestorePermission); omitted, the preview carries none. */
+  permissionOf?: (seat: RestorePermissionSeat) => RestorePermissionPreview,
+  /** Whole-rig pool observation; omitted for explicit single-seat history launches. */
+  poolState?: ReturnType<typeof readRestorePoolState>,
+  /** Seats stopped before their first start (seatsStoppedBeforeStart): restore leaves them down unless named in --fresh. */
+  stoppedBeforeStart?: ReadonlySet<string>,
 ): RestorePlanPreview {
   // OPR.0.5.7.1 — the relation the resolution consumes: the snapshot's own
   // when previewing a snapshot; for the live no-snapshot case, the SAME
@@ -280,30 +349,47 @@ export function buildRestorePlanPreview(
   const nodes: RestorePlanPreviewNode[] = rig.nodes.map((node) => {
     const freshRequested = freshLogicalIds?.includes(node.logicalId) ?? false;
     const savedNodeId = snapshot?.data.nodes?.find(saved => saved.logicalId === node.logicalId)?.id ?? node.id;
-    const resolution = resolveActiveSnapshotSession<PreviewSessionRow>(occupancy, savedNodeId);
+    const resolution = selectedHistory?.nodeId === node.id
+      ? (() => {
+          const selected = sessionRows.find(row => row.nodeId === node.id && row.id === selectedHistory.historySessionId);
+          return selected ? { kind: "resolved" as const, session: selected } : { kind: "none" as const };
+        })()
+      : resolveActiveSnapshotSession<PreviewSessionRow>(occupancy, savedNodeId);
     const runtimeError = resolution.kind !== "ambiguous"
       ? restoreRuntimeCompatibilityError(node.runtime, snapshot?.data.nodeStartupContext?.[savedNodeId]?.runtime)
       : null;
     // The runtimes and recorded sessions restore reads the seat's policy through: the snapshot's own node, else the live one.
     const seat: RestoreSeatFacts = {
+      declaredRestorePolicy: node.restorePolicy ?? snapshot?.data.nodes?.find(saved => saved.logicalId === node.logicalId)?.restorePolicy,
       savedRuntime: snapshot?.data.nodes?.find(saved => saved.logicalId === node.logicalId)?.runtime ?? node.runtime,
       currentRuntime: node.runtime,
       recordedSessions: sessionRows.filter((row) => row.nodeId === savedNodeId),
     };
-    const stoppedCurrent = sessionRows.some(row => row.nodeId === savedNodeId && row.stoppedCurrent);
+    const stoppedCurrent = selectedHistory?.nodeId !== node.id && sessionRows.some(row => row.nodeId === savedNodeId && row.stoppedCurrent);
     // Restore checks the live binding before anything else (restoreNodeWithCompensation), and so does its forecast.
-    const attached = node.binding?.attachmentType === "external_cli";
-    const { intendedAction, reason } = attached
+    const attached = seatProcessOwner(resolveSeatKind(node.binding?.attachmentType)) === "external";
+    // A drained pool agent is the pool's to bring back; a seat a person stopped before its first start waits
+    // for them. Restore keeps both down without asking, so both are kept-down here, not a decision (#3395).
+    // Pool wording comes first if a seat is both.
+    const poolKeptDown = poolState?.drainedByLogicalId.has(node.logicalId) ?? false;
+    const stoppedKeptDown = !poolKeptDown && !attached && !freshRequested && !!stoppedBeforeStart?.has(node.id);
+    const keptDown = poolKeptDown || stoppedKeptDown;
+    const { intendedAction, reason } = poolKeptDown
+      ? { intendedAction: "kept-down" as const, reason: "drained pool agent, not started" }
+      : attached
       ? { intendedAction: "leave-attached" as const, reason: leftAttachedReason(node.binding?.externalSessionName ?? node.logicalId) }
+      : stoppedKeptDown
+      ? { intendedAction: "kept-down" as const, reason: stoppedBeforeStartReason(node.logicalId, rig.rig.name) }
       : runtimeError
       ? { intendedAction: "awaiting-decision" as const, reason: runtimeError }
-      : intendedActionFor(resolution, freshRequested, seat,
-        { logicalId: node.logicalId, rigName: rig.rig.name, row: absentSeatResumeHistory(sessionRows, savedNodeId), stoppedCurrent });
+      : intendedActionFor(resolution.kind === "resolved" ? resolution.session : null,
+        resolution.kind === "ambiguous" ? resolution : null, freshRequested, seat,
+        { logicalId: node.logicalId, rigName: rig.rig.name, row: snapshot?.data.periodicResumeSourcesByNode?.[savedNodeId] ?? absentSeatResumeHistory(sessionRows, savedNodeId, seat.declaredRestorePolicy), stoppedCurrent });
     // OPR.0.4.3.20 FR-6 — per-seat token state (read-only), derived from the
     // RESOLVED occupant only — never from a historical row.
     const occupant = resolution.kind === "resolved" ? resolution.session : null;
     const { tokenState, provenance, lastVerified } = tokenStateFor(occupant, nowMs);
-    const runtimePrompt = attached ? undefined : runtimePromptFor(node.runtime, tokenState);
+    const runtimePrompt = attached || keptDown ? undefined : runtimePromptFor(node.runtime, tokenState);
     return {
       logicalId: node.logicalId,
       occupantSessionId: occupant?.id ?? null,
@@ -317,8 +403,10 @@ export function buildRestorePlanPreview(
       // silent); runtime mismatches and broken relations cannot be resolved
       // by a fresh request, so --fresh must not be suggested as their remedy.
       // A terminal has no token to find and relaunches fresh on its own.
-      freshRequired: attached || stoppedCurrent || runtimeError || resolution.kind === "ambiguous" ? false : tokenState === "missing" && !isOrdinaryTerminalSeat(seat),
+      freshRequired: keptDown || attached || stoppedCurrent || runtimeError || resolution.kind === "ambiguous" ? false : tokenState === "missing" && !isOrdinaryTerminalSeat(seat)
+        && effectiveRestorePolicy(seat, occupant?.restorePolicy) === "resume_if_possible",
       ...(runtimePrompt ? { runtimePrompt } : {}),
+      ...(permissionOf && !attached && !keptDown ? { permission: permissionOf(restorePermissionSeat(rig.rig.name, node, snapshot, savedNodeId)) } : {}),
     };
   });
   return {
@@ -329,6 +417,7 @@ export function buildRestorePlanPreview(
     snapshot: snapshot ? { id: snapshot.id, kind: snapshot.kind, createdAt: snapshot.createdAt } : null,
     wouldCaptureCurrentState: snapshot === null,
     nodes,
+    ...(poolState?.warnings.length ? { warnings: poolState.warnings } : {}),
     mutated: false,
   };
 }

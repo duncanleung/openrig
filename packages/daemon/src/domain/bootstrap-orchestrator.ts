@@ -23,14 +23,15 @@ import { unpack } from "./bundle-archive.js";
 import { parsePodBundleManifest } from "./bundle-types.js";
 import os from "node:os";
 import fs from "node:fs";
-import { getOpenRigInstallCwdError, resolveLaunchCwd } from "./cwd-resolution.js";
+import { getOpenRigInstallCwdError, resolveLaunchCwd, normalizeCwdOverride, projectCwdReference, ProjectCwdError, type PlannedProjectRoots } from "./cwd-resolution.js";
 import { runtimeVersionProbeCwd } from "../adapters/preflight-exec.js";
 import { execRuntimeProbe } from "../adapters/runtime-probe-exec.js";
-import { routeBundleContents, routingFailureWarnings, thrownMessage, type BundleContentRouting } from "./bundle-content-routing.js";
+import { routeBundleContents, registerDeclaredBundleProject, routingFailureWarnings, thrownMessage, type BundleContentRouting, type BundleContentRoutingOptions } from "./bundle-content-routing.js";
 import { bundleInstallContext, bundleInstallContextLines, isExistingBundleTarget, type BundleInstallContext } from "./bundle-install-context.js";
 import { confirmStoppedGenerations } from "./running-name-guard.js";
 import { inspectBundleBehaviour } from "./bundle-behaviour-inspect.js";
 import { getDaemonVersion } from "./daemon-version.js";
+import { unverifiedModelWarning } from "./rigspec-preflight.js";
 import { rigNameComposeProjectConflict, withRigName } from "./rig-name-override.js";
 
 /** Bootstrap mode */
@@ -97,7 +98,7 @@ interface BootstrapOrchestratorDeps {
   serviceOrchestrator?: import("./service-orchestrator.js").ServiceOrchestrator;
   rigRepo?: import("./rig-repository.js").RigRepository;
   /** Routes a bundle's declared contents; startup wires it to rescan the live context-pack library. */
-  routeBundleContents?: (bundlePath: string) => Promise<BundleContentRouting>;
+  routeBundleContents?: (bundlePath: string, opts?: BundleContentRoutingOptions) => Promise<BundleContentRouting>;
 }
 
 /** Generates a deterministic action key for plan->apply identity */
@@ -136,9 +137,12 @@ export class BootstrapOrchestrator {
   }
 
   /** Route a bundle's declared skills, plugins, workflow specs, context packs and agent images. Never throws. */
-  async routeBundleContents(bundlePath: string): Promise<BundleContentRouting> {
+  async routeBundleContents(bundlePath: string, rigName?: string): Promise<BundleContentRouting> {
     try {
-      return await (this.deps.routeBundleContents ? this.deps.routeBundleContents(bundlePath) : routeBundleContents(bundlePath));
+      if (this.deps.routeBundleContents) {
+        return await (rigName ? this.deps.routeBundleContents(bundlePath, { rigName }) : this.deps.routeBundleContents(bundlePath));
+      }
+      return await routeBundleContents(bundlePath, { rigName });
     } catch (err) {
       return { routingFailures: [{ kind: "bundle", error: thrownMessage(err) }] };
     }
@@ -186,11 +190,33 @@ export class BootstrapOrchestrator {
         try {
           const podSource = await this.deps.podBundleSourceResolver.resolve(sourceRef);
           podBundleTempDir = podSource.tempDir;
+          warnings.push(...(podSource.warnings ?? []).filter(w => !warnings.includes(w)));
           try {
             const sourceYaml = this.deps.fsOps.readFile(podSource.specPath);
             const sharedProject = rigNameComposeProjectConflict(sourceYaml, opts.rigName);
             if (sharedProject) return this.refuseRigName(run, stages, warnings, sharedProject);
             const rawYaml = withRigName(sourceYaml, opts.rigName);
+            // Preview only the new project-relative cwd form. Plans and preflight must not
+            // place the carried project; normal routing still owns that before the first launch.
+            let plannedProjectRoots: PlannedProjectRoots | undefined;
+            let cwdProjectId: string | undefined;
+            if (!normalizeCwdOverride(opts.cwdOverride)) {
+              const { RigSpecSchema: PodSchema } = await import("./rigspec-schema.js");
+              const raw = parsePodBundleManifest(rawYaml) as Record<string, unknown>;
+              if (PodSchema.validate(raw).valid) {
+                const spec = PodSchema.normalize(raw);
+                const refs = spec.pods.flatMap(pod => pod.members.map(member => projectCwdReference(member.cwd))).filter(ref => ref !== undefined);
+                if (refs.length) {
+                  const manifest = parsePodBundleManifest(fs.readFileSync(nodePath.join(podSource.tempDir, "bundle.yaml"), "utf-8")) as Record<string, unknown>;
+                  const preview = registerDeclaredBundleProject(podSource.tempDir, manifest, { plan: true, rigName: spec.name });
+                  if (preview && refs.some(ref => ref.id === preview.projectId)) {
+                    if (preview.status === "conflict") throw new Error(`Project cwd '${preview.projectId}': ${preview.detail}. Correct the project registration or supply --cwd.`);
+                    cwdProjectId = preview.projectId;
+                    plannedProjectRoots = { [preview.projectId]: preview.projectRoot };
+                  }
+                }
+              }
+            }
             specDir = nodePath.dirname(podSource.specPath);
             let installRoot: string | undefined;
             stages.push({ stage: "resolve_spec", status: "ok", detail: { specName: podSource.manifest.name, source: "pod_bundle" } });
@@ -223,6 +249,21 @@ export class BootstrapOrchestrator {
                 return { runId: run.id, status: "failed" as BootstrapStatus, stages, errors, warnings };
               }
             } catch { /* YAML parse failure — let handlePodAwareSpec deal with it */ }
+
+            // A service bundle needs Docker Compose v2. An install stops here, before the install target is written or a
+            // team is created. A plan says so and goes on: it may be previewing an install for a machine that has Compose.
+            if (serviceBundleTarget && (opts.mode === "apply" || planningServices) && this.deps.serviceOrchestrator) {
+              const compose = await this.deps.serviceOrchestrator.composeAvailable();
+              if (!compose.ok && planningServices) {
+                warnings.push(`${compose.message} An install on this machine would stop before writing the install target or creating a team.`);
+              } else if (!compose.ok) {
+                const msg = `${compose.message} The install target wasn't written and no team was created.`;
+                stages.push({ stage: "resolve_spec", status: "failed", detail: { code: "compose_missing", error: msg } });
+                errors.push(msg);
+                this.deps.bootstrapRepo.updateRunStatus(run.id, "failed");
+                return { runId: run.id, status: "failed" as BootstrapStatus, stages, errors, warnings };
+              }
+            }
 
             // Apply with an explicit target: launch from a copy of the bundle in the
             // target, not from the temp extraction removed in the finally below —
@@ -272,7 +313,7 @@ export class BootstrapOrchestrator {
               }
             }
 
-            const result = await this.handlePodAwareSpec(opts, run, rawYaml, specDir, stages, errors, warnings, installRoot);
+            const result = await this.handlePodAwareSpec(opts, run, rawYaml, specDir, stages, errors, warnings, installRoot, plannedProjectRoots, cwdProjectId);
             if (mode === "apply" && result.status === "failed") result.warnings.push(...context.resolutions);
             return { ...result, bundleInstall: { ...context, resolutions: mode === "apply" && result.status === "completed" ? [] : context.resolutions } };
           } finally {
@@ -294,6 +335,7 @@ export class BootstrapOrchestrator {
       try {
         bundleSource = await this.deps.bundleSourceResolver.resolve(sourceRef);
         bundleTempDir = bundleSource.tempDir;
+        warnings.push(...(bundleSource.warnings ?? []).filter(w => !warnings.includes(w)));
         specDir = nodePath.dirname(bundleSource.specPath);
         const rawYaml = withRigName(this.deps.fsOps.readFile(bundleSource.specPath), opts.rigName);
         const raw = RigSpecCodec.parse(rawYaml);
@@ -307,6 +349,7 @@ export class BootstrapOrchestrator {
         stages.push({ stage: "resolve_spec", status: "ok", detail: { specName: spec.name, specVersion: spec.schemaVersion, source: "rig_bundle" } });
       } catch (err) {
         const msg = (err as Error).message;
+        if (err instanceof ProjectCwdError) return this.cwdPreflightFailure(run, stages, warnings, msg);
         stages.push({ stage: "resolve_spec", status: "failed", detail: { code: "bundle_error", error: msg } });
         errors.push(msg);
         this.deps.bootstrapRepo.updateRunStatus(run.id, "failed");
@@ -346,6 +389,7 @@ export class BootstrapOrchestrator {
         stages.push({ stage: "resolve_spec", status: "ok", detail: { specName: spec.name, specVersion: spec.schemaVersion } });
       } catch (err) {
         const msg = (err as Error).message;
+        if (err instanceof ProjectCwdError) return this.cwdPreflightFailure(run, stages, warnings, msg);
         const code = (err as NodeJS.ErrnoException).code === "ENOENT" ? "file_not_found"
           : msg.includes("YAML") || msg.includes("parse") ? "parse_error"
           : "read_error";
@@ -373,6 +417,12 @@ export class BootstrapOrchestrator {
     seqCounter: number,
   ): Promise<BootstrapResult> {
     const { mode, autoApprove, approvedActionKeys } = opts;
+
+    if (mode === "plan") {
+      for (const node of spec.nodes) {
+        if (node.model) warnings.push(unverifiedModelWarning(node.id, node.model));
+      }
+    }
 
     // --- Stage 2: RESOLVE_PACKAGES ---
     const packageRefs = new Set<string>();
@@ -597,6 +647,40 @@ export class BootstrapOrchestrator {
       detail: { completed: execSummary.completed.length, failed: execSummary.failed.length, skipped: execSummary.skipped.length },
     });
 
+    // A native installer can exit successfully without exposing a usable CLI
+    // to this daemon (for example, a PATH update needs a new login).
+    const nativeIncomplete = [...execSummary.failed, ...execSummary.skipped].filter(result =>
+      taggedActions.some(({ action }) => action.requirementName === result.requirementName && action.provider === "winget"));
+    if (nativeIncomplete.length) {
+      errors.push(`Windows dependency installation did not complete for: ${nativeIncomplete.map(result => result.requirementName).join(", ")}. Inspect the recorded install result before retrying; the host may already have changed.`);
+      this.deps.bootstrapRepo.updateRunStatus(run.id, "partial");
+      return { runId: run.id, status: "partial", stages, errors, warnings };
+    }
+    const nativeCompleted = new Set(execSummary.completed.filter(result =>
+      taggedActions.some(({ action }) => action.requirementName === result.requirementName && action.provider === "winget"))
+      .map(result => result.requirementName));
+    if (nativeCompleted.size) {
+      const requirements = uniqueRequirements.filter(requirement => nativeCompleted.has(requirement.name));
+      try {
+        const verified = await this.deps.probeRegistry.probeAll(requirements);
+        const ready = requirements.every(requirement => verified.some(result => result.name === requirement.name && result.status === "installed"));
+        stages.push({ stage: "verify_external_installs", status: ready ? "ok" : "blocked", detail: { results: verified } });
+        this.deps.bootstrapRepo.journalAction(run.id, seqCounter++, "requirement_check", null, "post-install", ready ? "completed" : "failed", {
+          detailJson: JSON.stringify(verified),
+        });
+        if (!ready) {
+          errors.push("WinGet returned success, but installed tools are not verified on the daemon PATH. Resolve the requirement before retrying bootstrap; an installation may already have changed the host.");
+          this.deps.bootstrapRepo.updateRunStatus(run.id, "partial");
+          return { runId: run.id, status: "partial", stages, errors, warnings };
+        }
+      } catch (error) {
+        stages.push({ stage: "verify_external_installs", status: "blocked", detail: { error: thrownMessage(error) } });
+        errors.push("Post-install tool observation failed; installation outcome is retained but tool readiness is unknown.");
+        this.deps.bootstrapRepo.updateRunStatus(run.id, "partial");
+        return { runId: run.id, status: "partial", stages, errors, warnings };
+      }
+    }
+
     // --- Stage 7: INSTALL_PACKAGES ---
     let packageInstallFailed = false;
     for (const [ref, resolved] of resolvedPackages) {
@@ -626,6 +710,10 @@ export class BootstrapOrchestrator {
         if (!outcome.ok) {
           errors.push(`Package install failed for '${ref}' (${runtime}): ${outcome.message}`);
           packageInstallFailed = true;
+        } else {
+          // A file the install left as it is, and why: the rest installed, and the rig still imports.
+          for (const note of outcome.notes ?? []) warnings.push(`Package '${ref}' (${runtime}): ${note}`);
+          for (const warning of outcome.warnings ?? []) warnings.push(`Package '${ref}' (${runtime}): ${warning}`);
         }
       }
     }
@@ -654,20 +742,22 @@ export class BootstrapOrchestrator {
     });
 
     if (!instantiateOutcome.ok) {
-      errors.push(`Rig import failed: ${instantiateOutcome.code}`);
+      errors.push(`Rig import failed: ${"message" in instantiateOutcome ? instantiateOutcome.message : instantiateOutcome.code}`);
       stages.push({ stage: "import_rig", status: "failed", detail: instantiateOutcome });
       const finalStatus: BootstrapStatus = hasExecFailures || packageInstallFailed ? "partial" : "failed";
       this.deps.bootstrapRepo.updateRunStatus(run.id, finalStatus);
       return { runId: run.id, status: finalStatus, stages, errors, warnings };
     }
 
-    stages.push({ stage: "import_rig", status: "ok", detail: instantiateOutcome.result });
+    const failedNodes = instantiateOutcome.result.nodes.filter((n) => n.status === "failed");
+    stages.push({ stage: "import_rig", status: failedNodes.length > 0 ? "failed" : "ok", detail: instantiateOutcome.result });
+    errors.push(...failedNodes.map((n) => `${n.logicalId}: ${n.error ?? "launch failed"}`));
     if (instantiateOutcome.result.warnings?.length) {
       warnings.push(...instantiateOutcome.result.warnings);
     }
 
     // --- DONE ---
-    const finalStatus: BootstrapStatus = hasExecFailures || packageInstallFailed ? "partial" : "completed";
+    const finalStatus: BootstrapStatus = hasExecFailures || packageInstallFailed || failedNodes.length > 0 ? "partial" : "completed";
     this.deps.bootstrapRepo.updateRunStatus(run.id, finalStatus, { rigId: instantiateOutcome.result.rigId });
 
     return {
@@ -697,6 +787,8 @@ export class BootstrapOrchestrator {
     errors: string[],
     warnings: string[],
     installRoot?: string,
+    plannedProjectRoots?: PlannedProjectRoots,
+    cwdProjectId?: string,
   ): Promise<BootstrapResult> {
     const { mode } = opts;
     const podInstantiator = this.deps.podInstantiator!;
@@ -724,6 +816,7 @@ export class BootstrapOrchestrator {
           rigSpecYaml,
           rigRoot,
           cwdOverride: opts.cwdOverride,
+          plannedProjectRoots,
           fsOps: podInstantiator["deps"].fsOps,
           skillsRoot: podInstantiator.resolveSkillsRoot?.(),
           exec: execFn,
@@ -756,23 +849,29 @@ export class BootstrapOrchestrator {
     const serviceHook = await this.buildServicePrelaunchHook(rigSpecYaml, rigRoot, stages, errors);
     let bundleRouting: BundleContentRouting | undefined;
     const bundleHook = opts.sourceKind === "rig_bundle"
-      ? async (): Promise<{ ok: true }> => {
-          // Routing never blocks the launch: a failed hook, or a throw, would roll the rig back.
+      ? async (): Promise<{ ok: true } | { ok: false; code: string; message: string }> => {
+          // Ordinary routing failures remain warnings. A referenced carried project must
+          // actually register before a member can resolve its project cwd.
           try {
-            bundleRouting = await this.routeBundleContents(opts.sourceRef);
+            bundleRouting = await this.routeBundleContents(opts.sourceRef, cwdProjectId ? opts.rigName : undefined);
           } catch (err) {
             bundleRouting = { routingFailures: [{ kind: "bundle", error: thrownMessage(err) }] };
           }
           const failureWarnings = routingFailureWarnings(bundleRouting);
           stages.push({ stage: "route_bundle_contents", status: failureWarnings.length > 0 ? "failed" : "ok", detail: bundleRouting });
-          warnings.push(...failureWarnings);
+          warnings.push(...(bundleRouting.warnings ?? []).filter(w => !warnings.includes(w)), ...failureWarnings);
+          if (cwdProjectId && (!bundleRouting.projectRegistration || bundleRouting.projectRegistration.status === "conflict" || bundleRouting.projectRegistration.projectId !== cwdProjectId)) {
+            return { ok: false, code: "project_cwd_failed", message: `Project cwd '${cwdProjectId}' could not be registered: ${failureWarnings.join("; ") || "no project registration result"}. Correct the project registration or supply --cwd.` };
+          }
           return { ok: true };
         }
       : undefined;
     const prelaunchHook = serviceHook && bundleHook
       ? async (...args: Parameters<typeof serviceHook>) => {
           const serviceResult = await serviceHook(...args);
-          if (serviceResult.ok) await bundleHook();
+          if (!serviceResult.ok) return serviceResult;
+          const bundleResult = await bundleHook();
+          if (!bundleResult.ok) { await serviceResult.rollback?.(); return bundleResult; }
           return serviceResult;
         }
       : serviceHook ?? bundleHook;
@@ -782,7 +881,7 @@ export class BootstrapOrchestrator {
       if (typeof raw?.["non_interruptive"] === "boolean") declaredNonInterruptive = raw["non_interruptive"];
     } catch { /* The instantiator returns the existing structured validation failure. */ }
     const nonInterruptive = opts.nonInterruptive ?? declaredNonInterruptive ?? (new SettingsStore().resolveOne("launch.non_interruptive").value === true);
-    const outcome = await podInstantiator.instantiate(rigSpecYaml, rigRoot, { nonInterruptive, cwdOverride: opts.cwdOverride, env: opts.envOverride, prelaunchHook, installRoot });
+    const outcome = await podInstantiator.instantiate(rigSpecYaml, rigRoot, { nonInterruptive, cwdOverride: opts.cwdOverride, env: opts.envOverride, prelaunchHook, installRoot, plannedProjectRoots });
     if ((outcome.ok || "rigId" in outcome) && (nonInterruptive || opts.nonInterruptive === false)) warnings.push(nonInterruptiveSummary(nonInterruptive));
     const withRouting = (r: BootstrapResult): BootstrapResult => (bundleRouting ? { ...r, bundleRouting } : r);
 
@@ -828,7 +927,7 @@ export class BootstrapOrchestrator {
     const anyFailed = result.nodes.some((n) => n.status === "failed");
     const anyAttention = result.nodes.some((n) => n.status === "attention_required");
 
-    // OPR.0.3.2.CT (guard verdict qitem-20260518082933 BLOCKER 1):
+    // OPR.0.3.2.CT (guard verdict BLOCKER 1):
     // attention_required nodes are recoverable but NOT done — the
     // launch is partial and the operator needs the same inspection
     // surface the all-attention path already gets. Treating mixed
@@ -981,6 +1080,12 @@ export class BootstrapOrchestrator {
       });
       return { ok: true, rollback };
     };
+  }
+
+  private cwdPreflightFailure(run: { id: string }, stages: BootstrapStageResult[], warnings: string[], message: string): BootstrapResult {
+    stages.push({ stage: "preflight", status: "blocked", detail: { code: "preflight_failed", errors: [message] } });
+    this.deps.bootstrapRepo.updateRunStatus(run.id, "failed");
+    return { runId: run.id, status: "failed", stages, errors: [message], warnings };
   }
 
   private resolveLegacyNodeCwds(spec: RigSpec, specRoot: string, cwdOverride?: string): RigSpec {

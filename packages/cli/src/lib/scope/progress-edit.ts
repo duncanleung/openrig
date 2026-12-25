@@ -51,7 +51,7 @@ export function parseStatus(raw: string): ProgressStatus {
 // Indexer-aligned row matcher: optional indent, optional `- `/`* ` bullet,
 // `[ x ~]` indicator, then the row text.
 const ROW_RE = /^(\s*)(?:[-*]\s+)?\[([ xX~])\]\s+(.+?)\s*$/;
-const HEADING_RE = /^(#{1,6})\s+(.+?)\s*$/;
+const HEADING_RE = /^ {0,3}(#{1,6})\s+(.+?)\s*$/;
 
 /** Index of the first body line (after any leading YAML frontmatter). */
 function bodyStartIndex(lines: string[]): number {
@@ -62,9 +62,74 @@ function bodyStartIndex(lines: string[]): number {
   return 0; // unterminated frontmatter — treat as no frontmatter
 }
 
+/** Keep source indices while hiding code examples from the progress grammar. */
+function progressLines(lines: string[]): string[] {
+  let fence: { marker: string; length: number } | null = null;
+  let comment = false;
+  const start = bodyStartIndex(lines);
+  return lines.map((line, i) => {
+    if (i < start) return "";
+    if (comment) {
+      if (line.includes("-->")) comment = false;
+      return "";
+    }
+    if (!fence && /^ {0,3}<!--/.test(line)) {
+      comment = !line.includes("-->");
+      return "";
+    }
+    const match = line.match(/^ {0,3}(`{3,}|~{3,})(.*)\r?$/);
+    if (match) {
+      const marker = match[1]![0]!;
+      const length = match[1]!.length;
+      const tail = match[2]!;
+      if (fence) {
+        if (marker === fence.marker && length >= fence.length && /^[ \t\r]*$/.test(tail)) {
+          fence = null;
+          return line; // A new row may be inserted after the closing fence.
+        }
+      } else if (marker !== "`" || !tail.includes("`")) {
+        fence = { marker, length };
+      }
+      return "";
+    }
+    return fence ? "" : line;
+  });
+}
+
 export interface ProgressEditResult {
   content: string;
   changed: boolean;
+}
+
+/** Replace the current-state section without touching other sections. */
+export function setCurrentState(content: string, value: string): ProgressEditResult {
+  const text = value.replace(/\r\n/g, "\n").trim();
+  if (!text) throw new ScopeCliError({ fact: "The --current-state text is empty.", consequence: "No progress update was made.", action: "Pass non-empty current state text." });
+  const newline = content.includes("\r\n") ? "\r\n" : "\n";
+  const lines = content.split("\n");
+  const visible = progressLines(lines);
+  const matches = visible.flatMap((line, i) => {
+    const heading = line.match(HEADING_RE);
+    return heading && heading[1] === "##" && heading[2]!.replace(/[ \t]+#+[ \t]*$/, "").trim().toLowerCase() === "current state" ? [i] : [];
+  });
+  if (matches.length > 1) throw new ScopeCliError({ fact: "Multiple Current state sections found.", consequence: "No progress update was made.", action: "Keep one Current state section and retry." });
+  if (!matches.length) {
+    const separator = content.endsWith(newline + newline) ? "" : content.endsWith(newline) ? newline : newline + newline;
+    return { content: content + separator + "## Current state" + newline + newline + text.replace(/\n/g, newline) + newline, changed: true };
+  }
+  const start = matches[0]! + 1;
+  let end = start;
+  while (end < lines.length) {
+    const heading = visible[end]!.match(HEADING_RE);
+    if (heading && heading[1]!.length <= 2) break;
+    end++;
+  }
+  const oldBody = lines.slice(start, end).join("\n").replace(/\r\n/g, "\n").trim();
+  if (oldBody === text) return { content, changed: false };
+  const prefix = lines.slice(0, start).join("\n") + "\n";
+  const suffix = lines.slice(end).join("\n");
+  const body = newline + text.replace(/\n/g, newline) + newline + (suffix ? newline : "");
+  return { content: prefix + body + suffix, changed: true };
 }
 
 /**
@@ -90,34 +155,39 @@ export function addProgressRow(
     });
   }
   const newRow = `- [${statusIndicator(opts.status)}] ${text}`;
-  const lines = content.split("\n");
+  // Split on CRLF only for a CRLF document so mixed endings round-trip untouched.
+  const newline = content.includes("\r\n") && !/(?<!\r)\n/.test(content) ? "\r\n" : "\n";
+  const lines = content.split(newline);
   const start = bodyStartIndex(lines);
+  const visible = progressLines(lines);
 
   // Locate the target section heading.
   let sectionIdx = -1;
   for (let i = start; i < lines.length; i++) {
-    const h = lines[i]!.match(HEADING_RE);
-    if (h && h[1] === "##" && h[2]!.trim() === section) { sectionIdx = i; break; }
+    const h = visible[i]!.match(HEADING_RE);
+    if (h && h[1] === "##" && h[2]!.replace(/[ \t]+#+[ \t]*$/, "").trim() === section) { sectionIdx = i; break; }
   }
 
   if (sectionIdx === -1) {
     // Create the section, appended after the last existing content.
     let end = lines.length;
-    while (end > start && lines[end - 1]!.trim() === "") end--;
+    while (end > start && visible[end - 1]!.trim() === "") end--;
     const head = lines.slice(0, end);
-    const rebuilt = [...head, "", `## ${section}`, "", newRow, ""].join("\n");
+    const suffix = lines.slice(end);
+    const rebuilt = [...head, "", `## ${section}`, "", newRow, "",
+      ...(suffix.some(line => line.trim() !== "") ? suffix : [])].join(newline);
     return { content: rebuilt, changed: true };
   }
 
   // Section block = [sectionIdx+1, nextHeadingOrEOF).
   let blockEnd = lines.length;
   for (let i = sectionIdx + 1; i < lines.length; i++) {
-    if (HEADING_RE.test(lines[i]!)) { blockEnd = i; break; }
+    if (HEADING_RE.test(visible[i]!)) { blockEnd = i; break; }
   }
 
   // Idempotency / conflict scan within the section.
   for (let i = sectionIdx + 1; i < blockEnd; i++) {
-    const cb = lines[i]!.match(ROW_RE);
+    const cb = visible[i]!.match(ROW_RE);
     if (cb && cb[3]!.trim() === text) {
       const current = indicatorToStatus(cb[2]!);
       if (current === opts.status) return { content, changed: false };
@@ -132,10 +202,10 @@ export function addProgressRow(
   // Insert after the last non-blank line in the section block.
   let insertAt = sectionIdx + 1;
   for (let i = sectionIdx + 1; i < blockEnd; i++) {
-    if (lines[i]!.trim() !== "") insertAt = i + 1;
+    if (visible[i]!.trim() !== "") insertAt = i + 1;
   }
   lines.splice(insertAt, 0, newRow);
-  return { content: lines.join("\n"), changed: true };
+  return { content: lines.join(newline), changed: true };
 }
 
 /**
@@ -155,10 +225,11 @@ export function setProgressRow(
   const text = opts.text.trim();
   const lines = content.split("\n");
   const start = bodyStartIndex(lines);
+  const visible = progressLines(lines);
 
   const matches: number[] = [];
   for (let i = start; i < lines.length; i++) {
-    const cb = lines[i]!.match(ROW_RE);
+    const cb = visible[i]!.match(ROW_RE);
     if (cb && cb[3]!.trim() === text) matches.push(i);
   }
 

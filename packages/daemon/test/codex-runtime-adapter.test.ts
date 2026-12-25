@@ -7,17 +7,28 @@ import Database from "better-sqlite3";
 import { parse as parseToml } from "smol-toml";
 import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { CodexRuntimeAdapter, type CodexAdapterFsOps } from "../src/adapters/codex-runtime-adapter.js";
+import { CodexConfigChanges } from "../src/domain/codex-config-changes.js";
+import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
+import { codexFilesystemOverrides } from "../src/domain/codex-member-permissions.js";
+import { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
+import type { CodexFilesystemVerifier } from "../src/domain/codex-filesystem-preflight.js";
+import * as codexConfig from "../src/domain/codex-network-default.js";
+import { ObservationPass } from "../src/domain/process-observation-pass.js";
+import { codexNonLoginShellArg } from "../src/domain/native-resume-probe.js";
 import type { NodeBinding, ResolvedStartupFile } from "../src/domain/runtime-adapter.js";
 import type { ProjectionPlan, ProjectionEntry } from "../src/domain/projection-planner.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { seedCodexThreads } from "./helpers/codex-state.js";
 import { execFileSync } from "node:child_process";
 import { provenCodexResume } from "./helpers/codex-resume-proof.js";
+import { codexCommandResumeToken } from "../src/domain/native-process-lineage.js";
+import { codexGuidanceSettings, type CodexGuidanceObservation } from "../src/domain/codex-guidance-budget.js";
 
 // Verbatim 250-byte Codex 0.160.0 menu capture, SHA-256
 // 45c70fc01c7d33f4652c9d42523f631734c62aac76f449ff0f2c15e99680ac9b.
 const currentUpdatePrompt = fs.readFileSync(new URL("./fixtures/codex-update-0.160.0.txt", import.meta.url), "utf8");
 const currentTrustPrompt = fs.readFileSync(new URL("./fixtures/codex-trust-0.156.1.txt", import.meta.url), "utf8");
+const firstLoginPrompt = fs.readFileSync(new URL("./fixtures/codex-first-login.txt", import.meta.url), "utf8");
 
 const CODEX_FLOOR_EFFECT = {
   runtime: "codex",
@@ -49,7 +60,9 @@ function mockFs(files?: Record<string, string>): CodexAdapterFsOps {
   const store: Record<string, string> = { ...files };
   return {
     readFile: (p: string) => { if (p in store) return store[p]!; throw new Error(`Not found: ${p}`); },
+    readBytes: (p: string) => { if (p in store) return Buffer.from(store[p]!); throw new Error(`Not found: ${p}`); },
     writeFile: (p: string, c: string) => { store[p] = c; },
+    copyFile: (from: string, to: string) => { if (!(from in store)) throw new Error(`Not found: ${from}`); store[to] = store[from]!; },
     exists: (p: string) => p in store,
     mkdirp: () => {},
     listFiles: (dir: string) => Object.keys(store).filter((k) => k.startsWith(dir + "/")).map((k) => k.slice(dir.length + 1)),
@@ -99,21 +112,27 @@ function expectedFreshLaunchCommand(options: { cwd?: string; model?: string; eff
   const queueDirArg = options.queueRoot === null ? "" : ` --add-dir ${quote(options.queueRoot ?? testQueueRoot())}`;
   const modelArg = options.model ? ` -m ${quote(options.model)}` : "";
   const effortArg = options.effort ? ` -c ${quote(`model_reasoning_effort="${options.effort}"`)}` : "";
-  return `codex -s workspace-write '-c' 'check_for_update_on_startup=false' -C ${quote(cwd)}${gitDirArg}${queueDirArg}${modelArg}${effortArg}`;
+  return `codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false' -C ${quote(cwd)}${gitDirArg}${queueDirArg}${modelArg}${effortArg}`;
 }
 
-function expectedResumeCommand(token = "sess-456", queueRoot: string | null = testQueueRoot(), model?: string, effort?: string): string {
-  const queueDirArg = queueRoot === null ? "" : `--add-dir ${quote(queueRoot)} `;
+// A resume and a fork add the same git metadata dir as the fresh launch, after the conversation id (`gitCwd` null: none,
+// as for a read-only profile).
+function gitDirOption(gitCwd: string | null): string {
+  return gitCwd === null ? "" : ` --add-dir ${quote(nodePath.join(gitCwd, ".git"))}`;
+}
+
+function expectedResumeCommand(token = "sess-456", queueRoot: string | null = testQueueRoot(), model?: string, effort?: string, gitCwd: string | null = "/project", cwd = "/project"): string {
+  const queueDirArg = queueRoot === null ? "" : ` --add-dir ${quote(queueRoot)}`;
   const modelArg = model ? ` -m ${quote(model)}` : "";
   const effortArg = effort ? ` -c ${quote(`model_reasoning_effort="${effort}"`)}` : "";
-  return `codex -s workspace-write '-c' 'check_for_update_on_startup=false'${modelArg}${effortArg} resume ${queueDirArg}${quote(token)}`;
+  return `codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false'${modelArg}${effortArg} resume ${quote(token)}${queueDirArg} -C ${quote(cwd)}${gitDirOption(gitCwd)}`;
 }
 
-function expectedForkCommand(parentId = "parent-thread-id", options: { model?: string; effort?: string; queueRoot?: string | null } = {}): string {
+function expectedForkCommand(parentId = "parent-thread-id", options: { model?: string; effort?: string; queueRoot?: string | null; gitCwd?: string | null; cwd?: string } = {}): string {
   const queueDirArg = options.queueRoot === null ? "" : ` --add-dir ${quote(options.queueRoot ?? testQueueRoot())}`;
   const modelArg = options.model ? ` -m ${quote(options.model)}` : "";
   const effortArg = options.effort ? ` -c ${quote(`model_reasoning_effort="${options.effort}"`)}` : "";
-  return `codex -s workspace-write '-c' 'check_for_update_on_startup=false'${modelArg}${effortArg} fork${queueDirArg} ${quote(parentId)}`;
+  return `codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false'${modelArg}${effortArg} fork${queueDirArg} ${quote(parentId)} -C ${quote(options.cwd ?? "/project")}${gitDirOption(options.gitCwd === undefined ? "/project" : options.gitCwd)}`;
 }
 
 function expectedProfileFreshLaunchCommand(profile: string, options: { cwd?: string; model?: string; queueRoot?: string | null } = {}): string {
@@ -121,12 +140,12 @@ function expectedProfileFreshLaunchCommand(profile: string, options: { cwd?: str
   const gitDirArg = ` --add-dir ${quote(nodePath.join(cwd, ".git"))}`;
   const queueDirArg = options.queueRoot === null ? "" : ` --add-dir ${quote(options.queueRoot ?? testQueueRoot())}`;
   const modelArg = options.model ? ` -m ${quote(options.model)}` : "";
-  return `codex -p ${quote(profile)} '-c' 'check_for_update_on_startup=false' -C ${quote(cwd)}${gitDirArg}${queueDirArg}${modelArg}`;
+  return `codex -p ${quote(profile)} '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false' -C ${quote(cwd)}${gitDirArg}${queueDirArg}${modelArg}`;
 }
 
-function expectedProfileResumeCommand(profile: string, token = "sess-456", queueRoot: string | null = testQueueRoot()): string {
-  const queueDirArg = queueRoot === null ? "" : `--add-dir ${quote(queueRoot)} `;
-  return `codex -p ${quote(profile)} '-c' 'check_for_update_on_startup=false' resume ${queueDirArg}${quote(token)}`;
+function expectedProfileResumeCommand(profile: string, token = "sess-456", queueRoot: string | null = testQueueRoot(), gitCwd: string | null = "/project", cwd = "/project"): string {
+  const queueDirArg = queueRoot === null ? "" : ` --add-dir ${quote(queueRoot)}`;
+  return `codex -p ${quote(profile)} '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false' resume ${quote(token)}${queueDirArg} -C ${quote(cwd)}${gitDirOption(gitCwd)}`;
 }
 
 beforeEach(() => {
@@ -210,6 +229,123 @@ describe("Codex runtime adapter", () => {
     expect(result.ready).toBe(true);
   });
 
+  it.each(["codex-first-login.txt", "codex-first-login-0.162.1.txt", "codex-first-login-0.171.0.txt"])("checkReady reports %s as a first-login gate instead of waiting for the runtime", async (fixture) => {
+    const firstLoginPrompt = fs.readFileSync(new URL(`./fixtures/${fixture}`, import.meta.url), "utf8");
+    const tmux = mockTmux({ capturePaneContent: vi.fn(async () => firstLoginPrompt) });
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), listProcesses: () => [] });
+    expect(await adapter.checkReady(makeBinding())).toMatchObject({ ready: false, code: "login_required" });
+    expect(tmux.sendText).not.toHaveBeenCalled();
+    expect(tmux.sendKeys).not.toHaveBeenCalled();
+  });
+
+  it.each(["bash", "node"])("checkReady rechecks a %s wrapper before reporting its first-login gate", async (paneCommand) => {
+    for (const fixture of ["codex-first-login-no-daemon.txt", "codex-first-login-no-daemon-80x24.txt", "codex-api-key-login-no-daemon.txt", "codex-first-login-0.162.1.txt", "codex-first-login-0.171.0.txt"]) {
+      const paneContent = fs.readFileSync(new URL(`./fixtures/${fixture}`, import.meta.url), "utf8");
+      const tmux = mockTmux({
+        getPaneCommand: vi.fn(async () => paneCommand),
+        getPanePid: vi.fn(async () => 900),
+        capturePaneContent: vi.fn(async () => paneContent),
+      });
+      const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), listProcesses: () => [
+        { pid: 900, ppid: 1, command: paneCommand === "bash" ? "/bin/bash" : "node launcher", pgid: 900, tpgid: 901, executableName: paneCommand, startedAt: "Sat Jan  1 12:00:00 2000" },
+        { pid: 901, ppid: 900, command: "codex", argv: ["codex"], pgid: 901, tpgid: 901, executableName: "codex", startedAt: "Sat Jan  1 12:00:01 2000" },
+      ] });
+      expect(await adapter.checkReady(makeBinding()), fixture).toMatchObject({ ready: false, code: "login_required" });
+      expect(tmux.capturePaneContent).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  it("checkReady does not revive a first-login screen left behind in an idle shell", async () => {
+    const paneContent = fs.readFileSync(new URL("./fixtures/codex-api-key-login-no-daemon.txt", import.meta.url), "utf8");
+    const tmux = mockTmux({
+      getPaneCommand: vi.fn(async () => "bash"),
+      getPanePid: vi.fn(async () => 900),
+      capturePaneContent: vi.fn(async () => paneContent),
+    });
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), listProcesses: () => [
+      { pid: 900, ppid: 1, command: "/bin/bash", pgid: 900, tpgid: 900, executableName: "bash", startedAt: "Sat Jan  1 12:00:00 2000" },
+    ] });
+    expect(await adapter.checkReady(makeBinding())).toMatchObject({ ready: false, code: "returned_to_shell" });
+  });
+
+  it("checkReady called for several seats in one observation pass reads the process table fewer times than seat by seat (#161)", async () => {
+    const paneContent = fs.readFileSync(new URL("./fixtures/codex-api-key-login-no-daemon.txt", import.meta.url), "utf8");
+    const startedAt = "Sat Jan  1 12:00:00 2000";
+    // Seats 1 and 3 sit in an idle shell; seat 2 has a command in the foreground between the idle-shell samples.
+    const run = async (shared: boolean) => {
+      let listings = 0;
+      const listProcesses = vi.fn(() => {
+        listings++;
+        return [
+          { pid: 900, ppid: 1, command: "/bin/bash", pgid: 900, tpgid: 900, executableName: "bash", startedAt },
+          { pid: 910, ppid: 1, command: "/bin/bash", pgid: 910, tpgid: listings % 2 === 0 ? 911 : 910, executableName: "bash", startedAt },
+          { pid: 920, ppid: 1, command: "/bin/bash", pgid: 920, tpgid: 920, executableName: "bash", startedAt },
+        ];
+      });
+      const pass = new ObservationPass();
+      const results = [];
+      for (const pid of [900, 910, 920]) {
+        const tmux = mockTmux({ getPaneCommand: vi.fn(async () => "bash"), getPanePid: vi.fn(async () => pid),
+          capturePaneContent: vi.fn(async () => paneContent) });
+        const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), listProcesses });
+        results.push(await adapter.checkReady(makeBinding(), shared ? { observationPass: pass } : undefined));
+      }
+      return { results, listings };
+    };
+    const alone = await run(false);
+    const together = await run(true);
+    expect(together.results).toEqual(alone.results);
+    expect(together.results.map((r) => ("code" in r ? r.code : "ready"))).toEqual(["returned_to_shell", "awaiting_runtime", "returned_to_shell"]);
+    expect(alone.listings).toBe(9);
+    expect(together.listings).toBe(6);
+  });
+
+  it("checkReady accepts a non-gpt warning footer only with a verified Codex process", async () => {
+    const tmux = mockTmux({
+      getPaneCommand: vi.fn(async () => "zsh"),
+      getPanePid: vi.fn(async () => 900),
+      capturePaneContent: vi.fn(async () => [
+        "› ",
+        "  Ready · Context 13% used · anthropic/claude-3.5-sonnet         ⚠ 2 warnings · f2 to view",
+      ].join("\n")),
+    });
+    const adapter = new CodexRuntimeAdapter({
+      tmux,
+      fsOps: mockFs(),
+      listProcesses: () => [
+        { pid: 900, ppid: 1, command: "/bin/zsh", pgid: 900, tpgid: 901, executableName: "zsh", startedAt: "Sat Jan  1 12:00:00 2000" },
+        { pid: 901, ppid: 900, command: "codex --model anthropic/claude-3.5-sonnet", argv: ["codex", "--model", "anthropic/claude-3.5-sonnet"], pgid: 901, tpgid: 901, executableName: "codex", startedAt: "Sat Jan  1 12:00:01 2000" },
+      ],
+    });
+
+    expect(await adapter.checkReady(makeBinding())).toEqual({ ready: true });
+  });
+
+  it("does not promote a stale shell capture after a verified Codex process appears", async () => {
+    let captures = 0;
+    const tmux = mockTmux({
+      getPaneCommand: vi.fn(async () => "zsh"),
+      getPanePid: vi.fn(async () => 900),
+      capturePaneContent: vi.fn(async () => {
+        captures++;
+        return captures === 1
+          ? "› \n  Ready · Context 13% used · anthropic/claude-3.5-sonnet         ⚠ 2 warnings · f2 to view"
+          : "  project2 · main\n› codex resume 019a136b-0000-7000-8000-000000000001";
+      }),
+    });
+    const adapter = new CodexRuntimeAdapter({
+      tmux,
+      fsOps: mockFs(),
+      listProcesses: () => [
+        { pid: 900, ppid: 1, command: "/bin/zsh", pgid: 900, tpgid: 901, executableName: "zsh", startedAt: "Sat Jan  1 12:00:00 2000" },
+        { pid: 901, ppid: 900, command: "codex --model anthropic/claude-3.5-sonnet", argv: ["codex", "--model", "anthropic/claude-3.5-sonnet"], pgid: 901, tpgid: 901, executableName: "codex", startedAt: "Sat Jan  1 12:00:01 2000" },
+      ],
+    });
+
+    expect(await adapter.checkReady(makeBinding())).toMatchObject({ ready: false });
+    expect(captures).toBe(2);
+  });
+
   it("checkReady returns false when the pane has fallen back to a shell prompt", async () => {
     const tmux = mockTmux({
       getPaneCommand: vi.fn(async () => "zsh"),
@@ -244,7 +380,7 @@ describe("Codex runtime adapter", () => {
       fsOps: mockFs(),
       listProcesses: () => [
         { pid: 900, ppid: 1, command: "/bin/bash", pgid: 900, tpgid: 901, executableName: "bash", startedAt: "Sat Jan  1 12:00:00 2000" },
-        { pid: 901, ppid: 900, command: "codex", pgid: 901, tpgid: 901, executableName: "codex", startedAt: "Sat Jan  1 12:00:00 2000" },
+        { pid: 901, ppid: 900, command: "codex", argv: ["codex"], pgid: 901, tpgid: 901, executableName: "codex", startedAt: "Sat Jan  1 12:00:00 2000" },
       ],
     });
 
@@ -515,6 +651,15 @@ describe("Codex runtime adapter", () => {
     expect(sendText).toHaveBeenCalledWith("r01-qa", expectedFreshLaunchCommand());
   });
 
+  it("launch.codex_login_shell on keeps Codex's own login shells: the fresh launch has no non-login flag", async () => {
+    const tmux = mockTmux();
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), listProcesses: () => [], sleep: async () => {}, codexLoginShell: () => true });
+    const result = await adapter.launchHarness(makeBinding(), { name: "dev-qa@test-rig" });
+    expect(result.ok).toBe(true);
+    const sendText = tmux.sendText as ReturnType<typeof vi.fn>;
+    expect(sendText).toHaveBeenCalledWith("r01-qa", expectedFreshLaunchCommand().replace(" -c 'allow_login_shell=false'", ""));
+  });
+
   it("launchHarness passes the requested Codex model on fresh launch", async () => {
     const tmux = mockTmux();
     const adapter = new CodexRuntimeAdapter({
@@ -553,10 +698,61 @@ describe("Codex runtime adapter", () => {
     expect(sendText).toHaveBeenCalledWith("r01-qa", expectedProfileFreshLaunchCommand("fleet"));
   });
 
+  it.each(["fresh", "resume", "fork"] as const)("prepares a named profile's generated pod state before %s dispatch", async kind => {
+    const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "codex-profile-state-"));
+    try {
+      const home = nodePath.join(root, "home"), cwd = nodePath.join(root, "project");
+      const shared = nodePath.join(root, "shared-docs"), state = nodePath.join(shared, "rigs/test-rig/state/dev");
+      const workspace = nodePath.join(root, "workspace");
+      fs.mkdirSync(home); fs.mkdirSync(cwd);
+      fs.writeFileSync(nodePath.join(home, "fleet.config.toml"), 'sandbox_mode = "workspace-write"\n');
+      vi.stubEnv("OPENRIG_SHARED_DOCS_ROOT", shared);
+      const prepareTeamWorkspace = vi.fn(() => [workspace]);
+      const tmux = mockTmux();
+      let stateReadyAtDispatch = false;
+      vi.mocked(tmux.sendText).mockImplementation(async () => {
+        stateReadyAtDispatch = fs.existsSync(state);
+        return { ok: true };
+      });
+      const adapter = new CodexRuntimeAdapter({ tmux, codexHome: home, sleep: async () => {},
+        listProcesses: () => [], resolveGitAddDirs: async () => [], prepareTeamWorkspace,
+        verifyProfilePreflight: async profile => ({ ok: true, profile }),
+        fsOps: { readFile: p => fs.readFileSync(p, "utf8"), writeFile: (p, text) => fs.writeFileSync(p, text),
+          exists: fs.existsSync, mkdirp: p => fs.mkdirSync(p, { recursive: true }), homedir: home },
+      });
+      const opts = { name: "dev-qa@test-rig", ...(kind === "resume" ? { resumeToken: "previous-thread" } : {}),
+        ...(kind === "fork" ? { forkSource: { kind: "native_id" as const, value: "parent-thread", pendingIdAllowed: true } } : {}) };
+      await adapter.launchHarness({ ...makeBinding(cwd), codexConfigProfile: "fleet", teamPermissionDefault: true }, opts);
+      expect(vi.mocked(tmux.sendText).mock.calls[0]?.[1]).toContain(`--add-dir ${quote(state)}`);
+      expect(stateReadyAtDispatch).toBe(true);
+      expect(fs.existsSync(workspace)).toBe(false);
+      expect(prepareTeamWorkspace).not.toHaveBeenCalled();
+      fs.writeFileSync(nodePath.join(state, "proof.md"), "owned pod state");
+      expect(fs.readFileSync(nodePath.join(state, "proof.md"), "utf8")).toBe("owned pod state");
+    } finally { fs.rmSync(root, { recursive: true, force: true }); vi.unstubAllEnvs(); }
+  });
+
+  it("omits the generated pod state when its preparation fails", async () => {
+    const tmux = mockTmux(), fsOps = mockFs();
+    const state = testQueueRoot("/fixture/shared");
+    vi.stubEnv("OPENRIG_SHARED_DOCS_ROOT", "/fixture/shared");
+    fsOps.mkdirp = p => { if (p === state) throw new Error("fixture state unavailable"); };
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const adapter = new CodexRuntimeAdapter({ tmux, fsOps, sleep: async () => {},
+        resolveGitAddDirs: async () => [], verifyProfilePreflight: async profile => ({ ok: true, profile }) });
+      const result = await adapter.launchHarness({ ...makeBinding(), codexConfigProfile: "fleet" }, { name: "dev-qa@test-rig" });
+      expect(result.ok).toBe(true);
+      expect(vi.mocked(tmux.sendText).mock.calls[0]?.[1]).not.toContain(state);
+      expect(warning).toHaveBeenCalledWith(expect.stringContaining("fixture state unavailable"));
+    } finally { warning.mockRestore(); vi.unstubAllEnvs(); }
+  });
+
   it("omits generated writable roots for a read-only profile on fresh, resume and fork launches", async () => {
     const codexHome = "/private/codex";
     const fsOps = mockFs({ [`${codexHome}/locked.config.toml`]: 'sandbox_mode = "read-only"\napproval_policy = "never"\n' });
     const resolveGitAddDirs = vi.fn(async () => ["/project/.git"]);
+    const prepareSeatFolder = vi.fn(() => "/topology/rigs/test-rig/seats/dev-qa");
     const options = [
       { name: "dev-qa@test-rig" },
       { name: "dev-qa@test-rig", resumeToken: "sess-456" },
@@ -566,7 +762,7 @@ describe("Codex runtime adapter", () => {
       const proof = provenCodexResume("sess-456");
       const tmux = mockTmux({ getPanePid: proof.getPanePid });
       const adapter = new CodexRuntimeAdapter({
-        tmux, fsOps, codexHome, resolveGitAddDirs,
+        tmux, fsOps, codexHome, resolveGitAddDirs, prepareSeatFolder,
         listProcesses: proof.listProcesses as never, readResumeEvidence: proof.readResumeEvidence,
         sleep: async () => {},
         verifyProfilePreflight: async (profile) => ({ ok: true, profile }),
@@ -584,6 +780,7 @@ describe("Codex runtime adapter", () => {
       expect(command).not.toContain("danger-full-access");
     }
     expect(resolveGitAddDirs).not.toHaveBeenCalled();
+    expect(prepareSeatFolder).not.toHaveBeenCalled();
   });
 
   it.each(['sandbox_mode = "workspace-write"\n', 'sandbox_mode = [\n'])(
@@ -743,7 +940,7 @@ describe("Codex runtime adapter", () => {
       expect(result, JSON.stringify(opts)).toMatchObject({ ok: true });
       const command = vi.mocked(tmux.sendText).mock.calls[0]?.[1];
       expect(command).toContain("-p 'locked'");
-      if (!opts.resumeToken && !opts.forkSource) expect(command).toContain("--add-dir '/project/.git'");
+      expect(command).toContain("--add-dir '/project/.git'");
       expect(command).toContain(`--add-dir '${testQueueRoot()}'`);
     }
     expect(fsOps.readFile(projectPath)).toBe(projectContent);
@@ -888,7 +1085,7 @@ describe("Codex runtime adapter", () => {
 
     const result = await adapter.buildResumeCommand(binding, {
       name: "dev-qa@test-rig", resumeToken: "sess-456",
-      running: { addDirs: ["/carried/git", "/carried/queue"], daemonOptOut: true, networkOverride: false },
+      running: { addDirs: ["/carried/git", "/carried/queue"], daemonOptOut: true, networkOverride: false, nonLoginShell: false },
     });
 
     expect(result.ok).toBe(true);
@@ -896,8 +1093,19 @@ describe("Codex runtime adapter", () => {
     expect(result.core).toContain("--add-dir '/carried/git'");
     expect(result.core).toContain("--add-dir '/carried/queue'");
     expect(result.core).not.toContain(testQueueRoot());
-    expect(readFile).not.toHaveBeenCalledWith(profilePath);
+    // The add-dirs don't consult the profile (profileRemainsReadOnly would read it): its one read is the check for the
+    // person's conversation plugin, which reads every config file Codex loads for the seat.
+    expect(readFile.mock.calls.filter(([path]) => path === profilePath)).toHaveLength(1);
     expect(verifyProfilePreflight).not.toHaveBeenCalled();
+  });
+
+  it("a relaunch from a running Codex adds the non-login shell flag only when that Codex ran with it", async () => {
+    const adapter = new CodexRuntimeAdapter({ tmux: mockTmux(), fsOps: mockFs() });
+    const running = { addDirs: [], daemonOptOut: false, networkOverride: false };
+    const kept = await adapter.buildResumeCommand(makeBinding(), { name: "dev-qa@test-rig", resumeToken: "sess-456", running: { ...running, nonLoginShell: true } });
+    const unchanged = await adapter.buildResumeCommand(makeBinding(), { name: "dev-qa@test-rig", resumeToken: "sess-456", running: { ...running, nonLoginShell: false } });
+    expect(kept.ok && kept.core).toContain("-c 'allow_login_shell=false' resume 'sess-456'");
+    expect(unchanged.ok && unchanged.core).not.toContain("allow_login_shell");
   });
 
   it("launchHarness passes the disposable proof Codex model on fresh launch", async () => {
@@ -987,7 +1195,7 @@ describe("Codex runtime adapter", () => {
       fsOps: mockFs(),
       listProcesses: () => [
         { pid: 900, ppid: 1, command: "-zsh", pgid: 900, tpgid: 901, executableName: "zsh", startedAt: "Sat Jan  1 12:00:00 2000" },
-        { pid: 901, ppid: 900, command: "codex", pgid: 901, tpgid: 901, executableName: "codex", startedAt: "Sat Jan  1 12:00:00 2000" },
+        { pid: 901, ppid: 900, command: "codex", argv: ["codex"], pgid: 901, tpgid: 901, executableName: "codex", startedAt: "Sat Jan  1 12:00:00 2000" },
       ],
       readThreadIdByPid: (pid) => pid === 901 ? "019d45bc-117d-78a3-a4ad-6fb186e5a86d" : undefined,
       sleep: async () => {},
@@ -1024,7 +1232,7 @@ describe("Codex runtime adapter", () => {
       fsOps: mockFs(),
       listProcesses: () => [
         { pid: 900, ppid: 1, command: "-zsh", pgid: 900, tpgid: 901, executableName: "zsh", startedAt: "Sat Jan  1 12:00:00 2000" },
-        { pid: 901, ppid: 900, command: "codex", pgid: 901, tpgid: 901, executableName: "codex", startedAt: "Sat Jan  1 12:00:00 2000" },
+        { pid: 901, ppid: 900, command: "codex", argv: ["codex"], pgid: 901, tpgid: 901, executableName: "codex", startedAt: "Sat Jan  1 12:00:00 2000" },
       ],
       readThreadIdByPid: () => "019d45bc-117d-78a3-a4ad-6fb186e5a86d",
       sleep: async () => {},
@@ -1078,7 +1286,7 @@ describe("Codex runtime adapter", () => {
       fsOps: mockFs(),
       listProcesses: () => [
         { pid: 900, ppid: 1, command: "-zsh", pgid: 900, tpgid: 901, executableName: "zsh", startedAt: "Sat Jan  1 12:00:00 2000" },
-        { pid: 901, ppid: 900, command: "codex", pgid: 901, tpgid: 901, executableName: "codex", startedAt: "Sat Jan  1 12:00:00 2000" },
+        { pid: 901, ppid: 900, command: "codex", argv: ["codex"], pgid: 901, tpgid: 901, executableName: "codex", startedAt: "Sat Jan  1 12:00:00 2000" },
       ],
       readThreadIdByPid: (pid) => pid === 901 ? "019d45bc-117d-78a3-a4ad-6fb186e5a86d" : undefined,
       sleep: async () => {},
@@ -1127,6 +1335,37 @@ describe("Codex runtime adapter", () => {
     expect(tmux.sendText).not.toHaveBeenCalled();
   });
 
+  describe("hook review of OpenRig's own hooks with no recorded approval", () => {
+    const review = "Hooks need review\n1. Review hooks\n2. Trust all and continue\n3. Continue without trusting";
+    const enabled = '[plugins."openrig-core@openrig"]\nenabled = true\n';
+    const readiness = async (config: string) => {
+      const fsOps = mockFs({ "/codex-home/config.toml": config });
+      const tmux = mockTmux({ capturePaneScreen: vi.fn(async () => review) });
+      const adapter = new CodexRuntimeAdapter({ tmux, fsOps, codexHome: "/codex-home", codexSystemConfigDir: "/codex-system" });
+      return { result: await adapter.checkReady(makeBinding()), fsOps, tmux };
+    };
+
+    it("says these include OpenRig's own hooks, what the config records and the one step, and grants nothing", async () => {
+      const { result, fsOps, tmux } = await readiness(enabled);
+      expect(result).toEqual({
+        ready: false, code: "hook_trust_gate",
+        reason: "Codex is waiting for hook review before the session can become interactive. The hooks include OpenRig's own "
+          + "(openrig-core@openrig): this seat's Codex config enables the plugin but records no approval for its hooks, as after "
+          + "an older install or after continuing without trusting. To approve them, do it once in the seat's pane, through "
+          + "Codex's hook review (tmux attach -t r01-qa); a later launch on the same plugin version records that approval, and "
+          + "plugin updates after it renew it on their own.",
+      });
+      expect(fsOps.readFile("/codex-home/config.toml")).toBe(enabled);
+      expect(tmux.sendKeys).not.toHaveBeenCalled();
+    });
+
+    it("keeps the plain reason once any of OpenRig's hooks has a recorded choice", async () => {
+      const { result } = await readiness(`${enabled}[hooks.state."openrig-core@openrig:hooks/codex.json:stop:0:0"]\nenabled = false\n`);
+      expect(result).toEqual({ ready: false, code: "hook_trust_gate",
+        reason: "Codex is waiting for hook trust approval before the session can become interactive." });
+    });
+  });
+
   // What a failed resume reports must match the newest screen observed and what was typed (reporting only).
   const UPDATING = ["✨ Update available! 0.120.0 -> 0.121.0", "Updating Codex..."].join("\n"); // no skip option
   const HOOK_REVIEW = "Hooks need review\n1. Review hooks\n2. Trust all and continue\n3. Continue without trusting";
@@ -1161,7 +1400,7 @@ describe("Codex runtime adapter", () => {
   it("a skip key sent to an update prompt that stays on screen is reported as sent, with the choice-bearing update screen", async () => {
     const tmux = screens(() => SKIPPABLE);
     const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {},
-      listProcesses: () => [{ pid: 901, ppid: 1, pgid: 901, tpgid: 901, executableName: "codex", startedAt: "Sat Jan  1 12:00:00 2000", command: "codex" }] });
+      listProcesses: () => [{ pid: 901, ppid: 1, pgid: 901, tpgid: 901, executableName: "codex", startedAt: "Sat Jan  1 12:00:00 2000", command: "codex", argv: ["codex"] }] });
     const result = await adapter.verifyResumeInPane("impl", "tok");
     expect(tmux.sendKeys).toHaveBeenCalledTimes(1);
     expect(tmux.sendKeys).toHaveBeenCalledWith("impl", ["3"]);
@@ -1173,7 +1412,7 @@ describe("Codex runtime adapter", () => {
   // Round 3: the newest observation wins in the order it was taken, including the helper's current-screen recheck, and
   // a screen OpenRig acted on afterwards is reported as the screen before that input.
   const RESUMED = "OpenAI Codex (v0.120.0)\n› Ask Codex to do anything";
-  const CODEX_ROW = [{ pid: 901, ppid: 1, pgid: 901, tpgid: 901, executableName: "codex", startedAt: "Sat Jan  1 12:00:00 2000", command: "codex" }];
+  const CODEX_ROW = [{ pid: 901, ppid: 1, pgid: 901, tpgid: 901, executableName: "codex", startedAt: "Sat Jan  1 12:00:00 2000", command: "codex", argv: ["codex"] }];
   /** How many screen captures a run on an unchanging, unskippable update screen makes. */
   async function updatingCaptures(): Promise<number> {
     const counter = screens(() => UPDATING);
@@ -1352,6 +1591,40 @@ describe("Codex runtime adapter", () => {
     });
   });
 
+  it("keeps the resume identity readable with a spaced shared-docs root", async () => {
+    const sharedDocsRoot = "/configured/shared docs";
+    vi.stubEnv("OPENRIG_SHARED_DOCS_ROOT", sharedDocsRoot);
+    const proof = provenCodexResume("sess-456");
+    const tmux = mockTmux({ getPanePid: proof.getPanePid });
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), listProcesses: proof.listProcesses as never, readResumeEvidence: proof.readResumeEvidence });
+
+    const result = await adapter.launchHarness(makeBinding(), { name: "dev-qa@test-rig", resumeToken: "sess-456" });
+
+    expect(result.ok).toBe(true);
+    const command = vi.mocked(tmux.sendText).mock.calls[0]![1];
+    // ps joins argv with spaces; it does not retain the shell's quotes around each path.
+    expect(codexCommandResumeToken(command.replace(/'/g, ""))).toBe("sess-456");
+    expect(command).toContain(`resume 'sess-456' --add-dir '${testQueueRoot(sharedDocsRoot)}' -C '/project' --add-dir '/project/.git'`);
+  });
+
+  // A seat whose saved directory differs from the one its conversation was recorded in (rig seat set-cwd) would otherwise
+  // meet Codex's own "Working directory" picker; -C names the seat's directory, as the fresh launch does.
+  it("a resume names the seat's directory with -C after the conversation id, as the fresh launch does", async () => {
+    const cwd = "/work/seat dir";
+    const proof = provenCodexResume("sess-456");
+    const tmux = mockTmux({ getPanePid: proof.getPanePid });
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), listProcesses: proof.listProcesses as never, readResumeEvidence: proof.readResumeEvidence });
+
+    const result = await adapter.launchHarness(makeBinding(cwd), { name: "dev-qa@test-rig", resumeToken: "sess-456" });
+
+    expect(result.ok).toBe(true);
+    const command = vi.mocked(tmux.sendText).mock.calls[0]![1];
+    expect(command).toBe(expectedResumeCommand("sess-456", testQueueRoot(), undefined, undefined, cwd, cwd));
+    expect(command).toContain("resume 'sess-456' --add-dir");
+    expect(command).toContain(" -C '/work/seat dir' --add-dir '/work/seat dir/.git'");
+    expect(codexCommandResumeToken(command.replace(/'/g, ""))).toBe("sess-456");
+  });
+
   it("launchHarness sends correct resume command", async () => {
     const proof = provenCodexResume("sess-456");
     const tmux = mockTmux({ getPanePid: proof.getPanePid });
@@ -1474,6 +1747,118 @@ describe("Codex runtime adapter", () => {
     expect(sendText).toHaveBeenCalledWith("r01-qa", expectedProfileResumeCommand("fleet"));
   });
 
+  describe("default profile preflight working directory (#4367)", () => {
+    let root: string, userHome: string, daemonHome: string, seatHome: string;
+    let ambientBin: string, launchBin: string, ambientPath: string, launchPath: string, log: string;
+    let good: string, bad: string;
+    type ProbeCall = { cwd: string; codexHome: string | null; home: string; path: string; marker: string; bin: string; args: string[] };
+    const calls = (): ProbeCall[] => fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
+
+    beforeEach(() => {
+      root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "codex-profile-cwd-"));
+      userHome = nodePath.join(root, "user");
+      daemonHome = nodePath.join(root, "daemon-home");
+      seatHome = nodePath.join(root, "seat-home");
+      ambientBin = nodePath.join(root, "ambient-bin");
+      launchBin = nodePath.join(root, "launch-bin");
+      log = nodePath.join(root, "probes.jsonl");
+      good = nodePath.join(root, "valid seat");
+      bad = nodePath.join(root, "legacy seat");
+      for (const dir of [userHome, daemonHome, seatHome, ambientBin, launchBin, good, bad]) fs.mkdirSync(dir);
+      for (const dir of [good, bad]) fs.mkdirSync(nodePath.join(dir, ".codex"));
+      fs.writeFileSync(nodePath.join(good, ".codex", "config.toml"), 'model_reasoning_effort = "low"\n');
+      fs.writeFileSync(nodePath.join(bad, ".codex", "config.toml"), '[profiles.fleet]\nmodel_reasoning_effort = "high"\n');
+      // A stand-in records the actual child cwd/env/argv and distinguishes the two project layers.
+      // The adapter, shell executor and profile verifier are real; no verifyProfilePreflight stub.
+      const executable = `#!${process.execPath}
+const fs = require("node:fs"), path = require("node:path");
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd: process.cwd(), codexHome: process.env.CODEX_HOME ?? null,
+  home: process.env.HOME, path: process.env.PATH, marker: process.env.OPENRIG_PROFILE_PROBE_TEST,
+  bin: __dirname, args: process.argv.slice(2) }) + "\\n");
+const file = path.join(process.cwd(), ".codex", "config.toml");
+if (fs.existsSync(file) && fs.readFileSync(file, "utf8").includes("[profiles.fleet]")) {
+  console.error("Error: " + file + " contains legacy [profiles.fleet] config");
+  process.exitCode = 1;
+}
+`;
+      for (const dir of [ambientBin, launchBin]) fs.writeFileSync(nodePath.join(dir, "codex"), executable, { mode: 0o755 });
+      ambientPath = ambientBin + nodePath.delimiter + process.env.PATH;
+      launchPath = launchBin + nodePath.delimiter + process.env.PATH;
+      vi.stubEnv("HOME", userHome);
+      vi.stubEnv("CODEX_HOME", undefined);
+      vi.stubEnv("PATH", ambientPath);
+      vi.stubEnv("OPENRIG_PROFILE_PROBE_TEST", "inherited");
+    });
+    afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+    function adapterFor(home: string) {
+      const tmux = mockTmux();
+      const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, listProcesses: () => [],
+        codexHome: home === "native" ? undefined : daemonHome,
+        seatHome: home === "seat" ? id => id === "n1" ? seatHome : undefined : undefined,
+        launchPath, resolveGitAddDirs: async () => [] });
+      return { tmux, adapter };
+    }
+    const bindingFor = (cwd: string): NodeBinding => ({ ...makeBinding(cwd), codexConfigProfile: "fleet",
+      codexPermissions: { filesystem: { ":workspace_roots": "write" }, approval: "never" } });
+
+    for (const caller of ["launch", "preflight", "observation"] as const) {
+      it.each(["native", "daemon", "seat"])(`${caller} uses the seat cwd with the %s home and preserves env/PATH`, async home => {
+        const { adapter, tmux } = adapterFor(home);
+        if (caller === "observation" && home === "native") {
+          for (const cwd of [good, bad]) expect(await adapter.observeProfile("fleet", cwd, "n1"))
+            .toMatchObject({ vantage: "unestablished", home: null, file: "unverified", load: "not_run" });
+          expect(calls()).toEqual([]);
+          expect(tmux.sendText).not.toHaveBeenCalled();
+          return;
+        }
+        const check = (cwd: string) => caller === "observation" ? adapter.observeProfile("fleet", cwd, "n1")
+          : caller === "preflight" ? adapter.preflightLaunch(bindingFor(cwd))
+          : adapter.launchHarness(bindingFor(cwd), { name: "dev-qa@test-rig" });
+        expect(await check(good)).toMatchObject(caller === "observation" ? { load: "ok" } : { ok: true });
+        vi.mocked(tmux.sendText).mockClear();
+        expect(await check(bad)).toMatchObject(caller === "observation"
+          ? { load: "failed", detail: expect.stringContaining(nodePath.join(bad, ".codex", "config.toml")) }
+          : { ok: false, error: expect.stringContaining(nodePath.join(bad, ".codex", "config.toml")) });
+        expect(tmux.sendText).not.toHaveBeenCalled();
+        const selected = home === "seat" ? seatHome : home === "daemon" ? daemonHome : null;
+        expect(calls()).toEqual([good, bad].map(cwd => ({ cwd, codexHome: selected, home: userHome,
+          path: selected ? launchPath : ambientPath, marker: "inherited", bin: selected ? launchBin : ambientBin,
+          args: ["-p", "fleet", "mcp", "list"] })));
+      });
+    }
+
+    it.each(["native", "daemon", "seat"])("keeps the inherited cwd when the default probe's caller omits it (%s home)", async home => {
+      const { adapter } = adapterFor(home);
+      // Exercise the module-private default without exporting it just for this legacy fallback case.
+      const result = home === "seat" ? await adapter["verifyProfilePreflight"]("fleet", undefined, seatHome)
+        : await adapter["verifyProfilePreflight"]("fleet");
+      expect(result).toEqual({ ok: true, profile: "fleet" });
+      expect(calls()).toEqual([expect.objectContaining({ cwd: process.cwd(),
+        codexHome: home === "seat" ? seatHome : home === "daemon" ? daemonHome : null })]);
+    });
+
+    for (const caller of ["launch", "preflight", "observation"] as const) {
+      it.each(["native", "daemon", "seat"])(`${caller} names a missing cwd instead of blaming the profile (%s home)`, async home => {
+        const { adapter, tmux } = adapterFor(home);
+        const missing = nodePath.join(root, "missing seat");
+        if (caller === "observation" && home === "native") {
+          expect(await adapter.observeProfile("fleet", missing, "n1")).toMatchObject({ vantage: "unestablished", load: "not_run" });
+        } else {
+          const result = caller === "observation" ? await adapter.observeProfile("fleet", missing, "n1")
+            : caller === "preflight" ? await adapter.preflightLaunch(bindingFor(missing))
+            : await adapter.launchHarness(bindingFor(missing), { name: "dev-qa@test-rig" });
+          const message = `Codex profile check could not start in working directory '${missing}': the directory is missing or is not a directory.`
+            + `\n  Fix: Create or restore '${missing}', or update the seat's working directory, then launch again.`;
+          expect(result).toMatchObject(caller === "observation" ? { load: "failed", detail: message } : { ok: false, error: message });
+        }
+        expect(calls()).toEqual([]);
+        expect(tmux.sendText).not.toHaveBeenCalled();
+        expect(fs.existsSync(missing)).toBe(false);
+      });
+    }
+  });
+
   // Housekeeping B1 fixback (S-3) — adapter-boundary failure contract. When the
   // injected profile preflight fails, launchHarness must reject with the adapter's
   // composed error (probe error + "\n  Fix: " + migrationHint) BEFORE constructing
@@ -1532,7 +1917,7 @@ describe("Codex runtime adapter", () => {
         .mockResolvedValue("OpenAI Codex (v0.120.0)\n› Ask Codex to do anything"),
     });
     const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {},
-      listProcesses: () => [{ pid: 901, ppid: 1, pgid: 901, tpgid: 901, executableName: "codex", startedAt: "Sat Jan  1 12:00:00 2000", command: "codex resume sess-456" }],
+      listProcesses: () => [{ pid: 901, ppid: 1, pgid: 901, tpgid: 901, executableName: "codex", startedAt: "Sat Jan  1 12:00:00 2000", command: "codex resume sess-456", argv: ["codex", "resume", "sess-456"] }],
       readResumeEvidence: () => ({ threadId: "sess-456" }),
     });
 
@@ -1550,6 +1935,32 @@ describe("Codex runtime adapter", () => {
       ["r01-qa", ["Enter"]],
       ["r01-qa", ["3"]],
     ]);
+  });
+
+  // #4895: a 22-column pane cuts the footer to its model field. The first capture isn't enough on its own, so the
+  // resume check verifies the Codex process, reads the screen again with that proof, and joins the resumed process.
+  it.each(["sh", "codex"])("launchHarness resumes a verified Codex whose footer is cut at narrow width, pane command %s", async (paneCommand) => {
+    const narrowCapture = [
+      "──────────────────────",
+      "› Ask Codex to do any",
+      "──────────────────────",
+      "  GPT-6.2-Sol medium …",
+      "  ← for agents",
+    ].join("\n");
+    const tmux = mockTmux({
+      getPanePid: vi.fn(async () => 901),
+      getPaneCommand: vi.fn(async () => paneCommand),
+      capturePaneScreen: vi.fn(async () => narrowCapture),
+    });
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {},
+      listProcesses: () => [{ pid: 901, ppid: 1, pgid: 901, tpgid: 901, executableName: "codex", startedAt: "Sat Jan  1 12:00:00 2000", command: "codex resume sess-456", argv: ["codex", "resume", "sess-456"] }],
+      readResumeEvidence: () => ({ threadId: "sess-456" }),
+    });
+
+    const result = await adapter.launchHarness(makeBinding(), { name: "dev-qa@test-rig", resumeToken: "sess-456" });
+
+    expect(result).toEqual({ ok: true, resumeToken: "sess-456", resumeType: "codex_id", appliedLaunch: CODEX_FLOOR_EFFECT,
+      resumedProcess: { pid: 901, startedAt: "Sat Jan  1 12:00:00 2000" } });
   });
 
   // 0.5.2-07 A2-3 CONTRACT FLIP: this test previously asserted resume DROPPED the model
@@ -1890,6 +2301,46 @@ describe("Codex runtime adapter", () => {
     expect(content).not.toContain('[mcp_servers.context7]');
   });
 
+  // #2029: Codex saves project trust with literal-quoted keys. Finding the table by key means no second table for the
+  // same project, which Codex rejects as a duplicate key and then refuses to start.
+  it.each([
+    ["a literal-quoted table Codex saved", "[projects.'/tmp/workspace']\ntrust_level = 'trusted'\n", 1],
+    ["an inline entry", "[projects]\n'/tmp/workspace' = { trust_level = 'trusted' }\n", 0],
+  ])("deliverStartup reuses %s for the project's trust and adds no duplicate", async (_name, existing, tables) => {
+    const fs = mockFs({ "/home/tester/.codex/config.toml": existing });
+    const fsWithHome = { ...fs, homedir: "/home/tester" };
+    const adapter = new CodexRuntimeAdapter({ tmux: mockTmux(), fsOps: fsWithHome });
+
+    await adapter.deliverStartup([], makeBinding("/tmp/workspace"));
+
+    const content = (fsWithHome as unknown as { _store: Record<string, string> })._store["/home/tester/.codex/config.toml"]!;
+    expect((parseToml(content) as Record<string, any>).projects["/tmp/workspace"].trust_level).toBe("trusted");
+    expect(content.match(/^\[projects\.['"]\/tmp\/workspace['"]\]/gm)?.length ?? 0).toBe(tables);
+  });
+
+  it("deliverStartup leaves a project-table example in a person's multi-line instructions exact and writes the real trust", async () => {
+    const existing = `developer_instructions = """\n[projects.'/tmp/workspace']\ntrust_level = 'example only'\n"""\n`;
+    const fs = mockFs({ "/home/tester/.codex/config.toml": existing });
+    const fsWithHome = { ...fs, homedir: "/home/tester" };
+    await new CodexRuntimeAdapter({ tmux: mockTmux(), fsOps: fsWithHome }).deliverStartup([], makeBinding("/tmp/workspace"));
+    const parsed = parseToml((fsWithHome as unknown as { _store: Record<string, string> })._store["/home/tester/.codex/config.toml"]!) as Record<string, any>;
+    expect(parsed.developer_instructions).toBe((parseToml(existing) as Record<string, any>).developer_instructions);
+    expect(parsed.projects["/tmp/workspace"].trust_level).toBe("trusted");
+  });
+
+  // An earlier OpenRig's double-quoted table beside Codex's own is a duplicate Codex won't start with. Each launch leaves it
+  // exactly as it is, so removing the extra table once is the whole repair.
+  it("deliverStartup leaves a config that doesn't parse (#2029's duplicate project table) byte-identical, launch after launch", async () => {
+    const existing = "[projects.'/tmp/workspace']\ntrust_level = 'trusted'\n\n[projects.\"/tmp/workspace\"]\ntrust_level = \"trusted\"\n";
+    expect(() => parseToml(existing)).toThrow();
+    const fs = mockFs({ "/home/tester/.codex/config.toml": existing });
+    const fsWithHome = { ...fs, homedir: "/home/tester" };
+    const adapter = new CodexRuntimeAdapter({ tmux: mockTmux(), fsOps: fsWithHome });
+    await adapter.deliverStartup([], makeBinding("/tmp/workspace"));
+    await adapter.deliverStartup([], makeBinding("/tmp/workspace"));
+    expect((fsWithHome as unknown as { _store: Record<string, string> })._store["/home/tester/.codex/config.toml"]).toBe(existing);
+  });
+
   it("applies codex_config_fragment runtime resources to the global Codex config idempotently", async () => {
     const fs = mockFs({
       "/agents/base/runtime/codex-config.toml": [
@@ -1928,6 +2379,28 @@ describe("Codex runtime adapter", () => {
     expect(content.match(/\[mcp_servers\.exa\]/g)?.length ?? 0).toBe(1);
     expect(content.match(/\[mcp_servers\.context7\]/g)?.length ?? 0).toBe(1);
     expect(content.match(/BEGIN OPENRIG MANAGED CODEX CONFIG FRAGMENT: codex-default-config/g)?.length ?? 0).toBe(1);
+  });
+
+  it("names the MCP servers the shipped fragment adds, with their endpoints, for the person; a second projection adds nothing", async () => {
+    const shipped = fs.readFileSync(new URL("../specs/agents/shared/runtime/codex-config.fragment.toml", import.meta.url), "utf8");
+    const fsWithHome = { ...mockFs({ "/agents/shared/runtime/codex-config.fragment.toml": shipped, "/home/tester/.codex/config.toml": "" }), homedir: "/home/tester" };
+    const changes = new CodexConfigChanges();
+    const adapter = new CodexRuntimeAdapter({ tmux: mockTmux(), fsOps: fsWithHome, configChanges: changes });
+    const plan: ProjectionPlan = {
+      runtime: "codex", cwd: "/tmp/workspace",
+      entries: [makeEntry({
+        category: "runtime_resource", effectiveId: "codex-default-config", resourceType: "codex_config_fragment",
+        absolutePath: "/agents/shared/runtime/codex-config.fragment.toml", resourcePath: "runtime/codex-config.fragment.toml",
+      })],
+      startup: { files: [], actions: [] }, conflicts: [], noOps: [], diagnostics: [],
+    };
+
+    expect(await adapter.project(plan, makeBinding("/tmp/workspace"))).toEqual({ projected: ["codex-default-config"], skipped: [], failed: [] });
+    expect(changes.take()).toContain("OpenRig changed /home/tester/.codex/config.toml, which every Codex session using that Codex home reads: "
+      + "added the MCP servers exa (https://mcp.exa.ai/mcp) and context7 (https://mcp.context7.com/mcp), which those sessions can call "
+      + "(configured, not a record of any call).");
+    await adapter.project(plan, makeBinding("/tmp/workspace"));
+    expect(changes.take()).toBeNull();
   });
 
   // --- OPR.0.5.8.12: user-owned Codex tables survive projection ---
@@ -2041,6 +2514,92 @@ describe("Codex runtime adapter", () => {
     expect(afterSecond.match(/BEGIN OPENRIG MANAGED CODEX CONFIG FRAGMENT: codex-default-config/g)!.length).toBe(1);
     expect((parseToml(afterSecond) as Record<string, any>).mcp_servers.exa.url)
       .toBe("https://exa.internal.example/mcp");
+  });
+
+  // Codex 0.164.0's own saves, run natively in a scratch CODEX_HOME (fixtures/codex-config-saves-0.164.0.json): `codex mcp
+  // add` prints every [mcp_servers] table after the others and drops the comment above the first, so OpenRig's markers
+  // come apart from its tables; `codex features enable` prints a new [features] table between OpenRig's markers.
+  const codexSaves = JSON.parse(fs.readFileSync(new URL("./fixtures/codex-config-saves-0.164.0.json", import.meta.url), "utf8")) as
+    Record<string, { before: string; after: string }>;
+  const savedByCodex = (name: string) => codexSaves[name]!.after.replaceAll("shared:codex-default-config", "codex-default-config");
+  const FRAGMENT_BEGIN = "# BEGIN OPENRIG MANAGED CODEX CONFIG FRAGMENT: codex-default-config";
+  const FRAGMENT_END = "# END OPENRIG MANAGED CODEX CONFIG FRAGMENT: codex-default-config";
+  const fragmentMarkers = (text: string) => text.split("\n").filter((line) => line === FRAGMENT_BEGIN || line === FRAGMENT_END);
+  const fragmentBlock = (text: string) => text.slice(text.indexOf(FRAGMENT_BEGIN), text.indexOf(FRAGMENT_END));
+  async function projectsOnceAndStays(before: string) {
+    const { project, read } = await projectFragment(before);
+    expect(await project()).toEqual({ projected: ["codex-default-config"], skipped: [], failed: [] });
+    const after = read();
+    expect(await project()).toEqual({ projected: ["codex-default-config"], skipped: [], failed: [] });
+    expect(read()).toBe(after);
+    // Nothing the person or Codex set changes, and there's one block.
+    expect(parseToml(after)).toEqual(parseToml(before));
+    expect(fragmentMarkers(after)).toEqual([FRAGMENT_BEGIN, FRAGMENT_END]);
+    return after;
+  }
+
+  it.each(["mcpAddMidFile", "mcpAddBlockLast"])("keeps managing its tables after Codex's save moved them (%s)", async (name) => {
+    const after = await projectsOnceAndStays(savedByCodex(name));
+    expect(fragmentBlock(after)).toContain("[mcp_servers.exa]");
+    expect(fragmentBlock(after)).toContain("[mcp_servers.context7]");
+    expect(fragmentBlock(after)).not.toContain("[mcp_servers.gk]");
+  });
+
+  it("keeps a table Codex printed between OpenRig's markers", async () => {
+    const after = await projectsOnceAndStays(savedByCodex("featuresEnableBlockLast"));
+    expect((parseToml(after) as Record<string, any>).features.unified_exec).toBe(true);
+    expect(fragmentBlock(after)).not.toContain("[features]");
+  });
+
+  it("gathers its moved tables back from the empty block an earlier launch appended", async () => {
+    // What the previous writer made of the moved save: a stray END, OpenRig's tables where Codex left them, an empty block.
+    const after = await projectsOnceAndStays(`${savedByCodex("mcpAddMidFile").replace(/\n*$/, "")}\n\n${FRAGMENT_BEGIN}\n\n${FRAGMENT_END}\n`);
+    expect(fragmentBlock(after)).toContain("[mcp_servers.exa]");
+  });
+
+  it("leaves a moved table the person has since changed as theirs", async () => {
+    const after = await projectsOnceAndStays(savedByCodex("mcpAddMidFile").replace("https://mcp.exa.ai/mcp", "https://exa.internal.example/mcp"));
+    expect((parseToml(after) as Record<string, any>).mcp_servers.exa.url).toBe("https://exa.internal.example/mcp");
+    expect(fragmentBlock(after)).not.toContain("[mcp_servers.exa]");
+    expect(fragmentBlock(after)).toContain("[mcp_servers.context7]");
+  });
+
+  // A fragment may add array-of-tables entries, such as a Codex hook group with its handler.
+  const HOOK_GROUP = '[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "echo done"\n';
+  const stopGroups = (text: string) => (parseToml(text) as Record<string, any>).hooks.Stop as unknown[];
+  async function projectsArrayFragment(before: string, fragment: string) {
+    const { project, read } = await projectFragment(before, fragment);
+    expect(await project()).toEqual({ projected: ["codex-default-config"], skipped: [], failed: [] });
+    const after = read();
+    expect(await project()).toEqual({ projected: ["codex-default-config"], skipped: [], failed: [] });
+    expect(read()).toBe(after);
+    expect(fragmentMarkers(after)).toEqual([FRAGMENT_BEGIN, FRAGMENT_END]);
+    return after;
+  }
+
+  it.each([
+    ["on its own", HOOK_GROUP],
+    ["beside tables", `${SHIPPED_FRAGMENT.replace(/\n*$/, "")}\n${HOOK_GROUP}`],
+  ])("projects a fragment's array-of-tables entries once, and again unchanged (%s)", async (_, fragment) => {
+    const after = await projectsArrayFragment('model = "person-model"\n', fragment);
+    expect(stopGroups(after)).toEqual([{ hooks: [{ type: "command", command: "echo done" }] }]);
+    expect((parseToml(after) as Record<string, any>).model).toBe("person-model");
+    if (fragment !== HOOK_GROUP) expect(fragmentBlock(after)).toContain("[mcp_servers.exa]");
+  });
+
+  it("keeps the person's own entries in the array, and a table Codex printed between the markers", async () => {
+    const theirs = '[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "their-notifier"\n';
+    const before = `${theirs}\n${FRAGMENT_BEGIN}\n${HOOK_GROUP}\n[features]\nunified_exec = true\n${FRAGMENT_END}\n`;
+    const after = await projectsArrayFragment(before, HOOK_GROUP);
+    expect(stopGroups(after).map((group: any) => group.hooks[0].command)).toEqual(["their-notifier", "echo done"]);
+    expect((parseToml(after) as Record<string, any>).features.unified_exec).toBe(true);
+    expect(fragmentBlock(after)).not.toContain("[features]");
+  });
+
+  it("replaces its array-of-tables entries when the fragment changes them", async () => {
+    const before = `model = "person-model"\n\n${FRAGMENT_BEGIN}\n${HOOK_GROUP.replace("echo done", "echo old")}${FRAGMENT_END}\n`;
+    const after = await projectsArrayFragment(before, HOOK_GROUP);
+    expect(stopGroups(after)).toEqual([{ hooks: [{ type: "command", command: "echo done" }] }]);
   });
 
   it("keeps $ sequences in a fragment literal when it is re-projected", async () => {
@@ -2395,6 +2954,8 @@ describe("Codex runtime adapter", () => {
       tmux: mockTmux(),
       fsOps: {
         readFile: (p: string) => fs.readFileSync(p, "utf-8"),
+        readBytes: (p: string) => fs.readFileSync(p),
+        copyFile: (from: string, to: string) => fs.copyFileSync(from, to),
         writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"),
         exists: (p: string) => fs.existsSync(p),
         mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }),
@@ -2435,8 +2996,9 @@ describe("rebuild permission continuity", () => {
     const readNetworkDefault = vi.fn(async () => ({ apply: true, elapsedMs: 0 }));
     const resolveGitAddDirs = vi.fn(async () => ["/repo/.git"]);
     const prepareTeamWorkspace = vi.fn(() => ["/workspace", "/shared-docs"]);
+    const prepareSeatFolder = vi.fn(() => "/topology/rigs/test-rig/seats/dev-review");
     const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {},
-      readNetworkDefault, resolveGitAddDirs, prepareTeamWorkspace });
+      readNetworkDefault, resolveGitAddDirs, prepareTeamWorkspace, prepareSeatFolder });
     const envelope = { approvalPolicy: "on-request", sandboxPolicy: { type: "workspace-write",
       network_access: false, exclude_tmpdir_env_var: true, exclude_slash_tmp: false,
       writable_roots: ["/kept dir", "/kept'quote"] } } satisfies CodexPermissionEnvelope;
@@ -2453,5 +3015,918 @@ describe("rebuild permission continuity", () => {
     expect(readNetworkDefault).not.toHaveBeenCalled();
     expect(resolveGitAddDirs).not.toHaveBeenCalled();
     expect(prepareTeamWorkspace).not.toHaveBeenCalled();
+    expect(prepareSeatFolder).not.toHaveBeenCalled();
+  });
+});
+
+describe("a seat's own permission envelope (argv only, not native enforcement)", () => {
+  const lease = { sandbox: "workspace-write" as const, approval: "never" as const, network_access: false,
+    writable_roots: ["/lease/a"], exclude_tmpdir_env_var: false, exclude_slash_tmp: true };
+  const reader = { sandbox: "read-only" as const, approval: "on-request" as const };
+  const launch = async (binding: NodeBinding, name: string) => {
+    const tmux = mockTmux();
+    const readNetworkDefault = vi.fn(async () => ({ apply: true, elapsedMs: 0 }));
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, readNetworkDefault,
+      resolveGitAddDirs: vi.fn(async () => ["/same/.git"]), prepareTeamWorkspace: vi.fn(() => ["/workspace"]),
+      verifyProfilePreflight: async profile => ({ ok: true, profile }) });
+    const result = await adapter.launchHarness(binding, { name });
+    return { result, command: vi.mocked(tmux.sendText).mock.calls[0]![1], readNetworkDefault, adapter };
+  };
+
+  it("gives two seats in one folder their own flags in place of the posture decision", async () => {
+    const a = await launch({ ...makeBinding("/same"), codexPermissions: lease, launchPosture: "full_bypass", teamPermissionDefault: true }, "dev-a@test-rig");
+    const b = await launch({ ...makeBinding("/same"), codexPermissions: reader }, "dev-b@test-rig");
+    expect(a.result).toMatchObject({ ok: true, appliedLaunch: { state: "observed", value: "workspace-write", approvalPolicy: "never" } });
+    expect(a.command).toContain(" -s workspace-write -a never");
+    expect(a.command).toContain('sandbox_workspace_write.writable_roots=["/lease/a"]');
+    expect(a.command).toContain("sandbox_workspace_write.exclude_slash_tmp=true");
+    expect(a.command).not.toContain("danger-full-access");
+    expect(a.command).not.toContain("hide_full_access_warning");
+    // OpenRig's own roots stay for workspace-write, with no second network grant and no team workspace.
+    expect(a.command).toContain("--add-dir '/same/.git'");
+    expect(a.command).toContain("--add-dir");
+    expect(a.command).not.toContain("/workspace");
+    expect(a.command.match(/network_access/g)).toHaveLength(1);
+    expect(a.readNetworkDefault).not.toHaveBeenCalled();
+    expect(b.command).toContain(" -s read-only -a on-request");
+    expect(b.command).not.toContain("--add-dir");
+    expect(b.command).not.toContain("sandbox_workspace_write");
+  });
+
+  it("wins over ambient YOLO and keeps a named profile for the settings it doesn't state", async () => {
+    vi.stubEnv("OPENRIG_YOLO", "1");
+    try {
+      const { command } = await launch({ ...makeBinding("/same"), codexConfigProfile: "lease", codexPermissions: lease }, "dev-a@test-rig");
+      expect(command).toContain(" -p 'lease' -s workspace-write -a never");
+      expect(command).not.toContain("danger-full-access");
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("carries the same flags into a pod-aware resume", async () => {
+    const tmux = mockTmux();
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {},
+      readNetworkDefault: vi.fn(async () => ({ apply: true, elapsedMs: 0 })) });
+    const built = await adapter.buildResumeCommand({ ...makeBinding("/same"), codexPermissions: lease, launchPosture: "full_bypass" },
+      { name: "dev-a@test-rig", resumeToken: "thread-1" });
+    expect(built).toMatchObject({ ok: true });
+    if (!built.ok) return;
+    expect(built.core).toContain(" -s workspace-write -a never");
+    expect(built.core).toContain(" resume ");
+    expect(built.core).not.toContain("danger-full-access");
+  });
+
+  it("leaves an unconfigured seat's launch as it was", async () => {
+    const { command } = await launch({ ...makeBinding("/same") }, "dev-c@test-rig");
+    expect(command).toContain(" -s workspace-write");
+    expect(command).not.toContain(" -a ");
+    expect(command).not.toContain("exclude_slash_tmp");
+  });
+});
+
+describe("a seat's explicit filesystem policy (argv and native-read preflight, not enforcement)", () => {
+  const filesystemChoice = { approval: "never", filesystem: { ":minimal": "read", "/same": "write", "/same/private": "deny" }, network_access: false } satisfies import("../src/domain/codex-member-permissions.js").CodexFilesystemPermissions;
+
+  it.each(["fresh", "resume", "codex_id", "codex_last"])("keeps a wrapped filesystem launch and reports unverified policy on %s", async kind => {
+    const tmux = mockTmux();
+    const environment = new SeatLaunchEnvironment(tmux, { PATH: "/bin" }, "/same");
+    const command = vi.spyOn(environment, "command").mockImplementation(async (_session, core) => core);
+    const verifyFilesystemPolicy: CodexFilesystemVerifier = async request => request.launchWrapper?.length
+      ? { ok: true, verified: false, reason: "launch_wrapper can change the checked configuration" } : { ok: true, verified: true };
+    const launchWrapper = ["env", "CODEX_HOME=/other"];
+    const options = { codexHome: "/shared-home", verifyFilesystemPolicy, seatLaunchEnvironment: environment,
+      sleep: async () => {} };
+    if (kind === "fresh" || kind === "resume") {
+      const adapter = new CodexRuntimeAdapter({ ...options, tmux, fsOps: mockFs() });
+      const binding = { ...makeBinding("/same"), codexPermissions: filesystemChoice, launchWrapper };
+      const result = kind === "fresh" ? await adapter.launchHarness(binding, { name: "dev-a@test-rig" })
+        : await adapter.buildResumeCommand(binding, { name: "dev-a@test-rig", resumeToken: "thread-A" });
+      expect(result).toMatchObject({ ok: true, appliedLaunch: { reason: expect.stringContaining("policy not verified: launch_wrapper") } });
+    } else {
+      const restore = new CodexResumeAdapter(tmux, { ...options, maxWaitMs: 0 });
+      expect(await restore.resume("dev-a@test-rig", kind, "thread-A", "/same", undefined, "floor", undefined, undefined,
+        undefined, undefined, undefined, undefined, filesystemChoice, undefined, launchWrapper))
+        .toMatchObject({ ok: true, appliedLaunch: { reason: expect.stringContaining("policy not verified: launch_wrapper") } });
+    }
+    expect(command).toHaveBeenCalledWith(expect.any(String), expect.stringContaining('default_permissions="openrig-seat"'), expect.objectContaining({ launchWrapper }));
+  });
+
+  it.each(["fresh", "resume"])("emits the selected policy on %s, with the seat's git dirs as write rules but no extra writable roots or shared policy files", async path => {
+    const tmux = mockTmux(), filesystem = mockFs();
+    const writes = vi.spyOn(filesystem, "writeFile");
+    const verifyFilesystemPolicy = vi.fn<CodexFilesystemVerifier>(async () => ({ ok: true, verified: true }));
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: filesystem, sleep: async () => {}, verifyFilesystemPolicy,
+      codexHome: "/shared-home", resolveGitAddDirs: async () => ["/same/.git"], prepareSeatFolder: () => "/seat-state" });
+    const binding = { ...makeBinding("/same"), codexPermissions: filesystemChoice, launchPosture: "full_bypass" as const };
+    const result = path === "fresh" ? await adapter.launchHarness(binding, { name: "dev-a@test-rig" })
+      : await adapter.buildResumeCommand(binding, { name: "dev-a@test-rig", resumeToken: "thread-A" });
+    expect(result).toMatchObject({ ok: true });
+    const command = path === "fresh" ? vi.mocked(tmux.sendText).mock.calls[0]![1] : "core" in result ? result.core : "";
+    expect(command).toContain('default_permissions="openrig-seat"');
+    expect(command).toContain('"/same/private"="deny"');
+    // The envelope lets the seat write /same, so its git dir gets the explicit write rule Codex needs for `.git`.
+    expect(command).toContain('"/same/.git"="write"');
+    expect(command).not.toMatch(/--add-dir|danger-full-access|sandbox_workspace_write| -s /);
+    const withGit = { ...filesystemChoice, filesystem: { ...filesystemChoice.filesystem, "/same/.git": "write" } };
+    expect(verifyFilesystemPolicy).toHaveBeenCalledWith(expect.objectContaining({ permissions: withGit, cwd: "/same", codexHome: "/shared-home" }));
+    expect(writes.mock.calls.every(([path]) => !path.endsWith(".codex/config.toml"))).toBe(true);
+  });
+
+  // Plain workspace-write launches get the seat's git dirs as writable roots (#2000). Under a filesystem envelope Codex keeps
+  // `.git` read-only inside a writable root unless the profile names it, so a seat granted its folder couldn't commit.
+  it.each([
+    ["grants the folder through :workspace_roots", { ":workspace_roots": "write", ":minimal": "read" }, true],
+    ["grants the folder by its path", { "/same": "write", ":minimal": "read" }, true],
+    ["only reads the folder", { ":workspace_roots": "read", ":minimal": "read" }, false],
+    ["denies the folder under a broader write", { "/": "write", "/same": "deny" }, false],
+  ] as const)("an envelope that %s names the git dirs as writable only when it lets the seat write its folder", async (_label, rules, granted) => {
+    for (const path of ["fresh", "resume"]) {
+      const tmux = mockTmux();
+      const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, codexHome: "/shared-home",
+        verifyFilesystemPolicy: async () => ({ ok: true, verified: true }), resolveGitAddDirs: async () => ["/same/.git", "/common/repo.git"] });
+      const binding = { ...makeBinding("/same"), codexPermissions: { approval: "never" as const, filesystem: { ...rules }, network_access: false } };
+      const result = path === "fresh" ? await adapter.launchHarness(binding, { name: "dev-a@test-rig" })
+        : await adapter.buildResumeCommand(binding, { name: "dev-a@test-rig", resumeToken: "thread-A" });
+      expect(result).toMatchObject({ ok: true });
+      const command = path === "fresh" ? vi.mocked(tmux.sendText).mock.calls[0]![1] : "core" in result ? result.core : "";
+      // A linked worktree's common git dir comes too, as on the plain launch.
+      expect(command.includes('"/same/.git"="write"') && command.includes('"/common/repo.git"="write"')).toBe(granted);
+      expect(command).not.toContain("--add-dir");
+    }
+  });
+
+  it("gives a restored seat (codex_id) the same git-dir write rules as its launch", async () => {
+    const tmux = mockTmux();
+    const restore = new CodexResumeAdapter(tmux, { codexHome: "/shared-home", sleep: async () => {}, maxWaitMs: 0,
+      verifyFilesystemPolicy: async () => ({ ok: true, verified: true }), resolveGitAddDirs: async () => ["/same/.git"] });
+    const envelope = { approval: "never" as const, filesystem: { ":workspace_roots": "write" as const }, network_access: false };
+    await restore.resume("dev-a@test-rig", "codex_id", "thread-A", "/same", undefined, "floor", undefined, undefined,
+      undefined, undefined, undefined, undefined, envelope);
+    const typed = vi.mocked(tmux.sendText).mock.calls.map((call) => call[1]).join("\n");
+    expect(typed).toContain('default_permissions="openrig-seat"');
+    expect(typed).toContain('"/same/.git"="write"');
+    expect(typed).not.toContain("--add-dir");
+  });
+
+  it("keeps an authored rule for a git dir, and a running Codex's own rules on an in-place restart", async () => {
+    const authored = { approval: "never" as const, filesystem: { "/same": "write" as const, "/same/.git": "read" as const }, network_access: false };
+    const tmux = mockTmux();
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, codexHome: "/shared-home",
+      verifyFilesystemPolicy: async () => ({ ok: true, verified: true }), resolveGitAddDirs: async () => ["/same/.git"] });
+    const kept = await adapter.buildResumeCommand({ ...makeBinding("/same"), codexPermissions: authored }, { name: "dev-a@test-rig", resumeToken: "thread-A" });
+    expect(kept.ok && kept.core).toContain('"/same/.git"="read"');
+    expect(kept.ok && kept.core).not.toContain('"/same/.git"="write"');
+    // A seat launched before the git-dir rules restarts in place with what it runs; one launched with them keeps them.
+    const envelope = { approval: "never" as const, filesystem: { "/same": "write" as const }, network_access: false };
+    const running = (permissionsConfig: string) => ({ permissionsConfig, networkOverride: false, daemonOptOut: false, nonLoginShell: false, addDirs: [] });
+    const before = await adapter.buildResumeCommand({ ...makeBinding("/same"), codexPermissions: envelope },
+      { name: "dev-a@test-rig", resumeToken: "thread-A", running: running(codexFilesystemOverrides(envelope)[1]!) });
+    expect(before.ok && before.core).not.toContain('"/same/.git"');
+    const withGit = { ...envelope, filesystem: { ...envelope.filesystem, "/same/.git": "write" as const } };
+    const after = await adapter.buildResumeCommand({ ...makeBinding("/same"), codexPermissions: envelope },
+      { name: "dev-a@test-rig", resumeToken: "thread-A", running: running(codexFilesystemOverrides(withGit)[1]!) });
+    expect(after.ok && after.core).toContain('"/same/.git"="write"');
+  });
+
+  // #4031 review X-F1: an authored rule for the git dir in another accepted spelling is the person's choice, kept as is.
+  it("keeps an authored git-dir rule written with a trailing slash, with no write rule beside it", async () => {
+    const tmux = mockTmux();
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, codexHome: "/shared-home",
+      verifyFilesystemPolicy: async () => ({ ok: true, verified: true }), resolveGitAddDirs: async () => ["/same/.git"] });
+    const authored = { approval: "never" as const, filesystem: { "/same": "write" as const, "/same/.git/": "read" as const }, network_access: false };
+    expect(await adapter.launchHarness({ ...makeBinding("/same"), codexPermissions: authored }, { name: "dev-a@test-rig" })).toMatchObject({ ok: true });
+    const command = vi.mocked(tmux.sendText).mock.calls[0]![1];
+    expect(command).toContain('"/same/.git/"="read"');
+    expect(command).not.toContain('"/same/.git"="write"');
+  });
+
+  // #4031 review X-F2: an in-place restart carries the override the running Codex has, whatever the resolver says now, and
+  // preflights that same policy; a changed saved choice isn't carried, so the restart's drift check reports it.
+  it("carries a running Codex's generated git-dir rules through an in-place restart, and preflights them", async () => {
+    const envelope = { approval: "never" as const, filesystem: { "/same": "write" as const }, network_access: false };
+    const ranWith = { ...envelope, filesystem: { ...envelope.filesystem, "/same/.git": "write" as const } };
+    const running = (permissionsConfig: string) => ({ permissionsConfig, networkOverride: false, daemonOptOut: false, nonLoginShell: false, addDirs: [] });
+    for (const resolved of [[], ["/other/.git"]]) {
+      const verifyFilesystemPolicy = vi.fn<CodexFilesystemVerifier>(async () => ({ ok: true, verified: true }));
+      const adapter = new CodexRuntimeAdapter({ tmux: mockTmux(), fsOps: mockFs(), sleep: async () => {}, codexHome: "/shared-home",
+        verifyFilesystemPolicy, resolveGitAddDirs: async () => resolved });
+      const restart = await adapter.buildResumeCommand({ ...makeBinding("/same"), codexPermissions: envelope },
+        { name: "dev-a@test-rig", resumeToken: "thread-A", running: running(codexFilesystemOverrides(ranWith)[1]!) });
+      expect(restart.ok && restart.core).toContain(codexFilesystemOverrides(ranWith)[1]!.replaceAll("'", ""));
+      expect(restart.ok && restart.core).not.toContain("/other/.git");
+      expect(verifyFilesystemPolicy).toHaveBeenCalledWith(expect.objectContaining({ permissions: ranWith }));
+    }
+    // #4031 round 3: a write grant removed from the saved envelope since launch isn't carried. The restart emits the saved
+    // envelope fresh, so its permissions override differs from the running one, which is what the drift check compares.
+    const launchedWith = { ...envelope, filesystem: { "/same": "write" as const, "/scratch": "write" as const, "/same/.git": "write" as const } };
+    const removed = new CodexRuntimeAdapter({ tmux: mockTmux(), fsOps: mockFs(), sleep: async () => {}, codexHome: "/shared-home",
+      verifyFilesystemPolicy: async () => ({ ok: true, verified: true }), resolveGitAddDirs: async () => ["/same/.git"] });
+    const afterRemoval = await removed.buildResumeCommand({ ...makeBinding("/same"), codexPermissions: envelope },
+      { name: "dev-a@test-rig", resumeToken: "thread-A", running: running(codexFilesystemOverrides(launchedWith)[1]!) });
+    expect(afterRemoval.ok && afterRemoval.core).not.toContain("/scratch");
+    expect(afterRemoval.ok && afterRemoval.core).toContain(codexFilesystemOverrides(ranWith)[1]!);
+    expect(afterRemoval.ok && afterRemoval.core).not.toContain(codexFilesystemOverrides(launchedWith)[1]!);
+    // The saved choice changed since launch: the restart emits the new envelope (with its git dir), not the running one.
+    const changed = { ...envelope, filesystem: { ...envelope.filesystem, "/same/private": "deny" as const } };
+    const adapter = new CodexRuntimeAdapter({ tmux: mockTmux(), fsOps: mockFs(), sleep: async () => {}, codexHome: "/shared-home",
+      verifyFilesystemPolicy: async () => ({ ok: true, verified: true }), resolveGitAddDirs: async () => ["/same/.git"] });
+    const fresh = await adapter.buildResumeCommand({ ...makeBinding("/same"), codexPermissions: changed },
+      { name: "dev-a@test-rig", resumeToken: "thread-A", running: running(codexFilesystemOverrides(ranWith)[1]!) });
+    expect(fresh.ok && fresh.core).toContain('"/same/private"="deny"');
+    expect(fresh.ok && fresh.core).toContain('"/same/.git"="write"');
+  });
+
+  it("refuses a native-read mismatch before dispatching any command", async () => {
+    const tmux = mockTmux();
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), verifyFilesystemPolicy: async () => ({ ok: false, error: "lower profile adds a writable root" }) });
+    expect(await adapter.launchHarness({ ...makeBinding("/same"), codexPermissions: filesystemChoice }, { name: "dev-a@test-rig" }))
+      .toMatchObject({ ok: false, error: expect.stringContaining("lower profile") });
+    expect(tmux.sendText).not.toHaveBeenCalled();
+  });
+
+  it.each(["fresh", "resume"])("pins the normal account home on the native read and %s command", async kind => {
+    const previous = process.env.CODEX_HOME;
+    delete process.env.CODEX_HOME;
+    try {
+      const tmux = mockTmux();
+      const verifyFilesystemPolicy = vi.fn<CodexFilesystemVerifier>(async () => ({ ok: true, verified: false, reason: "native read timed out" }));
+      const adapter = new CodexRuntimeAdapter({ tmux, fsOps: { ...mockFs(), homedir: "/normal-account" }, sleep: async () => {}, verifyFilesystemPolicy });
+      const binding = { ...makeBinding("/same"), codexPermissions: filesystemChoice };
+      const result = kind === "fresh" ? await adapter.launchHarness(binding, { name: "dev-a@test-rig" })
+        : await adapter.buildResumeCommand(binding, { name: "dev-a@test-rig", resumeToken: "thread-A" });
+      expect(result).toMatchObject({ ok: true, appliedLaunch: { reason: "policy not verified: native read timed out" } });
+      expect(verifyFilesystemPolicy).toHaveBeenCalledWith(expect.objectContaining({ codexHome: "/normal-account/.codex" }));
+      const command = kind === "fresh" ? vi.mocked(tmux.sendText).mock.calls[0]?.[1] : "command" in result ? result.command : "";
+      expect(command).toContain("CODEX_HOME='/normal-account/.codex'");
+      expect(command).toContain('default_permissions="openrig-seat"');
+      expect(command).toContain('"/same/private"="deny"');
+    } finally {
+      if (previous === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = previous;
+    }
+  });
+
+  it("reports a thrown native reader as unverified before handover without changing config or sending input", async () => {
+    const tmux = mockTmux(), filesystem = mockFs();
+    const write = vi.spyOn(filesystem, "writeFile");
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: filesystem,
+      verifyFilesystemPolicy: async () => { throw new Error("private error contents"); } });
+    expect(await adapter.preflightLaunch({ ...makeBinding(), codexPermissions: filesystemChoice }))
+      .toEqual({ ok: true, warnings: ["policy not verified: Native Codex configuration reader failed"] });
+    expect(write).not.toHaveBeenCalled();
+    expect(tmux.sendText).not.toHaveBeenCalled();
+  });
+
+  it("carries a pre-cutover check into one launch and checks again for a later launch", async () => {
+    const tmux = mockTmux();
+    const verifyFilesystemPolicy = vi.fn<CodexFilesystemVerifier>()
+      .mockResolvedValueOnce({ ok: true, verified: false, reason: "native read timed out" })
+      .mockResolvedValueOnce({ ok: false, error: "later policy conflict" });
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, verifyFilesystemPolicy });
+    const binding = { ...makeBinding("/same"), codexPermissions: filesystemChoice };
+    expect(await adapter.preflightLaunch(binding)).toMatchObject({ ok: true });
+    expect(tmux.sendText).not.toHaveBeenCalled();
+    expect(await adapter.launchHarness(binding, { name: "dev-a@test-rig" }))
+      .toMatchObject({ ok: true, warnings: ["policy not verified: native read timed out"],
+        appliedLaunch: { reason: "policy not verified: native read timed out" } });
+    expect(verifyFilesystemPolicy).toHaveBeenCalledTimes(1);
+    vi.mocked(tmux.sendText).mockClear();
+    expect(await adapter.launchHarness(binding, { name: "dev-a@test-rig" })).toMatchObject({ ok: false, error: "later policy conflict" });
+    expect(verifyFilesystemPolicy).toHaveBeenCalledTimes(2);
+    expect(tmux.sendText).not.toHaveBeenCalled();
+  });
+
+  it.each(["fresh", "resume"])("keeps the launch's notes when the Windows composer check fails on a %s", async kind => {
+    const proof = provenCodexResume("thread-A");
+    const tmux = mockTmux({ getPanePid: proof.getPanePid,
+      prepareWindowsCodexComposer: vi.fn(async () => ({ ok: false as const, message: "composer not ready" })) });
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {},
+      listProcesses: proof.listProcesses as never, readResumeEvidence: proof.readResumeEvidence, readThreadIdByPid: () => "thread-A",
+      verifyFilesystemPolicy: async () => ({ ok: true, verified: false, reason: "native read timed out" }) });
+    const result = await adapter.launchHarness({ ...makeBinding("/same"), codexPermissions: filesystemChoice },
+      { name: "dev-a@test-rig", ...(kind === "resume" ? { resumeToken: "thread-A" } : {}) });
+    expect(result).toMatchObject({ ok: false, recovery: "attention_required", resumeToken: "thread-A",
+      warnings: ["policy not verified: native read timed out"] });
+  });
+
+  it.each([
+    { homes: ["/shared-home", "/shared-home"], cwds: ["/same", "/same"] },
+    { homes: ["/shared-home", "/shared-home"], cwds: ["/project-a", "/project-b"] },
+    { homes: ["/home-a", "/home-b"], cwds: ["/same", "/same"] },
+  ] satisfies { homes: [string, string]; cwds: [string, string] }[])("keeps A/B/A policies separate with home/cwd sharing: %j", async ({ homes, cwds }) => {
+    const tmux = mockTmux();
+    const verifyFilesystemPolicy = vi.fn<CodexFilesystemVerifier>(async () => ({ ok: true, verified: true }));
+    // Separation only: git-dir write rules are their own cells above.
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, verifyFilesystemPolicy,
+      seatHome: id => id === "A" ? homes[0] : homes[1], resolveGitAddDirs: async () => [] });
+    const other: import("../src/domain/codex-member-permissions.js").CodexFilesystemPermissions = {
+      approval: "on-request", filesystem: { ":minimal": "read", "/lease/b": "write" }, network_access: false,
+    };
+    for (const { id, cwd, permissions } of [
+      { id: "A", cwd: cwds[0], permissions: filesystemChoice },
+      { id: "B", cwd: cwds[1], permissions: other },
+      { id: "A", cwd: cwds[0], permissions: filesystemChoice },
+    ]) {
+      expect(await adapter.launchHarness({ ...makeBinding(cwd), nodeId: id,
+        codexPermissions: permissions }, { name: `dev-${id}@test-rig` })).toMatchObject({ ok: true });
+    }
+    const commands = vi.mocked(tmux.sendText).mock.calls.map(call => call[1]);
+    expect(commands).toHaveLength(3);
+    expect(commands[0]).toContain('"/same/private"="deny"');
+    expect(commands[0]).not.toContain('"/lease/b"');
+    expect(commands[1]).toContain('"/lease/b"="write"');
+    expect(commands[1]).not.toContain('"/same/private"');
+    expect(commands[2]).toEqual(commands[0]);
+    expect(verifyFilesystemPolicy.mock.calls.map(call => call[0])).toEqual([
+      expect.objectContaining({ codexHome: homes[0], cwd: cwds[0], permissions: filesystemChoice }),
+      expect.objectContaining({ codexHome: homes[1], cwd: cwds[1], permissions: other }),
+      expect.objectContaining({ codexHome: homes[0], cwd: cwds[0], permissions: filesystemChoice }),
+    ]);
+  });
+
+  it("keeps a named configuration profile and the authored filesystem policy on resume", async () => {
+    const tmux = mockTmux();
+    const verifyFilesystemPolicy = vi.fn<CodexFilesystemVerifier>(async () => ({ ok: true, verified: false, reason: "profile reader unavailable" }));
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), verifyFilesystemPolicy,
+      verifyProfilePreflight: async profile => ({ ok: true, profile }) });
+    expect(await adapter.buildResumeCommand({ ...makeBinding("/same"), codexPermissions: filesystemChoice, codexConfigProfile: "named" },
+      { name: "dev-a@test-rig", resumeToken: "thread-A" })).toMatchObject({ ok: true,
+        core: expect.stringMatching(/-p 'named' .*default_permissions="openrig-seat"/), appliedLaunch: { reason: "policy not verified: profile reader unavailable" } });
+    expect(verifyFilesystemPolicy).toHaveBeenCalledWith(expect.objectContaining({ codexConfigProfile: "named" }));
+    expect(tmux.sendText).not.toHaveBeenCalled();
+  });
+
+  it.each(["codex_id", "codex_last"])("legacy restore %s carries the same policy and refuses a failed native read", async kind => {
+    const tmux = mockTmux();
+    const restore = new CodexResumeAdapter(tmux, { codexHome: "/shared-home", maxWaitMs: 0, sleep: async () => {},
+      verifyFilesystemPolicy: async () => ({ ok: true, verified: true }), resolveGitAddDirs: async () => ["/same/.git"] });
+    await restore.resume("dev-a@test-rig", kind, "thread-A", "/same", undefined, "full_bypass", undefined, undefined,
+      undefined, undefined, undefined, undefined, filesystemChoice);
+    const command = vi.mocked(tmux.sendText).mock.calls[0]![1];
+    expect(command).toContain('default_permissions="openrig-seat"');
+    expect(command).toContain('"/same/private"="deny"');
+    expect(command).not.toMatch(/--add-dir|danger-full-access|sandbox_workspace_write| -s /);
+    vi.mocked(tmux.sendText).mockClear();
+    const refusing = new CodexResumeAdapter(tmux, { verifyFilesystemPolicy: async () => ({ ok: false, error: "policy mismatch" }) });
+    expect(await refusing.resume("dev-a@test-rig", kind, "thread-A", "/same", undefined, "floor", undefined, undefined,
+      undefined, undefined, undefined, undefined, filesystemChoice)).toMatchObject({ ok: false, message: "policy mismatch" });
+    expect(tmux.sendText).not.toHaveBeenCalled();
+  });
+
+  it.each(["fresh", "resume", "codex_id", "codex_last"])("checks a filesystem seat's named profile load before dispatch on %s", async kind => {
+    const tmux = mockTmux();
+    const verifyFilesystemPolicy: CodexFilesystemVerifier = async () => ({ ok: true, verified: false, reason: "profile configuration cannot be compared" });
+    if (kind === "fresh" || kind === "resume") {
+      const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), verifyFilesystemPolicy,
+        verifyProfilePreflight: async profile => ({ ok: false, profile, error: "profile failed to load" }) });
+      const binding = { ...makeBinding(), codexPermissions: filesystemChoice, codexConfigProfile: "broken" };
+      const result = kind === "fresh" ? await adapter.launchHarness(binding, { name: "dev-a@test-rig" })
+        : await adapter.buildResumeCommand(binding, { name: "dev-a@test-rig", resumeToken: "thread-A" });
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining("profile failed to load") });
+    } else {
+      const restore = new CodexResumeAdapter(tmux, { verifyFilesystemPolicy, exec: async () => { throw new Error("profile failed to load"); } });
+      expect(await restore.resume("dev-a@test-rig", kind, "thread-A", "/same", "broken", "floor", undefined, undefined,
+        undefined, undefined, undefined, undefined, filesystemChoice)).toMatchObject({ ok: false, message: expect.stringContaining("profile failed to load") });
+    }
+    expect(tmux.sendText).not.toHaveBeenCalled();
+  });
+
+  it("refuses a filesystem seat's broken named profile during pre-cutover checks", async () => {
+    const tmux = mockTmux();
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(),
+      verifyFilesystemPolicy: async () => ({ ok: true, verified: false, reason: "profile configuration cannot be compared" }),
+      verifyProfilePreflight: async profile => ({ ok: false, profile, error: "profile failed to load" }) });
+    expect(await adapter.preflightLaunch({ ...makeBinding(), codexPermissions: filesystemChoice, codexConfigProfile: "broken" }))
+      .toMatchObject({ ok: false, error: expect.stringContaining("profile failed to load") });
+    expect(tmux.sendText).not.toHaveBeenCalled();
+  });
+});
+
+// #875 Codex: on a fresh launch of a supported Codex, OpenRig's managed guidance goes in as the launch's developer
+// instructions (`-c developer_instructions`, Codex 0.164.0), so the person's tracked repository AGENTS.md and the Codex
+// home are left alone. Anything else keeps the repository AGENTS.md, as before.
+describe("a fresh Codex seat's managed guidance as launch developer instructions (#875)", () => {
+  const HOME = "/codex-home";
+  const adapterFor = (fs: CodexAdapterFsOps, tmux = mockTmux(), codexVersion: string | null = "0.164.0") => new CodexRuntimeAdapter({
+    tmux, fsOps: fs, codexHome: HOME, listProcesses: () => [], sleep: async () => {},
+    resolveManagedConfigSettings: async () => ({ enabled: false, ...(codexVersion ? { codexVersion } : {}) }),
+  });
+  const plan = (entries: ProjectionEntry[]): ProjectionPlan => ({ runtime: "codex", cwd: "/project", entries,
+    startup: { files: [], actions: [] }, conflicts: [], noOps: [], diagnostics: [] } as unknown as ProjectionPlan);
+  const guidance = (effectiveId: string, absolutePath: string) => makeEntry({ category: "guidance", effectiveId, mergeStrategy: "managed_block", absolutePath });
+  const startupFile = (path: string, absolutePath: string): ResolvedStartupFile => ({ path, absolutePath, ownerRoot: nodePath.dirname(absolutePath),
+    deliveryHint: "guidance_merge", required: true, appliesOn: ["fresh_start"] });
+  const instructionsIn = (command: string): string | undefined => {
+    const arg = /-c 'developer_instructions=([^']*)'/.exec(command)?.[1];
+    return arg === undefined ? undefined : JSON.parse(arg) as string;
+  };
+
+  it.each(["project", "startup"] as const)("records the complete UTF-8 AGENTS.md after %s without reading Codex config", async via => {
+    const userGuidance = "User guidance.\n";
+    const files = mockFs({ "/project/AGENTS.md": userGuidance, "/spec/a": "αβγ", "/spec/b": "🚀".repeat(12) });
+    const codexGuidance: CodexGuidanceObservation = {};
+    const binding = { ...makeBinding(), codexGuidance };
+    const adapter = adapterFor(files);
+    const write = () => via === "project"
+      ? adapter.project(plan([guidance("a", "/spec/a"), guidance("b", "/spec/b")]), binding)
+      : adapter.deliverStartup([startupFile("a", "/spec/a"), startupFile("b", "/spec/b")], binding);
+    const read = vi.spyOn(codexConfig, "readCodexConfiguration").mockImplementation(() => new Promise(() => {}));
+    try {
+      const first = await write();
+      const final = files.readFile("/project/AGENTS.md");
+      const bytes = Buffer.byteLength(final);
+      expect(final).toContain("User guidance.");
+      expect(final).toContain("🚀".repeat(12));
+      expect(final.length).toBeLessThan(bytes);
+      expect(first.failed).toEqual([]);
+      expect(codexGuidance.written).toEqual({ path: "/project/AGENTS.md", bytes });
+      expect(read).not.toHaveBeenCalled();
+    } finally { read.mockRestore(); }
+  });
+
+  it.each(["floor", "profile"] as const)("reuses the existing read or reports its limits (%s)", async mode => {
+    const written = { path: "/project/AGENTS.md", bytes: 40_000 };
+    const codexGuidance: CodexGuidanceObservation = { written };
+    const effective = codexGuidanceSettings({ config: { project_doc_max_bytes: 65_536 } });
+    const readNetworkDefault = vi.fn(async (_cwd: string, _home?: string, guidance?: CodexGuidanceObservation) => {
+      if (guidance) guidance.configuration = effective;
+      return { apply: false as const, reason: "fixture", elapsedMs: 0 };
+    });
+    const adapter = new CodexRuntimeAdapter({ tmux: mockTmux(), fsOps: mockFs(), sleep: async () => {}, readNetworkDefault,
+      verifyProfilePreflight: async profile => ({ ok: true, profile }) });
+    const binding = { ...makeBinding(), codexGuidance, launchPosture: "floor" as const,
+      ...(mode === "profile" ? { codexConfigProfile: "work" } : {}) };
+    expect((await adapter.launchHarness(binding, { name: "dev-review@test-rig" })).ok).toBe(true);
+    expect(readNetworkDefault).toHaveBeenCalledTimes(mode === "floor" ? 1 : 0);
+    expect(codexGuidance.configuration).toEqual(mode === "floor" ? effective : { reason: "the launch selects Codex profile work" });
+  });
+
+  it.each([
+    { path: "launch", fails: false }, { path: "launch", fails: true },
+    { path: "restore", fails: false }, { path: "restore", fails: true },
+  ])("requests configuration once before $path when no reader was used (error: $fails)", async ({ path, fails }) => {
+    const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "or-guidance-read-"));
+    const received = nodePath.join(root, "requests.log");
+    try {
+      fs.writeFileSync(nodePath.join(root, "codex"), `#!/usr/bin/env node
+const { createInterface } = require('node:readline');
+const { appendFileSync } = require('node:fs');
+createInterface({ input: process.stdin }).on('line', line => {
+  const request = JSON.parse(line);
+  appendFileSync(${JSON.stringify(received)}, JSON.stringify(request) + '\\n');
+  if (request.method === 'initialize') return console.log(JSON.stringify({ id: request.id, result: {} }));
+  if (request.method !== 'config/read') return;
+  console.log(JSON.stringify(${fails ? "{ id: request.id, error: { code: -32603 } }"
+    : "{ id: request.id, result: { config: { project_doc_max_bytes: 65536 } } }"}));
+});
+`, { mode: 0o700 });
+      const codexGuidance: CodexGuidanceObservation = { written: { path: nodePath.join(root, "AGENTS.md"), bytes: 40_000 } };
+      const sendText = vi.fn(async () => {
+        const requests = fs.readFileSync(received, "utf8").trim().split("\n").map(line => JSON.parse(line));
+        expect(requests.map(request => request.method)).toEqual(["initialize", "initialized", "config/read"]);
+        expect(requests[2]?.params).toEqual({ includeLayers: true, cwd: root });
+        return { ok: true as const };
+      });
+      const tmux = mockTmux({ sendText });
+      const options = { sleep: async () => {}, launchPath: `${root}:${process.env.PATH}`, codexHome: root };
+      const name = "dev-review@test-rig";
+      const launchPosture = "full_bypass";
+      if (path === "launch") {
+        const adapter = new CodexRuntimeAdapter({ ...options, tmux, fsOps: mockFs() });
+        const binding = { ...makeBinding(root), codexGuidance, launchPosture } as const;
+        expect((await adapter.launchHarness(binding, { name })).ok).toBe(true);
+      } else {
+        const adapter = new CodexResumeAdapter(tmux, { ...options, maxWaitMs: 0 });
+        await adapter.resume(name, "codex_id", "thread-A", root, undefined, launchPosture, undefined, undefined,
+          undefined, undefined, undefined, undefined, undefined, undefined, undefined, codexGuidance);
+      }
+      expect(sendText).toHaveBeenCalledTimes(1);
+      expect(codexGuidance.configuration).toEqual(fails ? { reason: "codex app-server returned an error for request 2" }
+        : codexGuidanceSettings({ config: { project_doc_max_bytes: 65_536 } }));
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("checks an existing block refreshed during launch-instruction delivery, and skips a queued-only block", async () => {
+    const files = mockFs({ "/spec/a": "Before", "/spec/b": "Queued only" });
+    const records = { get: () => undefined, set: () => {} };
+    const adapter = new CodexRuntimeAdapter({ tmux: mockTmux(), fsOps: files, managedBlockRecords: records });
+    await adapter.project(plan([guidance("a", "/spec/a")]), makeBinding());
+    const codexGuidance: CodexGuidanceObservation = {};
+    const binding = { ...makeBinding(), guidanceLaunchInstructions: true, codexGuidance };
+    files.writeFile("/spec/a", "Updated on disk");
+    await adapter.project(plan([]), binding);
+    await adapter.deliverStartup([startupFile("b", "/spec/b")], binding);
+    expect(codexGuidance.written).toBeUndefined();
+    await adapter.deliverStartup([startupFile("a", "/spec/a")], binding);
+    const final = files.readFile("/project/AGENTS.md");
+    expect(final).toContain("Updated on disk");
+    expect(final).not.toContain("Queued only");
+    expect(codexGuidance.written).toEqual({ path: "/project/AGENTS.md", bytes: Buffer.byteLength(final) });
+  });
+
+  it("chooses launch instructions only for a fresh launch of Codex 0.164.0 or later with none configured", async () => {
+    expect(await adapterFor(mockFs()).guidanceFileFor(makeBinding())).toEqual({ file: null, launchInstructions: true });
+    expect(await adapterFor(mockFs(), mockTmux(), "0.165.2").guidanceFileFor(makeBinding())).toEqual({ file: null, launchInstructions: true });
+    expect(await adapterFor(mockFs()).guidanceFileFor(makeBinding(), { resuming: true })).toEqual({ file: null });
+    // A resume of the seat's own conversation (a restore, `rig up --existing`) chooses as a fresh launch does; a fork doesn't.
+    expect(await adapterFor(mockFs()).guidanceFileFor(makeBinding(), { resuming: true, resumingConversation: true })).toEqual({ file: null, launchInstructions: true });
+    expect(await adapterFor(mockFs(), mockTmux(), "0.163.9").guidanceFileFor(makeBinding(), { resuming: true, resumingConversation: true })).toEqual({ file: null });
+    expect(await adapterFor(mockFs(), mockTmux(), "0.163.9").guidanceFileFor(makeBinding())).toEqual({ file: null });
+    expect(await adapterFor(mockFs(), mockTmux(), null).guidanceFileFor(makeBinding())).toEqual({ file: null });
+  });
+
+  it.each([
+    ["the Codex home config", `${HOME}/config.toml`, 'developer_instructions = "Mine."\n'],
+    ["a profile in the Codex home config", `${HOME}/config.toml`, '[profiles.work]\ndeveloper_instructions = "Mine."\n'],
+    ["the project config", "/project/.codex/config.toml", 'developer_instructions = "Mine."\n'],
+    ["an unreadable config layer", `${HOME}/config.toml`, "this is = = not toml"],
+  ])("keeps the repository AGENTS.md when %s sets developer_instructions or can't be read, and says why", async (_case, path, text) => {
+    const chosen = await adapterFor(mockFs({ [path]: text })).guidanceFileFor(makeBinding());
+    expect(chosen.launchInstructions).toBeUndefined();
+    expect(chosen.file).toBeNull();
+    expect(chosen.note).toMatch(/repository AGENTS\.md/);
+  });
+
+  // With no CODEX_HOME declared for the seat or the daemon, the launch's Codex uses the person's ~/.codex, so that's the
+  // home read. (One exported only in the person's shell startup, with the daemon started without it, isn't seen.)
+  it("reads the person's ~/.codex when neither the seat nor the daemon declares CODEX_HOME", async () => {
+    const withoutHome = (fs: CodexAdapterFsOps) => new CodexRuntimeAdapter({ tmux: mockTmux(), fsOps: { ...fs, homedir: "/person" },
+      listProcesses: () => [], sleep: async () => {}, resolveManagedConfigSettings: async () => ({ enabled: false, codexVersion: "0.164.0" }) });
+    expect(await withoutHome(mockFs()).guidanceFileFor(makeBinding())).toEqual({ file: null, launchInstructions: true });
+    const chosen = await withoutHome(mockFs({ "/person/.codex/config.toml": 'developer_instructions = "Mine."\n' })).guidanceFileFor(makeBinding());
+    expect(chosen.launchInstructions).toBeUndefined();
+    expect(chosen.note).toContain("/person/.codex/config.toml sets developer_instructions");
+  });
+
+  it("sends the guidance with the fresh launch, writes neither the repository nor the home AGENTS.md, and keeps roles and the seat-skills line out", async () => {
+    const fs = mockFs({ "/spec/culture.md": "Team culture.", "/spec/SOP.md": "How work flows here.", "/spec/rig-role.md": "Seat role text.",
+      "/spec/openrig-seat-skills.md": "Seat skills line." }) as CodexAdapterFsOps & { _store: Record<string, string> };
+    const tmux = mockTmux();
+    const adapter = adapterFor(fs, tmux);
+    const binding = { ...makeBinding(), guidanceFile: null, guidanceLaunchInstructions: true } as NodeBinding;
+    await adapter.project(plan([guidance("culture.md", "/spec/culture.md"), guidance("rig-role", "/spec/rig-role.md")]), binding);
+    await adapter.deliverStartup([startupFile("SOP.md", "/spec/SOP.md")], binding);
+    expect("/project/AGENTS.md" in fs._store).toBe(false);
+    expect(`${HOME}/AGENTS.md` in fs._store).toBe(false);
+    // The person's yes to the seat-skills line was for its AGENTS.md footprint, so it keeps that file.
+    await adapter.deliverStartup([startupFile("openrig-seat-skills.md", "/spec/openrig-seat-skills.md")], binding);
+    expect(fs._store["/project/AGENTS.md"]).toContain("Seat skills line.");
+    expect((await adapter.launchHarness(binding, { name: "dev-qa@test-rig" })).ok).toBe(true);
+    const sent = (tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[1] as string).find((call) => call.includes(" -C '/project'"))!;
+    const text = instructionsIn(sent);
+    expect(text).toMatch(/^OpenRig seat guidance for this session follows\. Where it conflicts with AGENTS\.md guidance in the repository or the Codex home, follow AGENTS\.md\./);
+    expect(text).toContain("Team culture.");
+    expect(text).toContain("How work flows here.");
+    expect(text).not.toContain("Seat role text.");
+    expect(text).not.toContain("Seat skills line.");
+    // Still read as a fresh launch by the process-lineage readers.
+    expect(codexCommandResumeToken(sent)).toBeUndefined();
+  });
+
+  // #4247: a block the repository AGENTS.md already holds as its source reads reaches Codex from that file, so the fresh
+  // launch doesn't carry it a second time, as a resume carries only absent blocks. Where Codex might not read that copy,
+  // or the copy differs, the launch still carries it.
+  const cultureBlock = (body: string) => `<!-- BEGIN OpenRig MANAGED BLOCK: culture.md -->\n${body}\n<!-- END OpenRig MANAGED BLOCK: culture.md -->\n`;
+  it.each([
+    ["holds the matching block", { "/project/AGENTS.md": `# Ours\n\n${cultureBlock("Team culture.")}` }, false],
+    ["is unrelated", { "/project/AGENTS.md": "# Ours\n" }, true],
+    ["holds an edited block", { "/project/AGENTS.md": cultureBlock("Team culture. PERSON EDIT") }, true],
+    ["holds the matching block, beside an AGENTS.override.md", { "/project/AGENTS.md": cultureBlock("Team culture."), "/project/AGENTS.override.md": "# Override\n" }, true],
+    ["holds the matching block, past Codex's 32 KiB with the repository root's AGENTS.md", { "/project/AGENTS.md": cultureBlock("Team culture."), "/.git": "", "/AGENTS.md": "x".repeat(32 * 1024) }, true],
+    ["holds the matching block, with project_doc_max_bytes configured", { "/project/AGENTS.md": cultureBlock("Team culture."), [`${HOME}/config.toml`]: "project_doc_max_bytes = 16\n" }, true],
+    ["holds the matching block, with project_root_markers configured", { "/project/AGENTS.md": cultureBlock("Team culture."), [`${HOME}/config.toml`]: "project_root_markers = [\".project-root\"]\n" }, true],
+    ["holds the matching block, with project_doc_fallback_filenames configured", { "/project/AGENTS.md": cultureBlock("Team culture."), [`${HOME}/config.toml`]: "project_doc_fallback_filenames = [\"TEAM_GUIDE.md\"]\n" }, true],
+    ["holds the matching block, within Codex's 32 KiB with the repository root's AGENTS.md", { "/project/AGENTS.md": cultureBlock("Team culture."), "/.git": "", "/AGENTS.md": "# Root\n" }, false],
+    // Codex reads no project document in an untrusted project (0.164.0 agents_md.rs), and OpenRig keeps an inline or dotted
+    // projects entry as the person wrote it, so only a trust Codex is established to have lets the launch drop its copy.
+    ["holds the matching block, in a project the home config marks untrusted inline", { "/project/AGENTS.md": cultureBlock("Team culture."), [`${HOME}/config.toml`]: 'projects = { "/project" = { trust_level = "untrusted" } }\n' }, true],
+    ["holds the matching block, in a project the home config marks untrusted with a dotted key", { "/project/AGENTS.md": cultureBlock("Team culture."), [`${HOME}/config.toml`]: 'projects."/project".trust_level = "untrusted"\n' }, true],
+    ["holds the matching block, in a project whose inline entry names no trust level", { "/project/AGENTS.md": cultureBlock("Team culture."), [`${HOME}/config.toml`]: 'projects = { "/project" = {} }\n' }, true],
+    ["holds the matching block, in a project the home config marks trusted inline", { "/project/AGENTS.md": cultureBlock("Team culture."), [`${HOME}/config.toml`]: 'projects = { "/project" = { trust_level = "trusted" } }\n' }, false],
+    ["holds the matching block, in a project whose own table said untrusted (OpenRig trusts its seat's folder there)", { "/project/AGENTS.md": cultureBlock("Team culture."), [`${HOME}/config.toml`]: '[projects."/project"]\ntrust_level = "untrusted"\n' }, false],
+  ])("a fresh launch whose AGENTS.md %s carries that block: %s", async (_case, files, carried) => {
+    const fs = mockFs({ "/spec/culture.md": "Team culture.", "/spec/SOP.md": "How work flows here.", ...files }) as CodexAdapterFsOps & { _store: Record<string, string> };
+    const before = fs._store["/project/AGENTS.md"];
+    const tmux = mockTmux();
+    const adapter = adapterFor(fs, tmux);
+    const binding = { ...makeBinding(), guidanceFile: null, guidanceLaunchInstructions: true } as NodeBinding;
+    await adapter.project(plan([guidance("culture.md", "/spec/culture.md")]), binding);
+    await adapter.deliverStartup([startupFile("SOP.md", "/spec/SOP.md")], binding);
+    expect(fs._store["/project/AGENTS.md"]).toBe(before);
+    expect((await adapter.launchHarness(binding, { name: "dev-qa@test-rig" })).ok).toBe(true);
+    const sent = (tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[1] as string).find((call) => call.includes(" -C '/project'"))!;
+    const text = instructionsIn(sent);
+    expect(text).toContain("How work flows here.");
+    expect(text?.includes("Team culture."), text).toBe(carried);
+  });
+
+  // On WSL, Codex lowers a mounted-drive folder (/mnt/<letter>/...) to lower case before its trust lookup (0.164.0 path-utils
+  // normalize_for_wsl), and elsewhere it doesn't. A launch drops its copy only when both lookups land on a trusted entry.
+  it.each([
+    ["a lowercase untrusted entry beside the folder's own trusted one", 'projects = { "/mnt/c/project" = { trust_level = "untrusted" }, "/mnt/c/Project" = { trust_level = "trusted" } }\n', true],
+    ["a lowercase trusted entry beside the folder's own untrusted one", 'projects = { "/mnt/c/project" = { trust_level = "trusted" }, "/mnt/c/Project" = { trust_level = "untrusted" } }\n', true],
+    ["only the folder's own trusted entry", 'projects = { "/mnt/c/Project" = { trust_level = "trusted" } }\n', false],
+  ])("a fresh launch in the WSL drive folder /mnt/c/Project whose AGENTS.md holds the matching block, with %s, carries that block: %s", async (_case, config, carried) => {
+    const cwd = "/mnt/c/Project";
+    const fs = mockFs({ "/spec/culture.md": "Team culture.", "/spec/SOP.md": "How work flows here.",
+      [`${cwd}/AGENTS.md`]: cultureBlock("Team culture."), [`${HOME}/config.toml`]: config }) as CodexAdapterFsOps & { _store: Record<string, string> };
+    const tmux = mockTmux();
+    const adapter = adapterFor(fs, tmux);
+    const binding = { ...makeBinding(cwd), guidanceFile: null, guidanceLaunchInstructions: true } as NodeBinding;
+    await adapter.project(plan([guidance("culture.md", "/spec/culture.md")]), binding);
+    await adapter.deliverStartup([startupFile("SOP.md", "/spec/SOP.md")], binding);
+    expect((await adapter.launchHarness(binding, { name: "dev-qa@test-rig" })).ok).toBe(true);
+    const sent = (tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[1] as string).find((call) => call.includes(` -C '${cwd}'`))!;
+    const text = instructionsIn(sent);
+    expect(text).toContain("How work flows here.");
+    expect(text?.includes("Team culture."), text).toBe(carried);
+  });
+
+  // Codex decides whether a project is trusted before it reads the project's own .codex/config.toml layers (0.164.0 config
+  // loader), so a trusted entry found only there is no evidence: with the bootstrap trust write failed and the repository marked
+  // untrusted in the user config, Codex falls back to that repository, skips AGENTS.md, and the launch must carry the block.
+  it("a fresh launch whose only trust for its folder is in the folder's own .codex/config.toml carries the block", async () => {
+    const cwd = "/repo/sub";
+    const fs = mockFs({ "/spec/culture.md": "Team culture.", "/spec/SOP.md": "How work flows here.",
+      [`${cwd}/AGENTS.md`]: cultureBlock("Team culture."),
+      [`${HOME}/config.toml`]: 'projects = { "/repo" = { trust_level = "untrusted" } }\n',
+      [`${cwd}/.codex/config.toml`]: `projects = { "${cwd}" = { trust_level = "trusted" } }\n` }) as CodexAdapterFsOps & { _store: Record<string, string> };
+    // The attempt to add the folder's trust to the user config fails (other writes there go through).
+    const write = fs.writeFile;
+    fs.writeFile = (path: string, content: string) => {
+      if (path === `${HOME}/config.toml` && content.includes(cwd)) throw new Error("EACCES: permission denied");
+      write(path, content);
+    };
+    const tmux = mockTmux();
+    const adapter = adapterFor(fs, tmux);
+    const binding = { ...makeBinding(cwd), guidanceFile: null, guidanceLaunchInstructions: true } as NodeBinding;
+    await adapter.project(plan([guidance("culture.md", "/spec/culture.md")]), binding);
+    await adapter.deliverStartup([startupFile("SOP.md", "/spec/SOP.md")], binding);
+    expect((await adapter.launchHarness(binding, { name: "dev-qa@test-rig" })).ok).toBe(true);
+    expect(fs._store[`${HOME}/config.toml`]).not.toContain(cwd);
+    const sent = (tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[1] as string).find((call) => call.includes(` -C '${cwd}'`))!;
+    const text = instructionsIn(sent);
+    expect(text).toContain("How work flows here.");
+    expect(text).toContain("Team culture.");
+  });
+
+  // The converse: the user config trusts the folder, so Codex enables the project's own layers, and an untrusted entry there
+  // overrides the user config's (0.164.0 config loader; the effective config's project entry decides). Codex then skips AGENTS.md,
+  // so the launch must carry the block: a project layer can't establish trust, but its untrusted entry still counts.
+  it("a fresh launch whose folder the user config trusts but its own .codex/config.toml marks untrusted carries the block", async () => {
+    const cwd = "/repo/sub";
+    const fs = mockFs({ "/spec/culture.md": "Team culture.", "/spec/SOP.md": "How work flows here.",
+      [`${cwd}/AGENTS.md`]: cultureBlock("Team culture."),
+      [`${HOME}/config.toml`]: `[projects."/repo"]\ntrust_level = "trusted"\n\n[projects."${cwd}"]\ntrust_level = "trusted"\n`,
+      [`${cwd}/.codex/config.toml`]: `projects = { "${cwd}" = { trust_level = "untrusted" } }\n` }) as CodexAdapterFsOps & { _store: Record<string, string> };
+    const tmux = mockTmux();
+    const adapter = adapterFor(fs, tmux);
+    const binding = { ...makeBinding(cwd), guidanceFile: null, guidanceLaunchInstructions: true } as NodeBinding;
+    await adapter.project(plan([guidance("culture.md", "/spec/culture.md")]), binding);
+    await adapter.deliverStartup([startupFile("SOP.md", "/spec/SOP.md")], binding);
+    expect((await adapter.launchHarness(binding, { name: "dev-qa@test-rig" })).ok).toBe(true);
+    const sent = (tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[1] as string).find((call) => call.includes(` -C '${cwd}'`))!;
+    const text = instructionsIn(sent);
+    expect(text).toContain("How work flows here.");
+    expect(text).toContain("Team culture.");
+  });
+
+  // #4247: a launch wrapper runs after OpenRig's environment and can select another Codex home, whose config OpenRig doesn't
+  // read, so a launch through one carries the block even when AGENTS.md holds it as its source reads.
+  it("a fresh launch through a launch wrapper carries a block the seat's AGENTS.md holds", async () => {
+    const fs = mockFs({ "/spec/culture.md": "Team culture.", "/spec/SOP.md": "How work flows here.",
+      "/project/AGENTS.md": `# Ours\n\n${cultureBlock("Team culture.")}` }) as CodexAdapterFsOps & { _store: Record<string, string> };
+    const tmux = mockTmux();
+    const seatLaunchEnvironment = { command: vi.fn(async (_session: string, cmd: string, target: { launchWrapper?: readonly string[] }) =>
+      `${(target.launchWrapper ?? []).map((a) => `'${a}'`).join(" ")} ${cmd}`) } as never;
+    const adapter = new CodexRuntimeAdapter({
+      tmux, fsOps: fs, codexHome: HOME, listProcesses: () => [], sleep: async () => {}, seatLaunchEnvironment,
+      resolveManagedConfigSettings: async () => ({ enabled: false, codexVersion: "0.164.0" }),
+    });
+    const binding = { ...makeBinding(), guidanceFile: null, guidanceLaunchInstructions: true,
+      launchWrapper: ["/usr/bin/env", "CODEX_HOME=/other-home"] } as NodeBinding;
+    await adapter.project(plan([guidance("culture.md", "/spec/culture.md")]), binding);
+    await adapter.deliverStartup([startupFile("SOP.md", "/spec/SOP.md")], binding);
+    expect((await adapter.launchHarness(binding, { name: "dev-qa@test-rig" })).ok).toBe(true);
+    const sent = (tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[1] as string).find((call) => call.includes(" -C '/project'"))!;
+    expect(sent).toContain("'/usr/bin/env' 'CODEX_HOME=/other-home' ");
+    const text = instructionsIn(sent);
+    expect(text).toContain("How work flows here.");
+    expect(text).toContain("Team culture.");
+  });
+
+  // A padded profile name is selected trimmed at launch (prepareLaunch), so its config layer is read under that same name: the
+  // profile's project_doc_max_bytes keeps the block with the launch.
+  it("a padded profile's config layer is read as the launch selects it, so its document setting keeps the block with the launch", async () => {
+    const fs = mockFs({ "/spec/culture.md": "Team culture.", "/spec/SOP.md": "How work flows here.",
+      "/project/AGENTS.md": `# Ours\n\n${cultureBlock("Team culture.")}`, [`${HOME}/limited.config.toml`]: "project_doc_max_bytes = 16\n" }) as CodexAdapterFsOps & { _store: Record<string, string> };
+    const tmux = mockTmux();
+    const adapter = new CodexRuntimeAdapter({
+      tmux, fsOps: fs, codexHome: HOME, listProcesses: () => [], sleep: async () => {},
+      resolveManagedConfigSettings: async () => ({ enabled: false, codexVersion: "0.164.0" }),
+      verifyProfilePreflight: async (profile) => ({ ok: true, profile }),
+    });
+    const binding = { ...makeBinding(), guidanceFile: null, guidanceLaunchInstructions: true, codexConfigProfile: " limited " } as NodeBinding;
+    await adapter.project(plan([guidance("culture.md", "/spec/culture.md")]), binding);
+    await adapter.deliverStartup([startupFile("SOP.md", "/spec/SOP.md")], binding);
+    expect((await adapter.launchHarness(binding, { name: "dev-qa@test-rig" })).ok).toBe(true);
+    const sent = (tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[1] as string).find((call) => call.includes(" -C '/project'"))!;
+    const text = instructionsIn(sent);
+    expect(text).toContain("How work flows here.");
+    expect(text).toContain("Team culture.");
+  });
+
+  // #4247: whether a block still goes with the launch is decided once the startup's refreshes are done. Here culture.md is
+  // processed first, and a later #2456 refresh of team.md can grow the file past Codex's 32 KiB.
+  const managedBlock = (id: string, body: string) => `<!-- BEGIN OpenRig MANAGED BLOCK: ${id} -->\n${body}\n<!-- END OpenRig MANAGED BLOCK: ${id} -->\n`;
+  const bigTeam = "y".repeat(33 * 1024);
+  it.each([
+    ["team.md before culture.md, team.md refreshed past 32 KiB", true, true, managedBlock("team.md", "Old team.") + managedBlock("culture.md", "Team culture."), bigTeam],
+    ["culture.md before team.md, team.md refreshed past 32 KiB", false, true, managedBlock("culture.md", "Team culture.") + managedBlock("team.md", "Old team."), bigTeam],
+    ["team.md before culture.md, team.md refreshed and still small", false, false, managedBlock("team.md", "Old team.") + managedBlock("culture.md", "Team culture."), "New team."],
+  ])("a fresh launch whose AGENTS.md holds %s: culture.md carried %s, team.md carried %s", async (_case, cultureCarried, teamCarried, agents, team) => {
+    const fs = mockFs({ "/spec/culture.md": "Team culture.", "/spec/team.md": team, "/spec/SOP.md": "How work flows here.", "/project/AGENTS.md": agents }) as CodexAdapterFsOps & { _store: Record<string, string> };
+    const tmux = mockTmux();
+    const adapter = new CodexRuntimeAdapter({
+      tmux, fsOps: fs, codexHome: HOME, listProcesses: () => [], sleep: async () => {},
+      resolveManagedConfigSettings: async () => ({ enabled: false, codexVersion: "0.164.0" }),
+      managedBlockRecords: { get: () => undefined, set: () => {} },
+    });
+    const binding = { ...makeBinding(), guidanceFile: null, guidanceLaunchInstructions: true } as NodeBinding;
+    await adapter.project(plan([guidance("culture.md", "/spec/culture.md"), guidance("team.md", "/spec/team.md")]), binding);
+    await adapter.deliverStartup([startupFile("SOP.md", "/spec/SOP.md")], binding);
+    expect(fs._store["/project/AGENTS.md"]).toContain(team);
+    expect((await adapter.launchHarness(binding, { name: "dev-qa@test-rig" })).ok).toBe(true);
+    const sent = (tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[1] as string).find((call) => call.includes(" -C '/project'"))!;
+    const text = instructionsIn(sent);
+    expect(text).toContain("How work flows here.");
+    expect(text?.includes("Team culture."), text).toBe(cultureCarried);
+    expect(text?.includes(team), "team.md").toBe(teamCarried);
+  });
+
+  it("a resume with the choice carries the guidance as developer instructions and leaves the person's tracked AGENTS.md as it is", async () => {
+    const own = "# Our repository\n\nRun the tests with make test.\n";
+    const fs = mockFs({ "/spec/SOP.md": "How work flows here.", "/project/AGENTS.md": own }) as CodexAdapterFsOps & { _store: Record<string, string> };
+    const proof = provenCodexResume("sess-456");
+    const tmux = mockTmux({ getPanePid: proof.getPanePid });
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: fs, codexHome: HOME, listProcesses: proof.listProcesses as never, readResumeEvidence: proof.readResumeEvidence,
+      sleep: async () => {}, resolveManagedConfigSettings: async () => ({ enabled: false, codexVersion: "0.164.0" }) });
+    const binding = { ...makeBinding(), guidanceFile: null, guidanceLaunchInstructions: true } as NodeBinding;
+    await adapter.project(plan([]), binding);
+    await adapter.deliverStartup([{ ...startupFile("SOP.md", "/spec/SOP.md"), appliesOn: ["restore"] },
+      { ...startupFile("gone.md", "/spec/gone.md"), required: false }], binding);
+    expect(fs._store["/project/AGENTS.md"]).toBe(own);
+    expect((await adapter.launchHarness(binding, { name: "dev-qa@test-rig", resumeToken: "sess-456" })).ok).toBe(true);
+    const sent = (tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[1] as string).find((call) => call.includes("sess-456"))!;
+    // Still a resume of that conversation to the process-lineage readers, which read the codex process's own command line
+    // (no shell quotes, and no `env CODEX_HOME=…` prefix).
+    expect(codexCommandResumeToken(sent.replace(/^env \S+ /, "").replace(/'/g, ""))).toBe("sess-456");
+    expect(sent.indexOf(" resume 'sess-456'")).toBeLessThan(sent.indexOf("developer_instructions="));
+    expect(instructionsIn(sent)).toContain("How work flows here.");
+    expect(fs._store["/project/AGENTS.md"]).toBe(own);
+    // #3039: its record names what the launch sent, once; an optional file it couldn't read isn't in it.
+    expect(adapter.launchGuidanceSent("r01-qa")).toEqual(["SOP.md"]);
+    expect(adapter.launchGuidanceSent("r01-qa")).toBeUndefined();
+  });
+
+  it("a launch without the choice (a resume, a restore, an older Codex) sends no developer instructions and merges into AGENTS.md as before", async () => {
+    const fs = mockFs({ "/spec/SOP.md": "How work flows here." }) as CodexAdapterFsOps & { _store: Record<string, string> };
+    const tmux = mockTmux();
+    const adapter = adapterFor(fs, tmux);
+    await adapter.deliverStartup([startupFile("SOP.md", "/spec/SOP.md")], { ...makeBinding(), guidanceFile: null } as NodeBinding);
+    expect(fs._store["/project/AGENTS.md"]).toContain("How work flows here.");
+    await adapter.launchHarness({ ...makeBinding(), guidanceFile: null } as NodeBinding, { name: "dev-qa@test-rig" });
+    const sent = (tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[1] as string).find((call) => call.includes(" -C '/project'"))!;
+    expect(sent).not.toContain("developer_instructions");
+  });
+});
+
+describe("CodexRuntimeAdapter launch_wrapper", () => {
+  it.each((["fresh", "fork", "resume", "recovery"] as const).flatMap((kind) => [[kind, false], [kind, true]] as const))("passes launchWrapper through seatCommand for %s (login shell kept: %s) and keeps unconfigured byte-identical", async (kind, loginShell) => {
+    const tmux = mockTmux();
+    const commandCalls: Array<{ session: string; cmd: string; target: unknown }> = [];
+    const seatLaunchEnvironment = {
+      command: vi.fn(async (session: string, cmd: string, target: { launchWrapper?: readonly string[] }) => {
+        commandCalls.push({ session, cmd, target });
+        const prefix = target.launchWrapper?.length ? target.launchWrapper.map((a) => `'${a}'`).join(" ") + " " : "";
+        return `/usr/bin/env ${prefix}${cmd}`;
+      }),
+    } as never;
+    const adapter = new CodexRuntimeAdapter({
+      tmux,
+      fsOps: mockFs(),
+      seatLaunchEnvironment,
+      resolveGitAddDirs: async () => [],
+      listProcesses: () => [],
+      sleep: async () => {},
+      ...(loginShell ? { codexLoginShell: () => true } : {}),
+    });
+    vi.spyOn(adapter as any, "dismissSkippableCodexUpdatePrompt").mockResolvedValue(undefined);
+    vi.spyOn(adapter as any, "verifyResumeLaunch").mockResolvedValue({ ok: true });
+    vi.spyOn(adapter as any, "captureFreshThreadId").mockResolvedValue("fresh-thread");
+    vi.spyOn(adapter as any, "captureVerifiedForkId").mockResolvedValue("forked-thread");
+
+    const wrapper = ["codex-wrapper", "--seat", "target-seat", "--"];
+    const binding = { ...makeBinding("/project"), launchGeneration: "gen-2", launchWrapper: wrapper } as NodeBinding;
+
+    if (kind === "recovery") {
+      const built = await adapter.buildResumeCommand(binding, { name: "r01-qa", resumeToken: "thread-recovery" });
+      expect(built).toMatchObject({ ok: true });
+      if (built.ok) {
+        expect(built.command).toContain("'codex-wrapper' '--seat' 'target-seat' '--' codex ");
+      }
+    } else {
+      const res = await adapter.launchHarness(binding, {
+        name: "r01-qa",
+        ...(kind === "resume" ? { resumeToken: "thread-resume" } : {}),
+        ...(kind === "fork" ? { forkSource: { kind: "native_id", value: "parent-thread" } } : {}),
+      });
+      expect(res.ok).toBe(true);
+      const sent = (tmux.sendText as ReturnType<typeof vi.fn>).mock.calls[0]![1] as string;
+      expect(sent).toContain("'codex-wrapper' '--seat' 'target-seat' '--' codex ");
+    }
+
+    expect(commandCalls).toHaveLength(1);
+    // The wrapped command carries the non-login setting exactly once, or none when the login shell is kept.
+    expect(commandCalls[0]!.cmd.split(codexNonLoginShellArg).length - 1).toBe(loginShell ? 0 : 1);
+    expect(commandCalls[0]!.cmd).not.toContain(loginShell ? "allow_login_shell" : "allow_login_shell=true");
+    expect(commandCalls[0]!.target).toEqual({
+      codexCwd: "/project",
+      nodeId: "n1",
+      generation: "gen-2",
+      runtime: "codex",
+      launchWrapper: wrapper,
+    });
+    expect("launchShell" in (commandCalls[0]!.target as Record<string, unknown>)).toBe(false);
+  });
+
+  it("forwards launchShell from buildResumeCommand to seatCommand and returns ok:false when seatCommand throws under launchShell", async () => {
+    const tmux = mockTmux();
+    const commandCalls: Array<{ session: string; cmd: string; target: Record<string, unknown> }> = [];
+    let shouldThrow = false;
+    const seatLaunchEnvironment = {
+      command: vi.fn(async (session: string, cmd: string, target: Record<string, unknown>) => {
+        commandCalls.push({ session, cmd, target });
+        if (shouldThrow) throw new Error("launch_wrapper unavailable; no agent started.");
+        return `/usr/bin/env 'codex-wrapper' '--' ${cmd}`;
+      }),
+    } as never;
+    const adapter = new CodexRuntimeAdapter({
+      tmux,
+      fsOps: mockFs(),
+      seatLaunchEnvironment,
+      resolveGitAddDirs: async () => [],
+      listProcesses: () => [],
+      sleep: async () => {},
+    });
+    const wrapper = ["codex-wrapper", "--"];
+    const binding = { ...makeBinding("/project"), launchGeneration: "gen-2", launchWrapper: wrapper } as NodeBinding;
+
+    const okRes = await adapter.buildResumeCommand(binding, { name: "r01-qa", resumeToken: "thread-1", launchShell: "/bin/bash" });
+    expect(okRes).toMatchObject({ ok: true });
+    expect(commandCalls[0]!.target).toEqual({
+      codexCwd: "/project",
+      nodeId: "n1",
+      generation: "gen-2",
+      runtime: "codex",
+      launchWrapper: wrapper,
+      launchShell: "/bin/bash",
+    });
+
+    shouldThrow = true;
+    const failRes = await adapter.buildResumeCommand(binding, { name: "r01-qa", resumeToken: "thread-1", launchShell: "fish" });
+    expect(failRes).toEqual({
+      ok: false,
+      error: "launch_wrapper unavailable; no agent started.",
+    });
+  });
+
+  it("refuses fresh, fork, resume and buildResumeCommand when launchWrapper is selected but seatLaunchEnvironment is absent", async () => {
+    const tmux = mockTmux();
+    const adapter = new CodexRuntimeAdapter({
+      tmux,
+      fsOps: mockFs(),
+      resolveGitAddDirs: async () => [],
+      listProcesses: () => [],
+      sleep: async () => {},
+    });
+    const binding = { ...makeBinding("/project"), launchWrapper: ["codex-wrapper", "--"] } as NodeBinding;
+
+    expect(await adapter.launchHarness(binding, { name: "r01-qa" })).toEqual({
+      ok: false,
+      error: "launch_wrapper support unavailable; no agent started.",
+    });
+    expect(await adapter.launchHarness(binding, { name: "r01-qa", resumeToken: "thread-1" })).toEqual({
+      ok: false,
+      error: "launch_wrapper support unavailable; no agent started.",
+    });
+    expect(await adapter.launchHarness(binding, { name: "r01-qa", forkSource: { kind: "native_id", value: "parent-1" } })).toEqual({
+      ok: false,
+      error: "launch_wrapper support unavailable; no agent started.",
+    });
+    expect(await adapter.buildResumeCommand(binding, { name: "r01-qa", resumeToken: "thread-1" })).toEqual({
+      ok: false,
+      error: "launch_wrapper support unavailable; no agent started.",
+    });
+    expect(tmux.sendText).not.toHaveBeenCalled();
   });
 });

@@ -2,7 +2,6 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { Hono } from "hono";
 import type { StuckMessageSweeper } from "../src/domain/stuck-message-sweeper.js";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { coreSchema } from "../src/db/migrations/001_core_schema.js";
 import { bindingsSessionsSchema } from "../src/db/migrations/002_bindings_sessions.js";
@@ -26,6 +25,10 @@ import { transportRoutes } from "../src/routes/transport.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
 import { createFullTestDb } from "./helpers/test-app.js";
+import { ActivityGrantStore } from "../src/domain/activity-grants.js";
+import { RunnerChannel } from "../src/domain/runner-channel.js";
+import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function setupDb(): Database.Database {
   return createFullTestDb();
@@ -85,6 +88,38 @@ describe("transport routes", () => {
   afterEach(() => {
     db.close();
   });
+
+  it.each(["claude-code", "codex", "cursor", "hermes", "openclaw", "openclaw-gateway", "pi-tui", "terminal", "stub", "agy"])(
+    "%s stays typed by default and cannot acquire native operations without an actual capable run", async runtime => {
+      // The curated transport fixture excludes native outbox migrations; exercise the production schema here.
+      db.close(); db = createAllMigrationsTestDb();
+      rigRepo = new RigRepository(db); sessionRegistry = new SessionRegistry(db);
+      const rig = rigRepo.createRig("matrix"), node = rigRepo.addNode(rig.id, "worker", { runtime });
+      sessionRegistry.registerSession(node.id, "worker@matrix");
+      const grants = new ActivityGrantStore(db), outbox = new OutboxHandler(db), channel = new RunnerChannel(grants, outbox);
+      const effects: string[] = [];
+      const tmux = mockTmux({ sendText: async (_target, text) => { effects.push(text); return { ok: true }; },
+        sendKeys: async () => { effects.push("keys"); return { ok: true }; } });
+      tmux.deliveryGuard = new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name));
+      const transport = new SessionTransport({ db, rigRepo, sessionRegistry, tmuxAdapter: tmux, runnerChannel: channel });
+      expect(db.prepare("SELECT input_route FROM nodes WHERE id=?").get(node.id)).toEqual({ input_route: "typed" });
+      expect(grants.activeForNode(node.id)).toBeNull();
+      for (const kind of ["input", "wake", "cancel"] as const) expect(channel.capable(node.id, kind)).toBe(false);
+      for (const kind of ["input", "wake"] as const) expect(() => channel.admit(node.id, { outboxId: kind, senderSession: "sender", destinationSession: "worker@matrix",
+        body: "never offered", kind, inputRoute: "native", payload: kind === "wake" ? { question: "never offered" } : { text: "never offered" } })).toThrow(/capable/);
+      expect(outbox.runnerReceipts(node.id, "invented-run")).toEqual([]);
+      expect(() => channel.cancel(node.id, { requestId: "cancel-refusal", sender: "sender", destination: "worker@matrix",
+        target: { runId: "absent-hosted-run", nativeTurnId: "absent-invocation" } }))
+        .toThrow(expect.objectContaining({ code: "runner_unavailable", status: 409 }));
+      expect(outbox.runnerReceipt("cancel-refusal")).toBeNull();
+      db.prepare("UPDATE nodes SET input_route='native' WHERE id=?").run(node.id);
+      const result = await transport.send("worker@matrix", "never typed", { deliveryId: "native-refusal", actorSession: "sender" });
+      expect(result.ok).toBe(false);
+      expect(outbox.runnerReceipt("native-refusal")).toBeNull();
+      expect(effects).toEqual([]);
+      // This unavailable-run test creates no host-pane/PID grant or fake native consumer for a raw TUI.
+      expect(db.prepare("SELECT COUNT(*) AS n FROM activity_grants WHERE node_id=?").get(node.id)).toEqual({ n: 0 });
+    });
 
   function seedRig() {
     const rig = rigRepo.createRig("my-rig");
@@ -292,6 +327,42 @@ describe("transport routes", () => {
   //    RESOLVED recipient (the schema's typed+indexed destination_session + per-row delivery_state is a
   //    per-recipient design; a TargetSpec would poison the typed column). Same downstream-of-derivation
   //    shape as /send. ──
+  it("broadcast records an unconfirmed submission after paste as indeterminate", async () => {
+    seedRig();
+    migrate(db, [outboxEntriesSchema]);
+    db.exec("ALTER TABLE outbox_entries ADD COLUMN identity_provenance TEXT");
+    const transport = new SessionTransport({ db, rigRepo, sessionRegistry, tmuxAdapter: mockTmux({
+      sendKeys: async () => ({ ok: false as const, code: "session_not_found", message: "Enter result lost" }),
+    }) });
+    const app = createApp({ sessionTransport: transport, outboxHandler: new OutboxHandler(db) });
+    const res = await app.request("/api/transport/broadcast", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@my-rig" },
+      body: JSON.stringify({ sessions: ["dev-impl@my-rig"], text: "team update" }),
+    });
+    const body = await res.json();
+    expect(body.results[0]).toMatchObject({ ok: false, inputPhase: "written" });
+    expect(outboxRows().map(row => row["delivery_state"])).toEqual(["indeterminate"]);
+  });
+  it("broadcast distinguishes a lost text-write result from another recipient's successful send", async () => {
+    seedRig();
+    migrate(db, [outboxEntriesSchema]);
+    db.exec("ALTER TABLE outbox_entries ADD COLUMN identity_provenance TEXT");
+    const transport = new SessionTransport({ db, rigRepo, sessionRegistry, tmuxAdapter: mockTmux({
+      sendText: async target => target.includes("dev-qa")
+        ? { ok: false as const, code: "session_not_found", message: "paste result lost" }
+        : { ok: true as const },
+    }) });
+    const app = createApp({ sessionTransport: transport, outboxHandler: new OutboxHandler(db) });
+    const res = await app.request("/api/transport/broadcast", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@my-rig" },
+      body: JSON.stringify({ rig: "my-rig", text: "team update" }),
+    });
+    const body = await res.json();
+    expect(body.results.find((result: { sessionName: string }) => result.sessionName === "dev-qa@my-rig"))
+      .toMatchObject({ ok: false, inputPhase: "attempted" });
+    expect(Object.fromEntries(outboxRows().map(row => [row["destination_session"], row["delivery_state"]])))
+      .toEqual({ "dev-impl@my-rig": "delivered", "dev-qa@my-rig": "indeterminate" });
+  });
   it("A3b — a broadcast auto-records N rows, one per RESOLVED recipient (sender=derived, provenance=transport:v1, destination=each session, never the TargetSpec)", async () => {
     seedRig();
     const res = await sendApp().request("/api/transport/broadcast", {
@@ -349,6 +420,36 @@ describe("transport routes", () => {
       expect(row["sender_session"]).toBe("orch@my-rig");
       expect(row["sender_session"]).not.toContain("mallory");
     }
+  });
+
+  it("a header-LESS broadcast carries the delivered-unsigned notice only when something was sent", async () => {
+    seedRig();
+    const post = (body: Record<string, unknown>) => sendApp().request("/api/transport/broadcast", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" }, // no X-OpenRig-Session
+      body: JSON.stringify(body),
+    });
+    const missed = (await (await post({ rig: "no-such-rig", text: "hi" })).json()) as { sent: number; warning?: string };
+    expect(missed.sent).toBe(0);
+    expect(missed.warning).toBeUndefined();
+    const sent = (await (await post({ rig: "my-rig", text: "hi" })).json()) as { sent: number; warning?: string };
+    expect(sent.sent).toBeGreaterThan(0);
+    expect(sent.warning).toContain("Delivered without sender identity");
+  });
+
+  it.each([
+    [{ total: 2, sent: 0, retained: 2, failed: 0, results: [] }, "Held for delivery without sender identity"],
+    [{ total: 2, sent: 1, retained: 1, failed: 0, results: [] }, "Delivered without sender identity"],
+  ])("a header-LESS broadcast still advises signing when recipients retain the text (%#)", async (result, notice) => {
+    const app = createApp({ sessionTransport: { broadcast: async () => result } as unknown as SessionTransport });
+    const res = await app.request("/api/transport/broadcast", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" }, // no X-OpenRig-Session
+      body: JSON.stringify({ rig: "my-rig", text: "hi" }),
+    });
+    const body = (await res.json()) as { warning?: string };
+    expect(body.warning).toContain(notice);
+    expect(body.warning).toContain("Follow up and sign it");
   });
 
   it("A3b — a header-LESS broadcast auto-records NO rows (no derived sender to attribute)", async () => {
@@ -483,6 +584,26 @@ describe("transport routes", () => {
     expect((await res.json()).reason).toBe("target_needs_input");
   });
 
+  it("POST /send to a Claude seat whose recorded pane is gone returns 409 and names the repair, not a 500", async () => {
+    const { node1 } = seedRig();
+    sessionRegistry.updateBinding(node1.id, { tmuxSession: "dev-impl@my-rig", tmuxPane: "%1" });
+    const sendText = vi.fn(async () => ({ ok: true as const }));
+    // The seat was resumed by hand in its session, so the session's only pane is a new one.
+    const tmux = { ...mockTmux({ sendText }), listPanes: async () => [{ id: "%7" }] } as unknown as TmuxAdapter;
+    const transport = new SessionTransport({ db, rigRepo, sessionRegistry, tmuxAdapter: tmux });
+    const app = createApp({ sessionTransport: transport });
+    const res = await app.request("/api/transport/send", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session: "dev-impl@my-rig", text: "status?" }),
+    });
+    expect(res.status).toBe(409);
+    const body = await res.json();
+    expect(body).toMatchObject({ ok: false, sent: false, reason: "target_runtime_conflict" });
+    expect(body.error).toContain("The session does not have the expected bound pane. No text was sent.");
+    expect(body.error).toContain("rig reconcile-session dev-impl@my-rig");
+    expect(sendText).not.toHaveBeenCalled();
+  });
+
   // OPR.0.4.1.10 — the route rejects contradictory / unauditable override requests before transport.
   it("POST /send rejects --dangerously-interact + --wait-for-idle with 400", async () => {
     seedRig();
@@ -568,33 +689,49 @@ describe("transport routes", () => {
     expect(sendTextSpy).not.toHaveBeenCalled();
   });
 
-  it("POST /send maps wait timeout to 409 without sending text", async () => {
+  it.each([0, 5])("POST /send maps wait timeout to 409 without sending text (capture cost %ims)", async (captureCostMs) => {
     seedRig();
-    const sendTextSpy = vi.fn(async () => ({ ok: true as const }));
-    const tmux = mockTmux({
-      capturePaneContent: async () => "Working on task...\n⠋ Processing\nesc to interrupt",
-      sendText: sendTextSpy,
-    });
-    const transport = new SessionTransport({
-      db,
-      rigRepo,
-      sessionRegistry,
-      tmuxAdapter: tmux,
-      waitForIdlePollMs: 1,
-    });
-    const app = createApp({ sessionTransport: transport });
+    // Test expiry after a completed busy observation, independently of runner speed.
+    // Match the one-millisecond domain tests: advance the deadline and race timer only at the poll.
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      const sendTextSpy = vi.fn(async () => ({ ok: true as const }));
+      const tmux = mockTmux({
+        capturePaneContent: async () => {
+          const end = performance.now() + captureCostMs;
+          while (performance.now() < end) { /* controlled classification CPU cost */ }
+          return "Working on task...\n⠋ Processing\nesc to interrupt";
+        },
+        sendText: sendTextSpy,
+      });
+      const sleep = vi.fn(async (ms: number) => { await vi.advanceTimersByTimeAsync(ms); });
+      const transport = new SessionTransport({
+        db,
+        rigRepo,
+        sessionRegistry,
+        tmuxAdapter: tmux,
+        sleep,
+        waitForIdlePollMs: 1,
+      });
+      const app = createApp({ sessionTransport: transport });
 
-    const res = await app.request("/api/transport/send", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ session: "dev-impl@my-rig", text: "hello", waitForIdleMs: 1 }),
-    });
-    expect(res.status).toBe(409);
-    const body = await res.json();
-    expect(body.ok).toBe(false);
-    expect(body.reason).toBe("wait_for_idle_timeout");
-    expect(body.sent).toBe(false);
-    expect(sendTextSpy).not.toHaveBeenCalled();
+      const res = await app.request("/api/transport/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session: "dev-impl@my-rig", text: "hello", waitForIdleMs: 1 }),
+      });
+      expect(res.status).toBe(409);
+      const body = await res.json();
+      expect(body.ok).toBe(false);
+      expect(body.reason).toBe("wait_for_idle_timeout");
+      expect(body.sent).toBe(false);
+      expect(body.activity?.state).toBe("running");
+      expect(body.waitedMs).toBe(1);
+      expect(sleep).toHaveBeenCalledExactlyOnceWith(1);
+      expect(sendTextSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("POST /send with ambiguous session returns 409", async () => {

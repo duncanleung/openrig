@@ -1,7 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
@@ -9,6 +7,8 @@ import { runWakeLadderTick, queueRecoveryOwnsWake, WAKE_SUSPEND_OVERRIDE_ENV } f
 import { lastMeaningfulTransition } from "../src/domain/queue-waiting.js";
 import { recoveryTag } from "../src/domain/queue-recovery.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { expectSameBytes } from "./helpers/same-bytes.js";
 
 describe("waiting face names the next action the existing ladder can actually take", () => {
   let db: Database.Database, queue: QueueRepository, sends: string[];
@@ -18,7 +18,7 @@ describe("waiting face names the next action the existing ladder can actually ta
     vi.stubEnv("OPENRIG_QUEUE_WAKE_RETRY_INTERVAL_SECONDS", "300");
     vi.stubEnv("OPENRIG_QUEUE_WAKE_RETRY_CAP", "3");
     vi.stubEnv("OPENRIG_QUEUE_WAKE_UNCONFIRMED_WINDOW_MINUTES", "30");
-    db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     db.prepare("INSERT INTO rigs (id,name) VALUES ('r','rig')").run(); sends = [];
     queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true, transport: { send: async target => {
       sends.push(target); return target === "healthy@rig" ? { ok: true, verified: true } : { ok: false, error: "synthetic unavailable" };
@@ -42,7 +42,7 @@ describe("waiting face names the next action the existing ladder can actually ta
     expect(view(good).nextBackstop).toMatchObject({ mechanism: "queue-stuck-sweep:unclaimed", dueAt: "2026-09-08T01:00:00.000Z" });
     expect(view(failed).nextBackstop).toMatchObject({ owner: "worker@rig", mechanism: "queue-wake-ladder:retry", dueAt: "2026-09-08T00:05:00.000Z" });
     expect(view(failed).laterBackstop?.mechanism).toBe("queue-stuck-sweep:unclaimed");
-    const snapshot = db.serialize(); view(failed); view(failed); expect(db.serialize()).toEqual(snapshot);
+    const snapshot = db.serialize(); view(failed); view(failed); expectSameBytes(db.serialize(), snapshot);
     const before = sends.length; advance(299); expect((await tick()).actions).toEqual([]); expect(sends).toHaveLength(before);
     advance(2); expect((await tick()).actions).toContainEqual({ qitemId: failed, action: "retry", target: "worker@rig" });
     expect(sends).toHaveLength(before + 1);
@@ -195,5 +195,60 @@ describe("waiting face names the next action the existing ladder can actually ta
     // A blocker change writes the epoch as a wake-now marker: due now.
     jobs.updateSchedule(job.jobId, job.specYaml, 600, new Date(0).toISOString());
     expect(view(row.qitemId).nextBackstop.dueAt).toBe("2026-09-08T00:00:00.000Z");
+  });
+
+  it("shows the owner, progress and backstop of a blocker with a custom queue ID", async () => {
+    const blocker = await queue.create({ qitemId: "custom-blocker", sourceSession: "owner@rig", destinationSession: "healthy@rig", body: "Resolve dependency", nudge: false });
+    const row = await queue.create({ sourceSession: "owner@rig", destinationSession: "worker@rig", body: "Wait for dependency", nudge: false });
+    await queue.claim({ qitemId: blocker.qitemId, destinationSession: "healthy@rig" });
+    await queue.update({ qitemId: row.qitemId, actorSession: "worker@rig", state: "blocked", blockedOn: blocker.qitemId });
+    advance(1);
+    await queue.update({ qitemId: blocker.qitemId, actorSession: "healthy@rig", transitionNote: "Dependency progress" });
+    const waiting = view(row.qitemId);
+    expect(waiting.blocker).toEqual({ ref: "custom-blocker", owner: "healthy@rig", state: "in-progress" });
+    expect(waiting.liveness.subject).toBe("healthy@rig");
+    expect(waiting.lastMeaningfulChange).toEqual(lastMeaningfulTransition(db, blocker.qitemId));
+    expect(waiting.nextBackstop).toMatchObject({ owner: "healthy@rig", mechanism: "blocker-transition / queue-stuck-sweep" });
+    await queue.update({ qitemId: blocker.qitemId, actorSession: "healthy@rig", state: "done", closureReason: "no-follow-on" });
+    expect(queue.getByIdOrThrow(row.qitemId)).toMatchObject({ state: "pending", blockedOn: null });
+  });
+
+  it.each(["external:vendor", "auth:vendor", "fold:vendor"])("keeps %s as a typed gate when an item has the same ID", async (gate) => {
+    await queue.create({ qitemId: gate, sourceSession: "owner@rig", destinationSession: "healthy@rig", body: "Unrelated item", nudge: false });
+    const row = await queue.create({ sourceSession: "owner@rig", destinationSession: "worker@rig", body: "Wait for gate", nudge: false });
+    await queue.update({ qitemId: row.qitemId, actorSession: "worker@rig", state: "blocked", blockedOn: gate });
+    expect(view(row.qitemId).blocker).toEqual({ ref: gate, owner: null, state: null });
+    expect(view(row.qitemId).liveness.subject).toBe(gate);
+    expect(view(row.qitemId).nextBackstop).toMatchObject({ mechanism: "UNVERIFIED: no timed backstop", dueAt: null });
+  });
+
+  it("refuses a park on a custom blocker that already finished, and a row parked on one earlier promises no transition wake", async () => {
+    const blocker = await queue.create({ qitemId: "finished-blocker", sourceSession: "owner@rig", destinationSession: "healthy@rig", body: "Finished dependency", nudge: false });
+    await queue.update({ qitemId: blocker.qitemId, actorSession: "healthy@rig", state: "done", closureReason: "no-follow-on" });
+    const row = await queue.create({ sourceSession: "owner@rig", destinationSession: "worker@rig", body: "Wait for dependency", nudge: false });
+    // #4868: a custom id is looked up like a qitem- id, so the park on the finished row is refused.
+    expect(() => queue.update({ qitemId: row.qitemId, actorSession: "worker@rig", state: "blocked", blockedOn: blocker.qitemId }))
+      .toThrow(expect.objectContaining({ code: "blocker_not_live" }));
+    // A row parked on it before that check still reads with no timed backstop.
+    db.prepare("UPDATE queue_items SET state = 'blocked', blocked_on = ? WHERE qitem_id = ?").run(blocker.qitemId, row.qitemId);
+    expect(view(row.qitemId).blocker).toEqual({ ref: blocker.qitemId, owner: "healthy@rig", state: "done" });
+    expect(view(row.qitemId).nextBackstop).toMatchObject({ mechanism: "UNVERIFIED: no timed backstop", dueAt: null });
+  });
+
+  it("#2739: a claimed row parked with no wake reads as having no timed backstop, and a later wake on the same blocker arms one it shows", async () => {
+    const row = await queue.create({ sourceSession: "owner@rig", destinationSession: "worker@rig", body: "park-without-wake repro", nudge: false });
+    await queue.claim({ qitemId: row.qitemId, destinationSession: "worker@rig" });
+    await queue.update({ qitemId: row.qitemId, actorSession: "worker@rig", state: "blocked", blockedOn: "external:some-gate",
+      transitionNote: "parked without a wake" } as never);
+    expect(view(row.qitemId).nextBackstop).toMatchObject({ mechanism: "UNVERIFIED: no timed backstop", dueAt: null });
+    expect(queue.getParkWakeStatus(row.qitemId)).toBeNull();
+
+    // The reporter's second call: the same blocker, now with a wake.
+    await queue.update({ qitemId: row.qitemId, actorSession: "worker@rig", state: "blocked", blockedOn: "external:some-gate",
+      wakeAfterSeconds: 600, transitionNote: "adding a wake later" } as never);
+    const wake = queue.getParkWakeStatus(row.qitemId);
+    expect(wake).toMatchObject({ kind: "timer" });
+    expect(new WatchdogJobsRepository(db).getById(wake!.ref)).toMatchObject({ state: "active", intervalSeconds: 600 });
+    expect(view(row.qitemId).nextBackstop).toMatchObject({ mechanism: `watchdog:${wake!.ref}`, intervalSeconds: 600, dueAt: "2026-09-08T00:10:00.000Z" });
   });
 });

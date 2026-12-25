@@ -10,10 +10,16 @@ import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
-import { operationalLaunchArgs } from "../src/adapters/kernel-authority.js";
+import { operationalLaunchArgs, teamRosterEditRules } from "../src/adapters/kernel-authority.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
+import { codexCommandResumeToken } from "../src/domain/native-process-lineage.js";
 import type { NodeBinding, RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 
 const dbs: ReturnType<typeof createFullTestDb>[] = [];
 afterEach(() => { for (const db of dbs.splice(0)) db.close(); vi.unstubAllEnvs(); });
@@ -28,6 +34,29 @@ function fixture(runtime: string, name = "workshop") {
     launchPosture: "floor" } as NodeBinding;
   return { db, rigRepo, rig, node, store, registry, session, binding };
 }
+
+describe.each(["omp", "omp-tui"])("%s approval policy", runtime => {
+  it.each(["kernel", "workshop"])("keeps the floor in %s unless a policy is configured", rigName => {
+    const { store, node, rig, rigRepo, binding } = fixture(runtime, rigName);
+    vi.stubEnv("OPENRIG_YOLO", "1");
+
+    expect(store.apply(binding, runtime)).toMatchObject({ kernelAuthority: false, launchPosture: "floor" });
+    expect(store.resolve(node.id, runtime)).toMatchObject({
+      effectiveMode: "always-ask", source: "system_default", launchPosture: "floor",
+    });
+
+    rigRepo.setRigPermissionPolicy(rig.id, "builtin:yolo");
+    expect(store.resolve(node.id, runtime)).toMatchObject({
+      effectiveMode: "yolo", source: "rig_spec", launchPosture: "full_bypass",
+    });
+
+    rigRepo.setNodePermissionPolicy(node.id, "builtin:locked");
+    expect(store.resolve(node.id, runtime)).toMatchObject({
+      effectiveMode: "always-ask", source: "member_spec", launchPosture: "floor",
+    });
+  });
+});
+
 function transport() {
   const send = vi.fn(async () => ({ ok: false as const, message: "inert boundary" }));
   const tmux = { sendShellCommand: send, sendText: send } as unknown as TmuxAdapter;
@@ -46,6 +75,11 @@ function assertDefault(cmd: string, runtime: string) {
     expect(settings.permissions.allow).toContain("Bash(npm test:*)");
     expect(settings.permissions.allow).not.toContain("Bash(tmux:*)");
     expect(settings.permissions.allow).not.toContain("Bash(node:*)");
+    // Operator-approved seat prompt allow-list (read-only entries).
+    expect(settings.permissions.allow).toContain("Read(**/.env.local.example)");
+    expect(settings.permissions.allow).toContain("Read(**/.env.local.sample)");
+    expect(settings.permissions.allow).toContain("Read(**/RECAP.md)");
+    expect(settings.permissions.allow).toContain("Bash(rig queue list*)");
     expect(settings.permissions.ask).toBeUndefined();
     expect(settings.hooks.PreToolUse).toHaveLength(1);
     expect(settings.hooks.PreToolUse[0].matcher).toBe("Bash");
@@ -61,9 +95,11 @@ function assertDefault(cmd: string, runtime: string) {
   }
 }
 describe("team launch permission defaults", () => {
-  for (const runtime of ["claude-code", "codex"]) for (const mode of ["fresh", "resume", "fork"] as const) {
-    it(`${runtime} ${mode}: default reaches real launch command without permission files`, async () => {
-      const f = fixture(runtime), t = transport(), b = f.store.apply(f.binding, runtime);
+  for (const runtime of ["claude-code", "codex"]) for (const mode of ["fresh", "resume", "fork"] as const) for (const policy of [null, "builtin:standard", "builtin:open"]) {
+    it(`${runtime} ${mode}${policy ? ` with ${policy} recorded` : ""}: default reaches real launch command without permission files`, async () => {
+      const f = fixture(runtime), t = transport();
+      if (policy) f.db.prepare("UPDATE rigs SET permission_policy=? WHERE id=?").run(policy, f.rig.id);
+      const b = f.store.apply(f.binding, runtime);
       const adapter = runtime === "claude-code" ? new ClaudeCodeAdapter(t) : new CodexRuntimeAdapter(t);
       await adapter.launchHarness(b, { name: f.session.sessionName,
         ...(mode === "resume" ? { resumeToken: "original" } : {}),
@@ -76,7 +112,7 @@ describe("team launch permission defaults", () => {
   for (const runtime of ["claude-code", "codex"]) {
     it(`${runtime}: authored rig/member choices including none take precedence`, () => {
       const f = fixture(runtime);
-      for (const policy of ["none", "builtin:locked", "builtin:standard", "builtin:yolo", "policy/custom.md"]) {
+      for (const policy of ["none", "builtin:locked", "builtin:yolo", "builtin:auto", "policy/custom.md"]) {
         for (const table of ["rigs", "nodes"]) {
           f.db.prepare(`UPDATE ${table} SET permission_policy=? WHERE id=?`).run(policy, table === "rigs" ? f.rig.id : f.node.id);
           expect(f.store.apply(f.binding, runtime)).toMatchObject({ teamPermissionDefault: false });
@@ -84,6 +120,30 @@ describe("team launch permission defaults", () => {
         }
       }
       expect(f.store.apply(f.binding, runtime)).toMatchObject({ teamPermissionDefault: true });
+    });
+    it(`${runtime}: a recorded standard or open keeps the team default, and the member's own choice decides over the rig's`, () => {
+      const f = fixture(runtime);
+      const set = (table: "rigs" | "nodes", policy: string | null) =>
+        f.db.prepare(`UPDATE ${table} SET permission_policy=? WHERE id=?`).run(policy, table === "rigs" ? f.rig.id : f.node.id);
+      for (const policy of ["builtin:standard", "builtin:open"]) {
+        for (const table of ["rigs", "nodes"] as const) {
+          set(table, policy);
+          expect(f.store.apply(f.binding, runtime)).toMatchObject({ teamPermissionDefault: true });
+          set(table, null);
+        }
+      }
+      // A member's locked, none or custom policy wins over the rig's standard; a member's standard wins over the rig's locked.
+      set("rigs", "builtin:standard");
+      for (const member of ["builtin:locked", "none", "policy/custom.md"]) {
+        set("nodes", member);
+        expect(f.store.apply(f.binding, runtime)).toMatchObject({ teamPermissionDefault: false });
+      }
+      set("rigs", "builtin:locked");
+      set("nodes", "builtin:open");
+      expect(f.store.apply(f.binding, runtime)).toMatchObject({ teamPermissionDefault: true });
+      // An explicit seat choice still replaces it.
+      f.store.write(f.node.id, { runtime: runtime as "codex" | "claude-code", mode: runtime === "codex" ? "floor" : "plan" }, "person", "selected");
+      expect(f.store.apply(f.binding, runtime)).toMatchObject({ teamPermissionDefault: false });
     });
     it(`${runtime}: an explicit seat choice overrides a stale team marker`, () => {
       const f = fixture(runtime);
@@ -111,6 +171,13 @@ describe("team launch permission defaults", () => {
       await (RestoreOrchestrator.prototype as any).attemptResume.call(ctx, f.node.id, f.session.sessionName,
         runtime === "codex" ? "codex_id" : "claude_id", "original", "/inert", null, "model", "floor");
       assertDefault(t.send.mock.calls[0]![1], runtime);
+      if (runtime === "codex") {
+        const command = t.send.mock.calls[0]![1];
+        // A spaced team workspace must not hide the conversation in an unquoted process line.
+        expect(codexCommandResumeToken(command.replace(/'/g, ""))).toBe("original");
+        expect(command).toContain("resume 'original' --add-dir '/configured/work space' --add-dir '/configured/shared/rigs/workshop/state/dev'");
+        expect(t.prepareTeamWorkspace).toHaveBeenCalledExactlyOnceWith(f.session.sessionName);
+      }
     });
   }
   it("named Codex profiles, kernel, Pi and terminal keep their previous path", () => {
@@ -120,6 +187,22 @@ describe("team launch permission defaults", () => {
     for (const runtime of ["pi", "terminal"]) expect(f.store.apply(f.binding, runtime)).toMatchObject({ teamPermissionDefault: false });
     const kernel = fixture("codex", "kernel");
     expect(kernel.store.apply(kernel.binding, "codex")).toMatchObject({ teamPermissionDefault: false, kernelAuthority: true, launchPosture: "full_bypass" });
+  });
+  it("a recorded standard leaves the kernel's seats, a named Codex profile and a Claude seat's own rules as they were", () => {
+    for (const runtime of ["codex", "claude-code"]) {
+      const kernel = fixture(runtime, "kernel");
+      kernel.db.prepare("UPDATE rigs SET permission_policy='builtin:standard' WHERE id=?").run(kernel.rig.id);
+      expect(kernel.store.apply(kernel.binding, runtime)).toMatchObject({ teamPermissionDefault: false, kernelAuthority: false });
+    }
+    const codex = fixture("codex");
+    codex.db.prepare("UPDATE rigs SET permission_policy='builtin:standard' WHERE id=?").run(codex.rig.id);
+    codex.db.prepare("UPDATE nodes SET codex_config_profile='chosen' WHERE id=?").run(codex.node.id);
+    expect(codex.store.apply(codex.binding, "codex")).toMatchObject({ teamPermissionDefault: false });
+    // A seat's own native rules may be the policy applied, so they keep their meaning alone.
+    const claude = fixture("claude-code");
+    claude.db.prepare("UPDATE rigs SET permission_policy='builtin:standard' WHERE id=?").run(claude.rig.id);
+    claude.db.prepare("UPDATE nodes SET claude_permissions_json=? WHERE id=?").run(JSON.stringify({ allow: ["Bash(rig ps *)"], deny: [] }), claude.node.id);
+    expect(claude.store.apply(claude.binding, "claude-code")).toMatchObject({ teamPermissionDefault: false, claudePermissions: { allow: ["Bash(rig ps *)"] } });
   });
   it("an unavailable default lookup keeps existing behavior", () => {
     const f = fixture("codex"), prepare = f.db.prepare.bind(f.db);
@@ -134,5 +217,58 @@ describe("team launch permission defaults", () => {
     expect(operationalLaunchArgs("claude-code", { teamPermissionDefault: true, permissionMode: "plan" } as any)).toEqual(["--disallowedTools", "AskUserQuestion"]);
     const choice = { teamPermissionDefault: true, launchPosture: "full_bypass", nonInterruptive: true } as any;
     expect(operationalLaunchArgs("claude-code", choice)).toEqual(["--settings", '{"skipDangerousModePermissionPrompt":true}', "--disallowedTools", "AskUserQuestion"]);
+  });
+  // A starter or factory lead writes its team's roster (<workspace.root>/rosters/<rig>.json) with its file tool at first start, as
+  // its guidance says. The launch itself adds that rule (teamRosterEditRules, #4806): the roster folder's JSON files, as Claude
+  // Code's absolute-path rule (//path; Edit covers Write), on the team default only. It replaced this line's wider folder rule in
+  // the team's settings list, so those settings carry no Edit or Write rule of their own.
+  it("a team's Claude seats may write the team roster under workspace.root, and only there", () => {
+    vi.stubEnv("OPENRIG_WORKSPACE_ROOT", "/w/space");
+    const allow = (choice: Record<string, unknown>) => {
+      const args = operationalLaunchArgs("claude-code", { managedCompaction: false, ...choice } as any);
+      return (JSON.parse(args[args.indexOf("--settings") + 1]!) as { permissions: { allow: string[] } }).permissions.allow;
+    };
+    const team = allow({ teamPermissionDefault: true, launchPosture: "floor" });
+    expect(team.filter((rule) => /^(Edit|Write)\b/.test(rule))).toEqual([]);
+    expect(teamRosterEditRules({ teamPermissionDefault: true, launchPosture: "floor" } as any, "/w/space")).toEqual(["Edit(//w/space/rosters/*.json)"]);
+    // The kernel keeps its own unscoped Edit and Write, without the team's rule.
+    expect(teamRosterEditRules({ kernelAuthority: true } as any, "/w/space")).toEqual([]);
+  });
+  // Press on by default: an installed Press duty runs through the bundled digests script's own writer
+  // operations without a prompt each time. Exactly the daily post's and the front page's draft and write, by the vendored
+  // plugin's absolute path, beside the roster rule; never node itself or a wildcard command.
+  it("a team's Claude seats may draft and write the Press with the bundled digests script, and nothing wider", () => {
+    const home = mkdtempSync(join(tmpdir(), "press-allow-"));
+    vi.stubEnv("OPENRIG_HOME", home);
+    vi.stubEnv("OPENRIG_WORKSPACE_ROOT", "/w/space");
+    const plugin = join(home, "plugins", "openrig-core");
+    mkdirSync(join(plugin, ".claude-plugin"), { recursive: true });
+    writeFileSync(join(plugin, ".claude-plugin", "plugin.json"), "{}");
+    const allow = (choice: Record<string, unknown>) => {
+      const args = operationalLaunchArgs("claude-code", { managedCompaction: false, ...choice } as any);
+      return (JSON.parse(args[args.indexOf("--settings") + 1]!) as { permissions: { allow: string[] } }).permissions.allow;
+    };
+    const team = () => allow({ teamPermissionDefault: true, launchPosture: "floor" });
+    const press = (rules: string[]) => rules.filter((rule) => rule.includes("digests.mjs"));
+    // Digests left out (skills.core_leave_out): no script, no rule.
+    expect(press(team())).toEqual([]);
+    const script = join(plugin, "skills", "digests", "scripts", "digests.mjs");
+    mkdirSync(join(plugin, "skills", "digests", "scripts"), { recursive: true });
+    writeFileSync(script, "");
+    const ops = ["draft post", "write post", "draft journal", "write journal", "draft front-page", "write front-page"];
+    // Each operation with its arguments (the duty's `draft post --pod dev`) and bare, as a lead runs one by hand.
+    const expected = [...new Set([script, realpathSync(script)])].flatMap((at) => ops.flatMap((op) => [`Bash(node ${at} ${op})`, `Bash(node ${at} ${op} *)`]));
+    expect(press(team())).toEqual(expected);
+    // Nothing wider: no rule for node itself, as either spelling.
+    expect(team().filter((rule) => ["Bash(node:*)", "Bash(node *)", "Bash(node)"].includes(rule))).toEqual([]);
+    // The roster rule comes with the launch now (teamRosterEditRules), not this list; the kernel's list is its own.
+    expect(team().filter((rule) => /^(Edit|Write)\b/.test(rule))).toEqual([]);
+    expect(allow({ kernelAuthority: true }).filter((rule) => expected.includes(rule))).toEqual([]);
+    // The session hook leaves these to Claude's own rules (no ask), as it does any other command it doesn't list.
+    const hook = createRequire(import.meta.url)(fileURLToPath(new URL("../assets/claude-team-permissions.cjs", import.meta.url)));
+    const command = `node ${script} draft post > draft.json`;
+    expect(hook.decide(command, hook.teamPolicy(command, {}, () => false))).toBeUndefined();
+    const bare = `node ${script} draft post`;
+    expect(hook.decide(bare, hook.teamPolicy(bare, {}, () => false))).toBeUndefined();
   });
 });

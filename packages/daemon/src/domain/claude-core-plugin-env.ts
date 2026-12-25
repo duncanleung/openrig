@@ -1,18 +1,21 @@
 import { existsSync, realpathSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import type Database from "better-sqlite3";
 import { getDefaultOpenRigPath } from "../openrig-compat.js";
 import type { SeatEnv } from "./seat-env.js";
+import { homePluginPath } from "./builtin-startup-files.js";
+import { readPlatformEnv } from "./platform-env.js";
 
 // What a Claude seat needs so it loads the vendored openrig-core plugin (its refocus, compaction-restore and
-// activity hooks). Claude reads CLAUDE_CODE_PLUGIN_DIRS, a colon-separated list, so this has to be the vendored copy
+// activity hooks). Claude reads CLAUDE_CODE_PLUGIN_DIRS with the native path delimiter, so this has to be the vendored copy
 // under the OpenRig home: the copy projected into a seat's folder is named `shared:openrig-core`, and the colon splits
 // it in two. It is an env var, not a launch argument, so the seat's process identity is unchanged. Claude Code reads it
 // from v2.1.280; an older Claude ignores it and the hooks stay unloaded there.
 //
 // Only a seat whose resolved plugin selection includes the shipped plugin gets it. That is the plugin's resolved
 // location, which is what the profile resolver gives for every way of selecting it (`openrig-core`, `shared:openrig-core`,
-// a resource of another name that points at the vendored copy); a seat that selected nothing is launched as before.
+// a resource of another name that points at the vendored copy); a seat that selected nothing is launched as before, and
+// the rig preflight names it with the line that selects the plugin (rigspec-preflight.ts, missingCorePluginWarning).
 //
 // The value is added to the seat's declared environment (its spec's `env:` and a one-off `rig up --env`), so every path
 // that already carries that environment carries this: fresh launch, restore, handover successor and the managed `env -i`
@@ -34,16 +37,29 @@ export function vendoredCorePluginDir(pluginsDir: string = getDefaultOpenRigPath
 
 function canonical(path: string): string {
   const absolute = resolve(path);
-  try { return realpathSync(absolute); } catch { return absolute; }
+  let resolved = absolute;
+  try { resolved = process.platform === "win32" ? realpathSync.native(absolute) : realpathSync(absolute); } catch { /* Compare the absolute spelling when not yet present. */ }
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
-/** The resolved plugin locations in a node's persisted startup context (what the profile resolver selected for it). */
-export function pluginPathsOf(entries: ReadonlyArray<{ category: string; absolutePath: string }>): string[] {
-  return entries.filter((entry) => entry.category === "plugin").map((entry) => entry.absolutePath);
+/** Claude ignores relative environment entries. Callers resolving argv entries use the launch cwd. */
+export function includesPluginDir(paths: readonly string[], dir: string): boolean {
+  const want = canonical(dir);
+  return paths.some((entry) => isAbsolute(entry) && canonical(entry) === want);
+}
+
+/** The resolved plugin locations in a node's persisted startup context (what the profile resolver selected for it). A
+ *  plugin selected under the OpenRig home (`openrig-home:`) is read in `openrigHome`, the running home by default, so a
+ *  home that moved still names its own plugins. */
+export function pluginPathsOf(
+  entries: ReadonlyArray<{ category: string; absolutePath: string; resourcePath?: string | null; sourcePath?: string | null }>,
+  openrigHome?: string,
+): string[] {
+  return entries.filter((entry) => entry.category === "plugin").map((entry) => homePluginPath(entry, openrigHome));
 }
 
 /** The plugin locations the node's last launch resolved, or undefined when none were saved (or they can't be read). */
-export function persistedPluginPaths(db: Database.Database, nodeId: string): string[] | undefined {
+export function persistedPluginPaths(db: Database.Database, nodeId: string, openrigHome?: string): string[] | undefined {
   try {
     const row = db.prepare("SELECT projection_entries_json FROM node_startup_context WHERE node_id = ?")
       .get(nodeId) as { projection_entries_json: string } | undefined;
@@ -51,7 +67,7 @@ export function persistedPluginPaths(db: Database.Database, nodeId: string): str
     const entries = JSON.parse(row.projection_entries_json) as unknown;
     return Array.isArray(entries) ? pluginPathsOf(entries.filter((e): e is { category: string; absolutePath: string } =>
       typeof e === "object" && e !== null && typeof (e as { category?: unknown }).category === "string"
-      && typeof (e as { absolutePath?: unknown }).absolutePath === "string")) : undefined;
+      && typeof (e as { absolutePath?: unknown }).absolutePath === "string"), openrigHome) : undefined;
   } catch {
     return undefined;
   }
@@ -77,7 +93,7 @@ export function seatCorePluginDir(
   if (node.runtime !== "claude-code") return undefined;
   const dir = vendoredCorePluginDir(pluginsDir);
   if (!dir) return undefined;
-  const paths = selectedPaths ?? persistedPluginPaths(db, node.id) ?? [];
+  const paths = selectedPaths ?? persistedPluginPaths(db, node.id, pluginsDir ? dirname(pluginsDir) : undefined) ?? [];
   return selectedCorePluginDir(paths, pluginsDir);
 }
 
@@ -98,12 +114,20 @@ export function seatCodexCorePluginDir(
   if (node.runtime !== "codex") return undefined;
   const dir = vendoredCorePluginDir(pluginsDir);
   if (!dir) return undefined;
-  return selectedCorePluginDir(selectedPaths ?? persistedPluginPaths(db, node.id) ?? [], pluginsDir);
+  return selectedCorePluginDir(selectedPaths ?? persistedPluginPaths(db, node.id, pluginsDir ? dirname(pluginsDir) : undefined) ?? [], pluginsDir);
 }
 
 /** The seat's declared env with the vendored plugin added after any list the seat declared itself. */
 export function withCorePlugin(seatEnv: SeatEnv, dir: string | undefined): SeatEnv {
   return withPluginDirs(seatEnv, [dir]);
+}
+
+function withPluginList(env: SeatEnv, value: string): SeatEnv {
+  const next = { ...env };
+  if (process.platform === "win32") {
+    for (const key of Object.keys(next)) if (key.toUpperCase() === CLAUDE_PLUGIN_DIRS_ENV) delete next[key];
+  }
+  return { ...next, [CLAUDE_PLUGIN_DIRS_ENV]: value };
 }
 
 /** The seat's declared env with OpenRig's plugin directories (the vendored openrig-core, the seat's own skill plugin)
@@ -112,16 +136,15 @@ export function withPluginDirs(seatEnv: SeatEnv, dirs: ReadonlyArray<string | un
   let env = seatEnv;
   for (const dir of dirs) {
     if (!dir) continue;
-    const own = env[CLAUDE_PLUGIN_DIRS_ENV];
+    const own = readPlatformEnv(env, CLAUDE_PLUGIN_DIRS_ENV);
     if (!own) {
-      env = { ...env, [CLAUDE_PLUGIN_DIRS_ENV]: dir };
+      env = withPluginList(env, dir);
       continue;
     }
     // Claude skips a relative entry in the list, so only an absolute one can already be this plugin. The seat's
     // entries stay as written and the plugin's absolute path goes after them.
-    const want = canonical(dir);
-    if (own.split(":").some((entry) => isAbsolute(entry) && canonical(entry) === want)) continue;
-    env = { ...env, [CLAUDE_PLUGIN_DIRS_ENV]: `${own}:${dir}` };
+    if (includesPluginDir(own.split(delimiter), dir)) continue;
+    env = withPluginList(env, `${own}${delimiter}${dir}`);
   }
   return env;
 }

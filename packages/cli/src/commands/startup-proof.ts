@@ -2,7 +2,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Command } from "commander";
-import { formatDaemonHostForUrl } from "../client.js";
+import { formatDaemonHostForUrl, openRigUrlHeaders } from "../client.js";
+import { readOpenRigUrl } from "../openrig-compat.js";
+import { redirectWithHeaders, redirectNotFollowed } from "@openrig/daemon/host-headers";
 
 export interface StartupProofDeps {
   env?: NodeJS.ProcessEnv;
@@ -33,7 +35,9 @@ export function resolveStartupProofEndpoint(deps: StartupProofDeps = {}): Endpoi
   const env = deps.env ?? process.env;
   const readFile = deps.readFile ?? ((p: string) => fs.readFileSync(p, "utf8"));
   const home = first(env["OPENRIG_HOME"], env["RIGGED_HOME"]) ?? path.join(os.homedir(), ".openrig");
-  let baseUrl = first(env["OPENRIG_URL"], env["RIGGED_URL"]);
+  // Startup proof has always trimmed these and skipped blank ones; keep that, then pick and
+  // normalize through the shared reader like every other OPENRIG_URL reader.
+  let baseUrl = readOpenRigUrl({ OPENRIG_URL: env["OPENRIG_URL"]?.trim(), RIGGED_URL: env["RIGGED_URL"]?.trim() }) ?? null;
   let token = first(env["OPENRIG_ACTIVITY_HOOK_TOKEN"], env["RIGGED_ACTIVITY_HOOK_TOKEN"]);
 
   if (!baseUrl || !token) {
@@ -65,9 +69,14 @@ export async function submitStartupProof(
     throw new Error("OpenRig startup proof endpoint is unavailable");
   }
 
+  // OPENRIG_URL's entrance may want its headers (a sign-in door's pass); only for that origin, never the local daemon or another address.
+  const extra = openRigUrlHeaders(endpoint.baseUrl, env);
+  const redirect = redirectWithHeaders(extra, undefined);
   const res = await fetchImpl(new URL("/api/activity/hooks", endpoint.baseUrl).toString(), {
     method: "POST",
+    ...(redirect ? { redirect } : {}),
     headers: {
+      ...extra,
       "content-type": "application/json",
       authorization: `Bearer ${endpoint.token}`,
     },
@@ -80,6 +89,9 @@ export async function submitStartupProof(
       answer: input.answer,
     }),
   });
+  if (Object.keys(extra).length && res.status >= 300 && res.status < 400) {
+    throw new Error(`startup_proof rejected: ${redirectNotFollowed(res.status)}`);
+  }
   const text = await res.text();
   let parsed: unknown;
   try {

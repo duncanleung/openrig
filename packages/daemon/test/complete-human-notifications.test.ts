@@ -5,8 +5,6 @@ import { join } from "node:path";
 import { Hono } from "hono";
 import { queueRoutes } from "../src/routes/queue.js";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { archiveAgedTerminalTransitions } from "../src/domain/queue-retention.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
@@ -20,6 +18,7 @@ import { resolveSlackHandle } from "../src/domain/gateway/human-registry.js";
 import { runDeliveryDigestFlush } from "../src/domain/policies/delivery-digest-flush.js";
 import type { OutboundDecision } from "../src/domain/gateway/protocol.js";
 import type { FetchImpl } from "../src/domain/gateway/slack/slack-api.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const registry = { ok: true as const, entities: [{ entityId: "human-founder", class: "human" as const, displayName: "Founder", address: "human-founder@external", connectorBindings: [{ kind: "slack" as const, connectorRef: "primary", secretsRef: "env:SLACK_BOT_TOKEN", role: "primary" as const, handle: "UFOUNDER" }], prefs: { deliveryClass: "A" as const } }] };
 const request = { sourceSession: "author@rig", destinationSession: "human-founder@external", summary: "Use the repaired view?", body: "Why: restores readable status. Recommendation: proceed; status briefly pauses. Approve or hold?", evidenceRef: "/private/retained-proof.md", nudge: false };
@@ -32,7 +31,7 @@ describe("complete human notifications", () => {
   const stops: Array<() => void> = [];
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), "complete-human-"));
-    db = createDb(); migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { loadHumanRegistry: () => registry });
   });
   afterEach(() => { for (const stop of stops.splice(0)) stop(); db.close(); rmSync(home, { recursive: true, force: true }); });
@@ -64,11 +63,14 @@ describe("complete human notifications", () => {
 
   it("preserves legacy decisions and classifies explicit updates without prose/tag inference", async () => {
     const legacy = await repo.create({ ...request, body: "FYI no action needed", tags: ["informational"] });
+    const alerted = await repo.create({ ...request, humanAlert: true });
     const update = await repo.create({ ...request, humanIntent: "update", tags: ["escalation"], humanDetail: "Retained supplemental context." });
     const rows = await makeQueuePorts(repo, { loadHumanRegistry: () => registry }).listHumanAlerts({});
+    // An omitted intent is a decision: by default (the Slack subscription's every-ask preset) it posts, as an alerted one does.
     expect(rows.find((q) => q.qitemId === legacy.qitemId)).toMatchObject({ ownerNotificationKind: "human-required", ownerNotificationLevel: "ALERT" });
+    expect(rows.find((q) => q.qitemId === alerted.qitemId)).toMatchObject({ ownerNotificationKind: "human-required", ownerNotificationLevel: "ALERT" });
     expect(rows.find((q) => q.qitemId === update.qitemId)).toMatchObject({ humanIntent: "update", humanDetail: "Retained supplemental context.", ownerNotificationKind: "human-update", ownerNotificationLevel: "NOTICE" });
-    expect(repo.listAttention().map((q) => q.qitemId)).toEqual([legacy.qitemId]);
+    expect(repo.listAttention().map((q) => q.qitemId).sort()).toEqual([legacy.qitemId, alerted.qitemId].sort());
     expect(repo.list({ compact: true }).find((q) => q.qitemId === update.qitemId)?.humanIntent).toBe("update");
     const work = await repo.create({ ...request, destinationSession: "worker@rig" });
     expect(() => repo.update({ qitemId: work.qitemId, actorSession: "worker@rig", state: "blocked", blockedOn: update.qitemId, transitionNote: "await update" })).toThrow(/not an approval dependency/);
@@ -185,16 +187,34 @@ describe("complete human notifications", () => {
     expect(await (await app.request("/api/queue/list?attention=1")).json()).toEqual([]);
   });
 
-  it("keeps failed FYIs pending and out of delivered history", async () => {
+  it("keeps failed FYIs pending and out of delivered history for both Slack and Relay failure notes", async () => {
     const item = await repo.create({ ...request, humanIntent: "update" });
     expect(item.state).toBe("pending"); expect(repo.listDeliveredHumanUpdates()).toEqual([]);
-    repo.update({ qitemId: item.qitemId, actorSession: "daemon@kernel", transitionNote: "slack-owner-notification-transport-failed notification_key=x class=transport error=synthetic" });
-    expect(repo.getById(item.qitemId)?.state).toBe("pending"); expect(repo.listDeliveredHumanUpdates()).toEqual([]);
+    const slackKey = `${item.qitemId}:${repo.transitionLog.latestOwnerNotificationForQitem(item.qitemId)!.transitionId}`;
+    repo.update({ qitemId: item.qitemId, actorSession: "daemon@kernel", transitionNote: `slack-owner-notification-transport-failed notification_key=${slackKey} class=transport error=synthetic` });
+    expect(repo.getById(item.qitemId)).toMatchObject({ state: "pending", deliveryOutcome: "transport-failed" });
+    expect(repo.listDeliveredHumanUpdates()).toEqual([]);
+
+    const relayItem = await repo.create({ ...request, humanIntent: "update", summary: "Relay FYI" });
+    const relayKey = `${relayItem.qitemId}:${repo.transitionLog.latestOwnerNotificationForQitem(relayItem.qitemId)!.transitionId}`;
+    repo.update({
+      qitemId: relayItem.qitemId,
+      actorSession: "daemon@kernel",
+      transitionNote: `relay-owner-notification-transport-failed notification_key=${relayKey} connector_ref=relay-1 class=relay-http-502 error=bad-gateway`,
+    });
+    expect(repo.getById(relayItem.qitemId)).toMatchObject({
+      state: "pending",
+      deliveryOutcome: "transport-failed",
+      deliveryFailureDetail: expect.stringContaining("relay-owner-notification-transport-failed"),
+    });
+    expect(repo.getById(relayItem.qitemId)?.deliveryFailureDetail).toContain("connector_ref=relay-1");
+    expect(repo.findUndelivered().map((q) => q.qitemId)).toContain(relayItem.qitemId);
+    expect(repo.listDeliveredHumanUpdates()).toEqual([]);
   });
 
   it("keeps digest timing but dispatches each human request/update completely with stable identity", async () => {
     for (const humanIntent of ["decision", "update"] as const) {
-      const item = await repo.create({ ...request, humanIntent, humanDetail: "Supplemental detail." });
+      const item = await repo.create({ ...request, humanIntent, ...(humanIntent === "decision" ? { humanAlert: true } : {}), humanDetail: "Supplemental detail." });
       const key = `${item.qitemId}:${repo.transitionLog.latestOwnerNotificationForQitem(item.qitemId)!.transitionId}`;
       repo.update({ qitemId: item.qitemId, actorSession: "daemon@kernel", transitionNote: `delivery-decision: digest window=4h notification_key=${key}` });
     }
@@ -206,5 +226,121 @@ describe("complete human notifications", () => {
     const ids = first.map((call) => call[3].decisionId);
     await runDeliveryDigestFlush(input);
     expect((dispatch.mock.calls.slice(2) as unknown as typeof first).map((call) => call[3].decisionId)).toEqual(ids);
+  });
+
+  it("closes informational updates on relay acceptance while keeping decision asks and blocked work open", async () => {
+    const update = await repo.create({ ...request, humanIntent: "update", body: "FYI update via relay" });
+    const ask = await repo.create({
+      ...request,
+      humanIntent: "decision",
+      body: "Decision ask via relay",
+      humanQuestions: [
+        {
+          id: "q1",
+          question: "Approve phase 1?",
+          options: [
+            { id: "yes", label: "Yes" },
+            { id: "no", label: "No" },
+          ],
+        },
+        {
+          id: "q2",
+          question: "Approve phase 2?",
+          options: [
+            { id: "yes", label: "Yes" },
+            { id: "no", label: "No" },
+          ],
+        },
+      ],
+    });
+    expect(
+      repo.recordHumanAnswer({
+        qitemId: ask.qitemId,
+        actorSession: "human-founder@external",
+        questionId: "q1",
+        optionId: "yes",
+      }),
+    ).toMatchObject({ status: "recorded", complete: false });
+
+    const blockedWork = await repo.create({
+      ...request,
+      destinationSession: "worker@rig",
+      body: "Agent work parked on human decision",
+    });
+    repo.update({
+      qitemId: blockedWork.qitemId,
+      actorSession: "worker@rig",
+      state: "blocked",
+      blockedOn: "human-founder@external",
+      summary: "Blocked on founder",
+      evidenceRef: "/private/retained-proof.md",
+      transitionNote: "parked on founder",
+    });
+
+    repo.recordRelayOwnerNotificationAccepted({
+      qitemId: update.qitemId,
+      notificationKey: `${update.qitemId}:1`,
+      deliveryId: "d-update",
+      connectorRef: "relay-1",
+      level: "NOTICE",
+      kind: "human-update",
+    });
+    const transitionsAfterFirstUpdateReceipt = repo.listTransitions(update.qitemId).length;
+
+    // Idempotent duplicate receipt does not append another transition
+    repo.recordRelayOwnerNotificationAccepted({
+      qitemId: update.qitemId,
+      notificationKey: `${update.qitemId}:1`,
+      deliveryId: "d-update",
+      connectorRef: "relay-1",
+      level: "NOTICE",
+      kind: "human-update",
+    });
+    expect(repo.listTransitions(update.qitemId)).toHaveLength(transitionsAfterFirstUpdateReceipt);
+
+    expect(repo.getById(update.qitemId)).toMatchObject({
+      state: "done",
+      closureReason: "no-follow-on",
+    });
+    const delivered = repo.listDeliveredHumanUpdates({ limit: 10 });
+    const deliveredUpdate = delivered.find((item) => item.qitemId === update.qitemId);
+    expect(deliveredUpdate).toBeDefined();
+    expect(deliveredUpdate?.deliveryReceipt.startsWith("relay-owner-notification-accepted ")).toBe(true);
+    expect(deliveredUpdate?.deliveryOutcome).toBe("accepted");
+
+    // Caller humanIntent override cannot close a decision ask or alter recorded answers
+    repo.recordRelayOwnerNotificationAccepted({
+      qitemId: ask.qitemId,
+      notificationKey: `${ask.qitemId}:2`,
+      deliveryId: "d-ask",
+      connectorRef: "relay-1",
+      replyRef: "ref-ask",
+      level: "ALERT",
+      kind: "human-required",
+      humanIntent: "update",
+    });
+
+    expect(repo.getById(ask.qitemId)).toMatchObject({
+      state: "pending",
+      humanAnswers: { q1: "yes" },
+    });
+
+    // Notice acceptance with caller humanIntent="update" on blocked agent work must NEVER close or unpark it
+    repo.recordRelayOwnerNotificationAccepted({
+      qitemId: blockedWork.qitemId,
+      notificationKey: `${blockedWork.qitemId}:3`,
+      deliveryId: "d-blocked-notice",
+      connectorRef: "relay-1",
+      level: "NOTICE",
+      kind: "human-update",
+      humanIntent: "update",
+    });
+
+    expect(repo.getById(blockedWork.qitemId)).toMatchObject({
+      state: "blocked",
+      blockedOn: "human-founder@external",
+      humanAnswers: null,
+    });
+    expect(repo.hasRelayOwnerNotificationReceipt(blockedWork.qitemId, `${blockedWork.qitemId}:3`)).toBe(true);
   });
 });

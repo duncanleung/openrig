@@ -53,7 +53,9 @@ function runningDeps(port: number): StatusDeps {
       }),
       fetch: vi.fn(async () => ({ ok: true })),
     }),
-    clientFactory: (baseUrl) => new DaemonClient(baseUrl),
+    // The stub server answers only the route a case is about and leaves every other request open, so the client's 5 s
+    // default wait is injected as 1 s: those requests end in a second, not five.
+    clientFactory: (baseUrl) => new DaemonClient(baseUrl, { timeoutMs: 1_000 }),
   };
 }
 
@@ -92,7 +94,7 @@ describe("Up CLI", () => {
         res.end(JSON.stringify({ error: "not found" }));
       }
     });
-    await new Promise<void>((resolve) => { server.listen(0, resolve); });
+    await new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve); });
     port = (server.address() as { port: number }).port;
   });
 
@@ -229,7 +231,7 @@ describe("Up CLI", () => {
       res.writeHead(500, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ status: "failed", error: "boom", stages: [], errors: ["boom"] }));
     });
-    await new Promise<void>((resolve) => { failServer.listen(0, resolve); });
+    await new Promise<void>((resolve) => { failServer.listen(0, "127.0.0.1", resolve); });
     const failPort = (failServer.address() as { port: number }).port;
 
     const prog = new Command();
@@ -254,7 +256,7 @@ describe("Up CLI", () => {
         errors: [],
       }));
     });
-    await new Promise<void>((resolve) => { failServer.listen(0, resolve); });
+    await new Promise<void>((resolve) => { failServer.listen(0, "127.0.0.1", resolve); });
     const failPort = (failServer.address() as { port: number }).port;
 
     const prog = new Command();
@@ -531,6 +533,14 @@ describe("Up CLI", () => {
     for (const l of origListeners) server.on("request", l as (...args: unknown[]) => void);
   });
 
+  it("directs a remote restore's --env recovery to the selected host", async () => {
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "up", "existing-rig", "--host", "runner", "--env", "DEBUG=1"]);
+    });
+    expect(exitCode).toBe(1);
+    expect(logs.join("\n")).toContain('On host "runner", run rig seat set-env');
+  });
+
   it("up --env sends each KEY=VALUE as envOverride, splitting at the first equals sign", async () => {
     let lastBody: Record<string, unknown> = {};
     const origListeners = server.listeners("request");
@@ -553,6 +563,32 @@ describe("Up CLI", () => {
 
     server.removeAllListeners("request");
     for (const l of origListeners) server.on("request", l as (...args: unknown[]) => void);
+  });
+
+  it("up --env leaves out CLAUDE_CONFIG_DIR and CODEX_HOME with a note, and still sends the rest", async () => {
+    let lastBody: Record<string, unknown> = {};
+    const origListeners = server.listeners("request");
+    server.removeAllListeners("request");
+    server.on("request", async (req: http.IncomingMessage, res: http.ServerResponse) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      if (req.url === "/api/up") {
+        lastBody = JSON.parse(body);
+        res.writeHead(201, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "completed", runId: "r", rigId: "g", stages: [], errors: [] }));
+      }
+    });
+    try {
+      const { logs } = await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "up", "/tmp/rig.yaml", "--env", "CODEX_HOME=/homes/b", "--env", "CLAUDE_CONFIG_DIR=/homes/c", "--env", "DEBUG=1"]);
+      });
+      expect(lastBody.envOverride).toEqual({ DEBUG: "1" });
+      expect(logs.join("\n")).toContain("--env CODEX_HOME isn't applied");
+      expect(logs.join("\n")).toContain("--env CLAUDE_CONFIG_DIR isn't applied");
+    } finally {
+      server.removeAllListeners("request");
+      for (const l of origListeners) server.on("request", l as (...args: unknown[]) => void);
+    }
   });
 
   it("up without --env sends no envOverride", async () => {
@@ -641,7 +677,9 @@ describe("Up CLI", () => {
       });
       expect(upCalls()).toBe(0);
       expect(exitCode).toBe(1);
-      expect(logs.join("\n")).toContain("A restore keeps the rig's own env: block");
+      const guidance = logs.join("\n");
+      expect(guidance).toContain("A restore keeps each seat's saved env:");
+      expect(guidance).toContain("rig seat set-env <seat> KEY=VALUE --reason <text>");
     });
   });
 
@@ -820,30 +858,122 @@ describe("Up CLI", () => {
     }
   });
 
-  it("up apply uses a long-running daemon timeout budget", async () => {
-    let timeoutMs: number | undefined;
-    const post = vi.fn(async (_path: string, _body: unknown, options?: { timeoutMs?: number }) => {
-      timeoutMs = options?.timeoutMs;
-      return {
+  it.each([
+    { flags: [], timeoutMs: 120_000 },
+    { flags: ["--timeout", "900"], timeoutMs: 900_000 },
+    { flags: ["--plan", "--timeout", "600"], timeoutMs: 600_000 },
+  ])("up uses the requested daemon wait budget: $timeoutMs ms", async ({ flags, timeoutMs }) => {
+    const client = new DaemonClient(`http://127.0.0.1:${port}`);
+    const post = vi.spyOn(client, "post").mockResolvedValue({
         status: 201,
         data: { status: "completed", runId: "r", rigId: "g", stages: [], errors: [], warnings: [] },
-      };
     });
 
     const deps: StatusDeps = {
       lifecycleDeps: runningDeps(port).lifecycleDeps,
-      clientFactory: () => ({ post } as unknown as DaemonClient),
+      clientFactory: () => client,
     };
 
     const prog = new Command();
     prog.exitOverride();
     prog.addCommand(upCommand({ ...deps, preflightExec: healthyPreflightExec }));
 
-    await captureLogs(async () => {
-      await prog.parseAsync(["node", "rig", "up", "/tmp/rig.yaml"]);
-    });
+    await prog.parseAsync(["node", "rig", "up", "/tmp/rig.yaml", ...flags]);
 
-    expect(timeoutMs).toBe(120_000);
+    expect(post).toHaveBeenCalledExactlyOnceWith("/api/up", expect.any(Object), { timeoutMs });
+  });
+
+  it.each(["0", "-1", "NaN", "Infinity", "2147484", "1.5"])("rejects invalid --timeout %s before contacting a daemon", async (timeout) => {
+    const clientFactory = vi.fn(() => new DaemonClient(`http://127.0.0.1:${port}`));
+    const deps = { ...runningDeps(port), clientFactory };
+    const prog = new Command().exitOverride().addCommand(upCommand(deps));
+    const previousExitCode = process.exitCode;
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    process.exitCode = undefined;
+    try {
+      await prog.parseAsync(["node", "rig", "up", "restore-me", "--existing", "--timeout", timeout]);
+      expect(process.exitCode).toBe(1);
+      expect(error).toHaveBeenCalledWith(expect.stringContaining("--timeout"));
+      expect(clientFactory).not.toHaveBeenCalled();
+    } finally {
+      process.exitCode = previousExitCode;
+      error.mockRestore();
+    }
+  });
+
+  it("reports a dropped apply connection as unconfirmed without retrying", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async (input) => {
+      if (new URL(String(input)).pathname === "/api/up") {
+        throw new TypeError("fetch failed", { cause: Object.assign(new Error("connection reset"), { code: "ECONNRESET" }) });
+      }
+      return Response.json([]);
+    });
+    const program = new Command().addCommand(upCommand({
+      ...runningDeps(port),
+      clientFactory: (url) => new DaemonClient(url, { fetchImpl }),
+    }));
+
+    const result = await captureLogs(() =>
+      program.parseAsync(["node", "rig", "up", "restore-me", "--existing"]).then(() => {}));
+    const output = result.logs.join("\n");
+    expect(result.exitCode).toBe(1);
+    expect(output).toContain("The CLI did not receive a response from the daemon");
+    expect(output).not.toContain("timed out");
+    expect(output).toContain("the daemon may still be processing it");
+    expect(output).toContain("Verify the actual state with: rig ps");
+    expect(output).toContain("fetch failed (ECONNRESET)");
+    const upRequests = fetchImpl.mock.calls.filter(([url]) => new URL(String(url)).pathname === "/api/up");
+    expect(upRequests.map(([, init]) => init?.method)).toEqual(["POST"]);
+  });
+
+  it.each([
+    { timeout: "5", expires: false },
+    { timeout: "1", expires: true },
+  ])("waits for the whole HTTP restore or reports an unknown outcome without retry: $timeout seconds", async ({ timeout, expires }) => {
+    let requests = 0;
+    let restoredSeats = 0;
+    let markComplete = () => {};
+    const completed = new Promise<void>(resolve => { markComplete = resolve; });
+    const daemon = http.createServer(async (req, res) => {
+      if (req.url !== "/api/up") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify([]));
+        return;
+      }
+      requests++;
+      for await (const _chunk of req) { /* consume the one request */ }
+      for (let seat = 0; seat < 2; seat++) {
+        await new Promise(resolve => setTimeout(resolve, 750));
+        restoredSeats++;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ status: "restored", rigId: "g", rigName: "restore-me", rigResult: "fully_restored", nodes: [], warnings: [] }));
+      markComplete();
+    });
+    await new Promise<void>(resolve => { daemon.listen(0, "127.0.0.1", resolve); });
+    try {
+      const address = daemon.address();
+      if (address === null || typeof address === "string") throw new Error("fixture daemon has no TCP port");
+      const program = new Command().addCommand(upCommand(runningDeps(address.port)));
+      const result = await captureLogs(async () => {
+        await program.parseAsync(["node", "rig", "up", "restore-me", "--existing", "--timeout", timeout]);
+      });
+      await completed;
+      expect(requests).toBe(1);
+      expect(restoredSeats).toBe(2);
+      if (expires) {
+        expect(result.exitCode).toBe(1);
+        expect(result.logs.join("\n")).toContain("The CLI timed out waiting for the daemon");
+        expect(result.logs.join("\n")).toContain("STILL BE IN PROGRESS");
+        expect(result.logs.join("\n")).toContain("Verify the actual state with: rig ps");
+      } else {
+        expect(result.exitCode).toBeUndefined();
+        expect(result.logs.join("\n")).toContain("fully_restored");
+      }
+    } finally {
+      daemon.closeAllConnections();
+      await new Promise<void>((resolve, reject) => { daemon.close(err => err ? reject(err) : resolve()); });
+    }
   });
 
   // NS-T14: fresh boot handoff includes dashboard URL + attach command
@@ -983,7 +1113,7 @@ describe("Up CLI", () => {
     // Start a TCP server on a port to trigger port-in-use
     const net = await import("node:net");
     const blockingServer = net.createServer();
-    await new Promise<void>((resolve) => blockingServer.listen(0, resolve));
+    await new Promise<void>((resolve) => blockingServer.listen(0, "127.0.0.1", resolve));
     const blockedPort = (blockingServer.address() as { port: number }).port;
 
     // Create deps where daemon is NOT running (triggers auto-start → preflight)
@@ -1038,6 +1168,9 @@ describe("Up CLI", () => {
     expect(text.exitCode).toBe(1);
     expect(text.logs.join("\n")).toContain("A preview doesn't start one");
     expect(text.logs.join("\n")).toContain("rig daemon start --no-kernel");
+    // An installing agent took --no-kernel as an equal choice and lost the operator; installation keeps the kernel.
+    expect(text.logs.join("\n")).toContain("Start it with rig daemon start, as installation does");
+    expect(text.logs.join("\n")).toContain("rig daemon start --no-kernel starts it with no agents, for automation or when the person asks for that");
     const json = await run(["--json"]);
     expect(JSON.parse(json.logs.at(-1)!)).toMatchObject({ ok: false, code: "daemon_not_running", plan: true, changed: false });
     expect(spawn).not.toHaveBeenCalled(); // no daemon, so no kernel and no agent turns
@@ -1166,6 +1299,9 @@ describe("Up CLI", () => {
     });
 
     it("S20: env-sourced OPENRIG_HOST creates NO bind intent through up auto-start (routing never crosses)", async () => {
+      const { default: net } = await import("node:net");
+      const socket = Object.assign(new EventEmitter(), { setTimeout: vi.fn(), destroy: vi.fn(), connect() { queueMicrotask(() => socket.emit("error", Object.assign(new Error("refused"), { code: "ECONNREFUSED" }))); } });
+      const socketSpy = vi.spyOn(net, "Socket").mockImplementation(function () { return socket as unknown as import("node:net").Socket; });
       const savedHost = process.env["OPENRIG_HOST"];
       const savedPort = process.env["OPENRIG_PORT"];
       // Use a distinct value so the discriminator can't pass vacuously:
@@ -1181,9 +1317,9 @@ describe("Up CLI", () => {
       prog.exitOverride();
       prog.addCommand(upCommand({ ...deps, preflightExec: healthyPreflightExec }));
 
-      await captureLogs(async () => {
+      try { await captureLogs(async () => {
         await prog.parseAsync(["node", "rig", "up", "/tmp/test.yaml"]);
-      });
+      }); } finally { socketSpy.mockRestore(); }
 
       if (savedHost === undefined) delete process.env["OPENRIG_HOST"];
       else process.env["OPENRIG_HOST"] = savedHost;
@@ -1382,7 +1518,7 @@ describe("Up CLI", () => {
       let body = "";
       for await (const chunk of req) body += chunk;
       const url = decodeURIComponent(req.url ?? "");
-      if (url === "/api/specs/library?kind=rig") {
+      if (url.startsWith("/api/specs/library?kind=rig")) {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify([{ id: "rig1", kind: "rig", name: "conveyor", sourceType: "builtin", sourcePath: "/specs/rigs/conveyor/rig.yaml" }]));
       } else if (url === "/api/rigs/summary") {

@@ -5,7 +5,7 @@ This diagnoses future observations; it does not repair a timeout or establish th
 cause of an earlier uncorrelated request.
 
 Send exactly one `X-OpenRig-Diagnostic-Attempt` header containing a fresh lowercase
-UUIDv4 on a `GET /api/rigs` or `GET /api/rigs/:id/nodes` request. The token is only a
+UUIDv4 on a `GET /api/rigs`, `GET /api/rigs/nodes`, or `GET /api/rigs/:id/nodes` request. The token is only a
 correlation hint. It grants no authority, triggers no retry, and changes neither
 the response nor its timeout. Invalid or duplicate tokens are ignored by the
 observer. Do not copy the token to incidental identity or health checks.
@@ -16,7 +16,7 @@ Records use `schema: openrig.request-phase/v1` in the existing
 `commit`, `dirty`, `builtAt`; each is null in an unstamped development build).
 Each admitted request gets a distinct
 `serverRequestId`, even if a caller reuses an `attemptId`. Routes are recorded as
-`rigs_list` or `rig_nodes`, never a rig name or full URL.
+`rigs_list`, `rigs_nodes`, or `rig_nodes`, never a rig name or full URL.
 
 The phases are:
 
@@ -73,3 +73,25 @@ The new format contains no payloads, auth or raw identity headers, URL parameter
 SQL text, bind values, native identifiers or raw exception messages. Legacy
 slow-operation records keep their existing format: their `outcome: ok` indicates
 completion of the observed operation and is not an HTTP-success assertion.
+
+## Trace of state-changing requests (opt-in)
+
+Start the daemon with `OPENRIG_MUTATION_TRACE=1` in its environment to record a line
+for `POST`, `PUT`, `PATCH` and `DELETE` requests on its main port. The line is offered
+once the request's handling has finished and its response is prepared: a request still
+being handled has no line yet, and a daemon stopped before then writes none. The
+variable is read once at startup; any other value, or none, leaves the trace off. There
+is no `rig config` key for it. The optional guest activity port isn't traced.
+
+Records use `schema: openrig.mutation-trace/v1` in the same `logs/slow-operations.jsonl`
+under the OpenRig home. Each carries `at`, `method`, `path` (without the query string),
+the response `status`, `sender` and the writer `coverage` counters described above.
+Unlike the request-phase format, `sender` records a header value: the
+`X-OpenRig-Session` the caller sent, or null.
+
+`status` is the status the daemon prepared for the response, not proof the client
+received it. A record is a request and that status, not a committed change, and
+`sender` is what the request carried, not a verified identity. The trace uses the same writer and
+limits as the diagnostics above: nothing is written on the request path, a record that
+doesn't fit is dropped and counted while the request goes on, and a failure to record
+never changes the response.

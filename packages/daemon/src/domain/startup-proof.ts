@@ -75,8 +75,9 @@ function buildPromptBlock(challengeId: string, expectedAnswer: string): string {
     "prove you oriented by submitting an authenticated startup_proof with EXACTLY:",
     `  answer: ${expectedAnswer}`,
     "",
-    "Run this command from your shell/tools after reading the contract:",
+    "If you can run shell commands, run this after reading the contract:",
     buildProofSubmissionCommand(challengeId, expectedAnswer),
+    "If you only have MCP tools, call rig_startup_proof_submit with challengeId and answer from above.",
     "A bare acknowledgement (\"ack\"/\"ready\") is presence only, NEVER proof.",
     "--------------------------------------------",
   ].join("\n");
@@ -221,6 +222,21 @@ export function verifyStartupProof(
   return { ok: true, nodeId: resolved.nodeId, rigId: resolved.rigId, challengeId: current.challengeId };
 }
 
+/** A reminder is only useful until this session has proved this launch's challenge. */
+export function hasVerifiedStartupProof(
+  db: Database.Database,
+  input: { nodeId: string; sessionId: string; challengeId: string },
+): boolean {
+  return db.prepare(`
+    SELECT 1 FROM events
+    WHERE node_id = ? AND type = 'node.startup_proof_verified'
+      AND CASE WHEN json_valid(payload) THEN
+        json_extract(payload, '$.sessionId') = ? AND json_extract(payload, '$.challengeId') = ?
+      ELSE 0 END
+    LIMIT 1
+  `).get(input.nodeId, input.sessionId, input.challengeId) !== undefined;
+}
+
 /**
  * Project the oriented signal for a node from the append-only proof events.
  * `verified` requires a verified proof for the CURRENT (latest) challenge;
@@ -275,11 +291,16 @@ export function deriveOriented(db: Database.Database, nodeId: string): NodeOrien
  * node-scoped, so the per-node subset of rows + the identical fold yield the
  * identical verdict. Nodes with no proof events are simply absent (caller
  * defaults to "n-a", matching the no-challenge branch).
+ * An optional rig scope reads only its current nodes' history, retaining the
+ * same per-node fold without materializing other rigs' proof events.
  */
-export function buildOrientedMap(db: Database.Database): Map<string, NodeOriented> {
+export function buildOrientedMap(db: Database.Database, rigId?: string): Map<string, NodeOriented> {
+  // Inventory only consumes the current rig's nodes. Scope by node identity,
+  // not events.rig_id: a node's proof history can predate its current rig.
+  const scope = rigId === undefined ? "" : " AND node_id IN (SELECT id FROM nodes WHERE rig_id = ?)";
   const rows = db.prepare(
-    "SELECT node_id, type, payload, seq FROM events WHERE type IN ('node.startup_challenged','node.startup_proof_skipped','node.startup_proof_verified','node.startup_proof_rejected') ORDER BY node_id, seq DESC"
-  ).all() as Array<{ node_id: string; type: string; payload: string; seq: number }>;
+    "SELECT node_id, type, payload, seq FROM events WHERE type IN ('node.startup_challenged','node.startup_proof_skipped','node.startup_proof_verified','node.startup_proof_rejected')" + scope + " ORDER BY node_id, seq DESC"
+  ).all(...(rigId === undefined ? [] : [rigId])) as Array<{ node_id: string; type: string; payload: string; seq: number }>;
   const byNode = new Map<string, OrientedEventRow[]>();
   for (const r of rows) {
     let list = byNode.get(r.node_id);

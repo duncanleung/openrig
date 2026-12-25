@@ -27,6 +27,7 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { writeRuntimeStubs } from "../../../../test/stub-runtimes.js";
+import { shellQuote } from "../../src/adapters/shell-quote.js";
 
 /**
  * Inherited environment variables that redirect the CLI/daemon client at a
@@ -277,6 +278,9 @@ export interface HermeticScaffold {
   env: Record<string, string | undefined>;
   /** Remove the scaffold root. Idempotent. */
   cleanup(): void;
+  /** A process may still be using the scaffold: every later cleanup() removes nothing and throws `cause`, and the
+   *  test setup leaves it in place when the worker exits. */
+  retain(cause: unknown): void;
 }
 
 export interface PrepareHermeticEnvOptions {
@@ -318,16 +322,21 @@ export function prepareHermeticEnv(opts: PrepareHermeticEnvOptions = {}): Hermet
   // operator's server. Refuse before any filesystem effect, like the others.
   assertNoAmbientTmux(baseEnv);
 
-  const root = mkdtempSync(join(tmpdir(), "openrig-scenario-"));
+  // Leave room for the per-home socket, including macOS's /private prefix,
+  // while keeping every socket within the caller's isolated TMPDIR.
+  const root = mkdtempSync(join(tmpdir(), "o"));
   const home = join(root, "home");
   const openrigHome = join(root, "openrig-home");
   const stateDir = join(root, "state");
   // Keep both compatibility and explicit socket paths below sun_path's cap.
-  const tmuxTmpDir = join(root, "tx");
-  const tmuxSocketPath = join(root, "tmux.sock");
+  const tmuxTmpDir = root;
+  // Match native default resolution as well as the wrapper. The daemon now
+  // passes its selected -S explicitly, which takes precedence over the wrapper.
+  const tmuxServerDir = join(tmuxTmpDir, `tmux-${process.getuid?.() ?? 0}`);
+  const tmuxSocketPath = join(tmuxServerDir, "default");
   const tmuxWrapperDir = join(root, "bin");
   const tmuxWrapperPath = join(tmuxWrapperDir, "tmux");
-  for (const dir of [home, openrigHome, stateDir, tmuxTmpDir, tmuxWrapperDir]) {
+  for (const dir of [home, openrigHome, stateDir, tmuxTmpDir, tmuxServerDir, tmuxWrapperDir]) {
     mkdirSync(dir, { recursive: true });
   }
   // codex and claude resolve to stubs inside the scaffold, so a scenario daemon never runs the host's
@@ -336,20 +345,14 @@ export function prepareHermeticEnv(opts: PrepareHermeticEnvOptions = {}): Hermet
 
   // Test-only command seam: every child `tmux` call gets one explicit private
   // socket. TMUX_TMPDIR remains for compatibility, but is never the selector.
+  // Exec directly so each terminal operation does not start another Node process.
   const originalPath = baseEnv.PATH ?? process.env.PATH ?? "";
   writeFileSync(
     tmuxWrapperPath,
-    `#!/usr/bin/env node
-const { spawnSync } = require("node:child_process");
-const socketPath = ${JSON.stringify(tmuxSocketPath)};
-const originalPath = ${JSON.stringify(originalPath)};
-const env = { ...process.env, PATH: originalPath };
-const result = spawnSync("tmux", ["-S", socketPath, ...process.argv.slice(2)], { env, stdio: "inherit" });
-if (result.error) {
-  console.error(result.error.message);
-  process.exit(127);
-}
-process.exit(result.status ?? 1);
+    `#!/bin/sh
+PATH=${shellQuote(originalPath)}
+export PATH
+exec tmux -S ${shellQuote(tmuxSocketPath)} "$@"
 `,
     { mode: 0o755 },
   );
@@ -358,6 +361,10 @@ process.exit(result.status ?? 1);
   const env: Record<string, string | undefined> = { ...baseEnv };
   for (const name of DAEMON_TARGET_ENV_VARS) delete env[name];
   for (const name of CREDENTIAL_ENV_VARS) delete env[name];
+  // The fixture owns one explicit socket; an ambient mode must not select an
+  // additional server that ordinary scaffold cleanup would leave running.
+  delete env.OPENRIG_TMUX_SERVER;
+  delete env.RIGGED_TMUX_SERVER;
   // Inherited provider roots belong to the runner; explicit ones are test inputs.
   if (opts.baseEnv === undefined) {
     for (const name of ["CODEX_HOME", "CLAUDE_CONFIG_DIR"]) delete env[name];
@@ -389,26 +396,58 @@ process.exit(result.status ?? 1);
   const cleanup = () => {
     if (!existsSync(root)) return;
     if (existsSync(tmuxSocketPath)) {
-      let privateServerRunning = true;
-      try {
-        execFileSync("tmux", ["-S", tmuxSocketPath, "list-sessions"], {
-          env: { ...env, PATH: originalPath } as NodeJS.ProcessEnv,
-          stdio: "ignore",
-        });
-      } catch (error) {
-        if (typeof (error as { status?: unknown }).status !== "number") throw error;
-        privateServerRunning = false;
+      const runPrivateTmux = (...args: string[]) => {
+        try {
+          return execFileSync("tmux", ["-S", tmuxSocketPath, ...args], {
+            env: { ...env, PATH: originalPath } as NodeJS.ProcessEnv,
+            stdio: ["ignore", "pipe", "ignore"],
+            encoding: "utf8",
+            timeout: 2_000,
+          }).trim();
+        } catch (error) {
+          if (typeof (error as { status?: unknown }).status !== "number") throw error;
+          return "";
+        }
+      };
+      // An empty server may still answer display-message after list-panes fails.
+      const privateProcesses = runPrivateTmux("list-panes", "-a", "-F", "#{pid} #{pane_pid}")
+        || runPrivateTmux("display-message", "-p", "#{pid}");
+      // Capture only this private server's process tree before signalling it.
+      const owned = new Set(privateProcesses.split(/\s+/).filter(Boolean).map(Number));
+      if (![...owned].every(pid => Number.isInteger(pid) && pid > 1)) {
+        throw new Error("Private scenario process identity unavailable; scratch evidence retained");
       }
-      if (privateServerRunning) {
-        execFileSync("tmux", ["-S", tmuxSocketPath, "kill-server"], {
-          env: { ...env, PATH: originalPath } as NodeJS.ProcessEnv,
-          stdio: "ignore",
-        });
+      if (owned.size > 0) {
+        const tree = execFileSync("ps", ["-axo", "pid=,ppid="], { encoding: "utf8", timeout: 2_000 })
+          .trim().split("\n").map(line => line.trim().split(/\s+/).map(Number) as [number, number]);
+        let added: boolean;
+        do {
+          added = false;
+          for (const [pid, parent] of tree) {
+            if (owned.has(parent) && !owned.has(pid)) { owned.add(pid); added = true; }
+          }
+        } while (added);
+      }
+      // The server can exit before this call, or acknowledge it before its
+      // processes have exited. Wait for the captured PIDs in either case.
+      runPrivateTmux("kill-server");
+      const deadline = Date.now() + 2_000;
+      const pause = new Int32Array(new SharedArrayBuffer(4));
+      while ([...owned].some(pid => {
+        try { process.kill(pid, 0); return true; }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+          throw error;
+        }
+      })) {
+        if (Date.now() >= deadline) throw new Error("Private scenario processes did not exit; scratch evidence retained");
+        Atomics.wait(pause, 0, 0, 10);
       }
     }
     rmSync(root, { recursive: true, force: true });
   };
 
+  let cleanupFailure: { cause: unknown } | undefined;
   return {
     root,
     home,
@@ -417,6 +456,25 @@ process.exit(result.status ?? 1);
     tmuxTmpDir,
     tmuxSocketPath,
     env,
-    cleanup,
+    retain(cause) {
+      cleanupFailure ??= { cause };
+      // The shared test setup's exit cleanup keeps a root registered here or carrying the marker. The registration
+      // holds when nothing can be written (a full or read-only disk); the marker records why, for whoever finds it.
+      const registry = process as unknown as Record<symbol, Set<string> | undefined>;
+      (registry[Symbol.for("openrig.test.retained-roots")] ??= new Set()).add(root);
+      try { writeFileSync(join(root, ".openrig-retained"), `${cause instanceof Error ? cause.message : cause}\n`); }
+      catch (error) {
+        const note = `Retention marker not written in ${root}: ${(error as Error).message}. ` +
+          "This worker's cleanup still keeps the folder.";
+        if (cause instanceof Error) cause.message += `\n${note}`;
+        console.warn(note);
+      }
+    },
+    cleanup() {
+      // A later call cannot bypass failed process settlement just because the socket is gone.
+      if (cleanupFailure) throw cleanupFailure.cause;
+      try { cleanup(); }
+      catch (cause) { cleanupFailure = { cause }; throw cause; }
+    },
   };
 }

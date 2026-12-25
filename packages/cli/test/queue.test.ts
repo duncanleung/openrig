@@ -1,10 +1,12 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { afterEach, describe, it, expect, vi, beforeEach } from "vitest";
+import { CommanderError } from "commander";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { PassThrough } from "node:stream";
+import { DaemonConnectionError, type DaemonClient } from "../src/client.js";
 import type { QueueDeps } from "../src/commands/queue.js";
-import { resolveQueueBody, previewBody, waitForDeliveryOutcome } from "../src/commands/queue.js";
+import { resolveQueueBody, previewBody, previewCutMarker, waitForDeliveryOutcome } from "../src/commands/queue.js";
 import { createProgram } from "../src/index.js";
 
 /**
@@ -28,10 +30,18 @@ vi.mock("../src/daemon-lifecycle.js", async () => {
 interface StubResponse {
   status: number;
   data: unknown;
+  headers?: Headers;
 }
+
+const STUB_SENDER = "stub@rig";
+
+// The console/stderr spies are installed per test; restoring them at the test boundary keeps the
+// file's own later assertions honest even when a test fails before its explicit cleanup.
+afterEach(() => { vi.restoreAllMocks(); });
 
 function makeDeps(opts?: {
   routes?: Record<string, StubResponse | StubResponse[]>;
+  postError?: { path: string; error: Error };
 }): { deps: QueueDeps; calls: Array<{ method: string; path: string; body?: unknown }> } {
   const calls: Array<{ method: string; path: string; body?: unknown }> = [];
   const routes = opts?.routes ?? {};
@@ -40,10 +50,52 @@ function makeDeps(opts?: {
     deps: {
       lifecycleDeps: {} as QueueDeps["lifecycleDeps"],
       clientFactory: () => ({
+        // The sender this stub stamps; the transitions it synthesizes record it as their actor, as the daemon does.
+        senderIdentity: async () => ({ session: STUB_SENDER, originUnknown: false }),
         get: vi.fn(async (path: string) => {
           calls.push({ method: "GET", path });
           const route = routes[`GET ${path}`];
-          return (Array.isArray(route) ? route.shift() : route) ?? { status: 200, data: {} };
+          if (route) return Array.isArray(route) ? route.shift() : route;
+          // #3269: a current daemon answers the by-sender read with this sender's row: the row this stub holds under the
+          // id, with the create fields the stub received (a daemon stores them unchanged), or the route's own 404.
+          // A daemon reports its host id unless a test says otherwise.
+          if (path === "/healthz") return { status: 200, data: { selfHostId: "h1" } };
+          const bySender = /^\/api\/queue\/by-sender\/([^?]+)\?/.exec(path);
+          if (bySender) {
+            const held = routes[`GET /api/queue/${bySender[1]}`];
+            const row = Array.isArray(held) ? held[0] : held;
+            if (!row || row instanceof Error || row.status !== 200) return { status: 404, data: { error: "qitem_not_found", rowUnderId: "none" } };
+            const created = [...calls].reverse().find((call) => call.method === "POST" && call.path === "/api/queue/create")?.body as Record<string, unknown> | undefined;
+            const stored = Object.fromEntries(["summary", "priority", "tier", "humanIntent", "humanAlert", "humanDetail", "humanQuestions", "evidenceRef", "targetRepo"].flatMap((k) => created && created[k] !== undefined ? [[k, created[k]]] : []));
+            // #4345 item 10: a current daemon says which side it read back.
+            const sideApplied = new URLSearchParams(path.split("?")[1]).get("side");
+            return { status: 200, data: { ...(row.data as Record<string, unknown>), ...stored, senderQitemId: decodeURIComponent(bySender[1]!), sideApplied } };
+          }
+          const transitionMatch = /^\/api\/queue\/([^/]+)\/transitions$/.exec(path);
+          if (transitionMatch) {
+            const qitemId = decodeURIComponent(transitionMatch[1]!);
+            const update = [...calls].reverse().find((call) => call.method === "POST"
+              && call.path === `/api/queue/${encodeURIComponent(qitemId)}/update`);
+            const transitionNote = update?.body && typeof update.body === "object"
+              ? (update.body as { transitionNote?: unknown }).transitionNote
+              : undefined;
+            return { status: 200, data: [
+              { transitionId: 1, transitionNote: null, actorSession: STUB_SENDER },
+              ...(typeof transitionNote === "string" ? [{ transitionId: 2, transitionNote, actorSession: STUB_SENDER }] : []),
+            ] };
+          }
+          const match = /^\/api\/queue\/([^/]+)$/.exec(path);
+          if (match) {
+            const qitemId = decodeURIComponent(match[1]!);
+            const update = [...calls].reverse().find((call) => call.method === "POST"
+              && call.path === `/api/queue/${encodeURIComponent(qitemId)}/update`);
+            if (update?.body && typeof update.body === "object") {
+              const body = Object.fromEntries(Object.entries(update.body as Record<string, unknown>)
+                .filter(([key, value]) => value !== undefined && !["transitionNote", "actorSession", "reopen"].includes(key)));
+              return { status: 200, data: { qitemId, ...body } };
+            }
+          }
+          return { status: 200, data: {} };
         }),
         getText: vi.fn(async (path: string) => {
           calls.push({ method: "GET", path });
@@ -51,6 +103,7 @@ function makeDeps(opts?: {
         }),
         post: vi.fn(async (path: string, body: unknown) => {
           calls.push({ method: "POST", path, body });
+          if (opts?.postError?.path === path) throw opts.postError.error;
           const route = routes[`POST ${path}`];
           return (Array.isArray(route) ? route.shift() : route) ?? { status: 201, data: { qitemId: "qitem-test-1" } };
         }),
@@ -71,6 +124,25 @@ function makeDeps(opts?: {
   };
 }
 
+function validParkCreateResponse(id: string, changes: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    qitemId: id,
+    sourceSession: STUB_SENDER,
+    destinationSession: "bob@rig",
+    body: "Wait",
+    state: "blocked",
+    blockedOn: "external:condition",
+    parkWarning: null,
+    ...changes,
+  };
+}
+
+async function runQueueCreate(deps: QueueDeps, args: string[]): Promise<void> {
+  const program = createProgram({ queueDeps: deps });
+  program.exitOverride();
+  await program.parseAsync(["node", "rig", "queue", "create", ...args]);
+}
+
 describe("rig queue CLI", () => {
   let logs: string[];
   let errors: string[];
@@ -82,6 +154,7 @@ describe("rig queue CLI", () => {
     // AMBIENT OPENRIG_SESSION_NAME (which masked the env-less break in a managed runner). Per-test stubs
     // that need a specific seat override this.
     vi.stubEnv("OPENRIG_SESSION_NAME", "seat@rig");
+    vi.stubEnv("TMUX_PANE", "");
     logs = [];
     errors = [];
     vi.spyOn(console, "log").mockImplementation((...args) => logs.push(args.join(" ")));
@@ -164,6 +237,42 @@ describe("rig queue CLI", () => {
     expect(process.exitCode).toBe(1);
     expect(calls).toEqual([]);
     expect(errors.join("\n")).toContain("--source is required");
+  });
+
+  it.each([
+    ["update", "actor", ["update", "q1", "--note", "x", "--actor", "me@rig"]],
+    ["handoff", "from", ["handoff", "q1", "--to", "bob@rig", "--body", "next"]],
+    ["claim", "destination", ["claim", "q1"]],
+    ["unclaim", "destination", ["unclaim", "q1"]],
+    ["tag", "actor", ["tag", "q1", "--add", "test"]],
+    ["block", "actor", ["block", "q1", "--on", "q2"]],
+    ["handoff-and-complete", "from", ["handoff-and-complete", "q1", "--to", "bob@rig", "--body", "next"]],
+    ["outbox-record", "sender", ["outbox-record", "--destination", "bob@rig", "--body", "next"]],
+    ["relay-answer", "actor", ["relay-answer", "q1", "--attributed-to", "person@external", "--channel", "fixture", "--text", "yes"]],
+    ["resolve", "actor", ["resolve", "q1", "--decision", "yes"]],
+  ] as const)("unbound %s explains the actor and the person's answer route when relevant", async (verb, flag, argv) => {
+    vi.stubEnv("OPENRIG_SESSION_NAME", "");
+    vi.stubEnv("RIGGED_SESSION_NAME", "");
+    const { deps, calls } = makeDeps();
+    await createProgram({ queueDeps: deps }).parseAsync(["node", "rig", "queue", ...argv]);
+    expect(process.exitCode).toBe(1);
+    expect(calls).toEqual([]);
+    const text = errors.join("\n");
+    expect(text).toContain("OPENRIG_SESSION_NAME is not set");
+    expect(text).toContain(`--${flag} is ignored`);
+    expect(text).not.toContain("is required when OPENRIG_SESSION_NAME is not set");
+    if (verb === "relay-answer" || verb === "resolve") {
+      expect(text).toContain("MCP connection bound to you");
+      expect(text).toContain("docs/reference/hosted-members.md");
+      expect(text).toContain("answer as yourself");
+      expect(text).toContain("A person answering the team's questions through their assistant");
+      expect(text).toContain("the TUI (rig tui, then attention) or Steering");
+      expect(text).toContain("Run this from a managed seat.");
+      expect(text).not.toContain("set OPENRIG_SESSION_NAME");
+    } else {
+      expect(text).not.toContain("answer as yourself");
+      expect(text).not.toContain("docs/reference/hosted-members.md");
+    }
   });
 
   it("create preserves the legacy managed source env without forwarding an explicit body claim", async () => {
@@ -419,6 +528,32 @@ describe("rig queue CLI", () => {
     expect(result.detail).toContain("HTTP 503");
   });
 
+  // An ask placed on Steering without an alert owes no Slack post: verification says so at once, never "still pending".
+  it("create --alert sends humanAlert; delivery verification reports an unalerted ask at once, without waiting for a post", async () => {
+    const { deps, calls } = makeDeps();
+    await createProgram({ queueDeps: deps }).parseAsync(["node", "rig", "queue", "create", "--destination", "human-founder@external", "--body", "Approve the rollback now?", "--alert", "--json"]);
+    expect(calls.find((c) => c.path === "/api/queue/create")?.body).toMatchObject({ humanAlert: true });
+    const quiet = makeDeps();
+    await createProgram({ queueDeps: quiet.deps }).parseAsync(["node", "rig", "queue", "create", "--destination", "human-founder@external", "--body", "Which name?", "--json"]);
+    expect(quiet.calls.find((c) => c.path === "/api/queue/create")?.body).not.toHaveProperty("humanAlert");
+    const handoff = makeDeps();
+    await createProgram({ queueDeps: handoff.deps }).parseAsync(["node", "rig", "queue", "handoff", "qitem-src", "--to", "human-founder@external", "--body", "Approve now?", "--alert", "--json"]);
+    expect(handoff.calls.find((c) => c.path === "/api/queue/qitem-src/handoff")?.body).toMatchObject({ humanAlert: true });
+    const complete = makeDeps();
+    await createProgram({ queueDeps: complete.deps }).parseAsync(["node", "rig", "queue", "handoff-and-complete", "qitem-src", "--to", "human-founder@external", "--body", "Approve now?", "--alert", "--json"]);
+    expect(complete.calls.find((c) => c.path === "/api/queue/qitem-src/handoff-and-complete")?.body).toMatchObject({ humanAlert: true });
+    let reads = 0;
+    const result = await waitForDeliveryOutcome(
+      { get: async <T>() => { reads += 1; return { status: 200, data: { destinationSession: "human-founder@external", lastNudgeResult: "gateway-owned:slack", ownerNotificationLevel: "RECORD", deliveryOutcome: null } as T }; } },
+      "qitem-steering",
+      { timeoutMs: 60_000, sleep: async () => { throw new Error("waited for a post that isn't owed"); } },
+      { destinationSession: "human-founder@external" },
+    );
+    expect(result).toMatchObject({ receiptSource: "gateway", outcome: "not-alerted", connectorAccepted: null, nextAction: null });
+    expect(result.detail).toMatch(/^created without --alert, and the person's Slack subscription is urgent-only/);
+    expect(reads).toBe(1);
+  });
+
   it("delivery verification reports an unreadable receipt as indeterminate, not rejected", async () => {
     const result = await waitForDeliveryOutcome(
       { get: async () => { throw new Error("daemon read timed out"); } } as never,
@@ -455,7 +590,7 @@ describe("rig queue CLI", () => {
       let now = 0;
       return { timeoutMs, intervalMs: 1, sleep: async (ms: number) => { now += ms; }, now: () => now };
     }
-    const verify = (rows: Array<Record<string, unknown>>, target: { destinationSession?: string; nudge?: boolean } = { destinationSession: "bob@rig" }) => {
+    const verify = (rows: Array<Record<string, unknown>>, target: { destinationSession?: string; nudge?: boolean; parked?: boolean } = { destinationSession: "bob@rig" }) => {
       const client = rowsClient(rows);
       return waitForDeliveryOutcome(client, "qitem-t", boundedDeps(), target).then((result) => ({ result, reads: client.reads }));
     };
@@ -529,6 +664,26 @@ describe("rig queue CLI", () => {
       expect(reads).toBe(1);
     });
 
+    it("a hosted member's waiting work keeps the failed outcome, and its receipt says no wake is sent", async () => {
+      const wakeResult = "awaiting-pickup: 'helper@hub' is a hosted member with no wake trigger, so no wake is sent.";
+      const { result, reads } = await verify([{ lastNudgeResult: wakeResult }]);
+      expect(result).toMatchObject({ outcome: "failed", wakeResult });
+      expect(result.detail).toMatch(/^The qitem is saved\. No wake is sent \(awaiting-pickup: /);
+      expect(result.detail).toContain("): the work waits in the member's queue until it reads it.");
+      expect(result.detail).not.toContain("The wake failed");
+      expect(reads).toBe(1);
+    });
+
+    it("keeps a recent hosted member's stated cadence visible in the sender receipt", async () => {
+      const wakeResult = "awaiting-pickup: 'helper@hub' is a hosted member that has been checking in about every 1 min. No wake is sent; this request waits in its queue for its next inbox read.";
+      const { result, reads } = await verify([{ lastNudgeResult: wakeResult }]);
+      expect(result).toMatchObject({ outcome: "failed", wakeResult });
+      expect(result.detail).toContain("has been checking in about every 1 min");
+      expect(result.detail).toContain("No wake is sent");
+      expect(result.detail).not.toContain("The wake failed");
+      expect(reads).toBe(1);
+    });
+
     it("a claimed row's unconfirmed wake reads claimed, not indeterminate, and is never verified", async () => {
       const { result, reads } = await verify([{ lastNudgeResult: "claimed", state: "in-progress", claimedAt: "2026-10-11T20:00:00.000Z", pickup: { state: "working" } }]);
       expect(reads).toBe(1);
@@ -560,11 +715,39 @@ describe("rig queue CLI", () => {
       expect(result.detail).not.toMatch(/ladder retries/);
     });
 
+    it("a draft-aware held wake says it's tried again on the seat's next idle report, within the cap (#48)", async () => {
+      const { result } = await verify([{ lastNudgeResult: "retained:draft_aware" }]);
+      expect(result).toMatchObject({ outcome: "retained", nextAction: "rig seat held-messages bob@rig" });
+      expect(result.detail).toContain("tried again when the seat next reports idle while it's still in draft-aware mode");
+      expect(result.detail).not.toContain("not retried automatically");
+    });
+
     it("only a missing wake result waits, up to the bound, then stays still-pending", async () => {
       const { result, reads } = await verify([{}]);
       expect(reads).toBeGreaterThan(1);
       expect(result).toMatchObject({ outcome: "still-pending", wakeResult: null, claim: { observed: false } });
       expect(result.detail).toContain("No terminal receipt was recorded within 10ms.");
+    });
+
+    it("a parked create reports no immediate wake and shows the row's recorded wake", async () => {
+      const { result, reads } = await verify([
+        { state: "blocked", blockedOn: "external:condition", lastNudgeResult: "verified" },
+      ], { destinationSession: "bob@rig", parked: true });
+      expect(reads).toBe(1);
+      expect(result).toMatchObject({ receiptSource: "terminal", outcome: "not-requested", wakeResult: "verified", claim: { observed: false } });
+      expect(result.detail).toContain("This request sent no immediate terminal wake.");
+      expect(result.detail).toContain("Wake and claim details reflect the recorded row state.");
+    });
+
+    it("a parked create keeps its no-wake outcome when the verification read fails", async () => {
+      const client = { get: vi.fn(async () => { throw new Error("read unavailable"); }) } as unknown as Pick<DaemonClient, "get">;
+      const result = await waitForDeliveryOutcome(client, "qitem-parked-read-fails", {}, {
+        destinationSession: "bob@rig",
+        parked: true,
+      });
+      expect(result).toMatchObject({ receiptSource: "terminal", outcome: "not-requested" });
+      expect(result.detail).toContain("This request sent no immediate terminal wake.");
+      expect(result.detail).toContain("delivery receipt could not be read: read unavailable");
     });
 
     it("a claim before any wake result ends the wait without a null duration", async () => {
@@ -593,14 +776,40 @@ describe("rig queue CLI", () => {
       expect(calls.filter((call) => call.method === "GET" && call.path === `/api/queue/${id}`)).toHaveLength(1);
     });
 
+  it("reports a fresh parked create's current Slack failure as current delivery", async () => {
+    const id = "qitem-park-current-slack-failure";
+    const row = validParkCreateResponse(id, {
+      destinationClass: "pane-bound",
+      ownerNotificationLevel: "ALERT",
+      deliveryOutcome: "transport-failed",
+      deliveryFailureDetail: "connector timeout",
+      lastNudgeResult: null,
+    });
+    const { deps, calls } = makeDeps({ routes: {
+      "POST /api/queue/create": { status: 201, data: row },
+      [`GET /api/queue/${id}`]: { status: 200, data: row },
+    } });
+    await runQueueCreate(deps, ["--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait",
+      "--blocked-on", "external:condition", "--verify", "--json"]);
+    const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+    expect(result.delivery).toMatchObject({
+      receiptSource: "terminal",
+      outcome: "not-requested",
+      gateway: { outcome: "transport-failed", connectorAccepted: false, detail: "connector timeout" },
+    });
+    expect(result.delivery.detail).toContain("Slack delivery transport-failed: connector timeout.");
+    expect(result.delivery.detail).not.toContain("This is not a failed handoff.");
+    expect(calls.filter((call) => call.method === "GET" && call.path === `/api/queue/${id}`)).toHaveLength(1);
+  });
+
     it("--no-nudge to a registered person's alias keeps the bounded gateway wait (daemon destinationClass)", async () => {
-      const { result, reads } = await verify([{ destinationClass: "gateway-routable" }], { destinationSession: "mike@kernel", nudge: false });
+      const { result, reads } = await verify([{ destinationClass: "gateway-routable" }], { destinationSession: "ada@kernel", nudge: false });
       expect(result).toMatchObject({ receiptSource: "gateway", destinationKind: "human", outcome: "still-pending", connectorAccepted: null, humanReadership: "unknown" });
       expect(reads).toBeGreaterThan(1);
     });
 
     it("--no-nudge to a registered person's alias settles on the gateway receipt", async () => {
-      const { result } = await verify([{ destinationClass: "gateway-routable" }, { destinationClass: "gateway-routable", deliveryOutcome: "posted" }], { destinationSession: "mike@kernel", nudge: false });
+      const { result } = await verify([{ destinationClass: "gateway-routable" }, { destinationClass: "gateway-routable", deliveryOutcome: "posted" }], { destinationSession: "ada@kernel", nudge: false });
       expect(result).toMatchObject({ receiptSource: "gateway", outcome: "posted", connectorAccepted: true });
     });
 
@@ -715,7 +924,7 @@ describe("rig queue CLI", () => {
     });
 
     it("a registry alias (<entityId>@<rig>) moves to the gateway receipt once gateway-owned lands", async () => {
-      const { result } = await verify([{}, { lastNudgeResult: "gateway-owned: 'mike@kernel' is a virtual paneless human destination" }, { lastNudgeResult: "gateway-owned: x", deliveryOutcome: "posted" }], { destinationSession: "mike@kernel" });
+      const { result } = await verify([{}, { lastNudgeResult: "gateway-owned: 'ada@kernel' is a virtual paneless human destination" }, { lastNudgeResult: "gateway-owned: x", deliveryOutcome: "posted" }], { destinationSession: "ada@kernel" });
       expect(result).toMatchObject({ receiptSource: "gateway", destinationKind: "human", outcome: "posted", connectorAccepted: true, humanReadership: "unknown" });
     });
 
@@ -889,6 +1098,573 @@ describe("rig queue CLI", () => {
       } finally {
         fs.rmSync(tmp, { recursive: true, force: true });
       }
+    });
+
+    it("create with --blocked-on and --wake-after sends one blocked create request", async () => {
+      const { deps, calls } = makeDeps({
+        routes: {
+          "POST /api/queue/create": {
+            status: 201,
+            data: {
+              qitemId: "qitem-create-park", state: "blocked", sourceSession: STUB_SENDER,
+              destinationSession: "bob@rig", body: "Wait for remote work", blockedOn: "external:remote-work",
+              parkWarning: null,
+            },
+          },
+        },
+      });
+      const program = createProgram({ queueDeps: deps });
+      program.exitOverride();
+      await program.parseAsync([
+        "node", "rig", "queue", "create",
+        "--id", "qitem-create-park",
+        "--destination", "bob@rig",
+        "--body", "Wait for remote work",
+        "--summary", "Wait for remote work",
+        "--blocked-on", "external:remote-work",
+        "--wake-after", "15m",
+        "--json",
+      ]);
+
+      const creates = calls.filter((call) => call.method === "POST" && call.path === "/api/queue/create");
+      expect(creates).toHaveLength(1);
+      expect(creates[0]?.body).toMatchObject({
+        destinationSession: "bob@rig",
+        body: "Wait for remote work",
+        blockedOn: "external:remote-work",
+        wakeAfterSeconds: 900,
+        nudge: false,
+      });
+      expect(JSON.parse(logs.at(-1)!)).toHaveProperty("parkWarning", null);
+      expect(calls.some((call) => call.method === "POST" && /\/update$/.test(call.path))).toBe(false);
+    });
+
+    it("create --verify reports a recorded claim when the timer fires between create and verification", async () => {
+      const id = "qitem-create-park-then-claim";
+      const claimedAt = "2026-11-18T01:00:01.000Z";
+      const row = { qitemId: id, sourceSession: STUB_SENDER, destinationSession: "bob@rig", body: "Wait", destinationClass: "pane-bound" };
+      const { deps, calls } = makeDeps({ routes: {
+        "POST /api/queue/create": { status: 201, data: {
+          ...row, state: "blocked", blockedOn: "external:condition", parkWarning: null,
+          createdAt: "2026-11-18T01:00:00.000Z",
+        } },
+        [`GET /api/queue/${id}`]: { status: 200, data: {
+          ...row, state: "in-progress", lastNudgeResult: "verified", claimedAt, pickup: { state: "working" },
+        } },
+      } });
+      await runQueueCreate(deps, [
+        "--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait",
+        "--blocked-on", "external:condition", "--wake-after", "1s", "--verify", "--json",
+      ]);
+
+      const request = calls.find((call) => call.method === "POST" && call.path === "/api/queue/create");
+      expect(request?.body).toMatchObject({ wakeAfterSeconds: 1, nudge: false });
+      const { delivery } = JSON.parse(logs.at(-1)!);
+      expect(delivery).toMatchObject({
+        receiptSource: "terminal", outcome: "not-requested", wakeResult: "verified",
+        claim: { observed: true, claimedAt, pickup: "working" },
+      });
+      expect(delivery.detail).toContain("This request sent no immediate terminal wake. Wake and claim details reflect the recorded row state.");
+      expect(delivery.detail).toContain(`Recorded claim at ${claimedAt} (pickup working).`);
+    });
+
+    it("create --verify for a park leaves the park warning to the daemon", async () => {
+      const id = "qitem-create-old-daemon";
+      const { deps, calls } = makeDeps({ routes: {
+        "POST /api/queue/create": { status: 201, data: { qitemId: id, state: "pending", sourceSession: STUB_SENDER, destinationSession: "bob@rig", body: "Wait" } },
+        [`GET /api/queue/${id}`]: { status: 200, data: { qitemId: id, state: "pending", sourceSession: STUB_SENDER, destinationSession: "bob@rig", body: "Wait", lastNudgeResult: null, destinationClass: "pane-bound" } },
+      } });
+      let now = 0;
+      deps.deliveryVerify = { timeoutMs: 10, intervalMs: 1, sleep: async (ms) => { now += ms; }, now: () => now };
+      const program = createProgram({ queueDeps: deps });
+      program.exitOverride();
+      await program.parseAsync(["node", "rig", "queue", "create", "--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait", "--wake-after", "15m", "--verify", "--json"]);
+      const request = calls.find((call) => call.method === "POST" && call.path === "/api/queue/create")!;
+      expect(request.body).toMatchObject({ wakeAfterSeconds: 900, nudge: false });
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result).toMatchObject({
+        state: "pending",
+        persisted: true,
+        delivery: { receiptSource: "terminal", outcome: "not-requested" },
+      });
+      expect(result).not.toHaveProperty("parkWarning");
+      expect(errors.join("\n")).not.toContain("The row is live and may start early.");
+      expect(calls.filter((call) => call.method === "GET" && call.path === `/api/queue/${id}`)).toHaveLength(1);
+    });
+
+    it("does not confirm a blocker-only create from a matching row read after the reply is lost", async () => {
+      const id = "qitem-create-lost-reply";
+      const { deps, calls } = makeDeps({
+        postError: { path: "/api/queue/create", error: new DaemonConnectionError("connection dropped", "ECONNRESET") },
+        // #3269: the read-back names this daemon as the sender, so it reads its host id first.
+        routes: { "GET /healthz": { status: 200, data: { selfHostId: "h1" } }, [`GET /api/queue/${id}`]: { status: 200, data: {
+          qitemId: id,
+          sourceSession: STUB_SENDER,
+          destinationSession: "bob@rig",
+          body: "Wait for release",
+          state: "blocked",
+          blockedOn: "external:release",
+        } } },
+      });
+      const program = createProgram({ queueDeps: deps });
+      program.exitOverride();
+      await program.parseAsync([
+        "node", "rig", "queue", "create", "--id", id,
+        "--destination", "bob@rig", "--body", "Wait for release", "--summary", "Wait for release",
+        "--blocked-on", "external:release", "--json",
+      ]);
+
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result).toMatchObject({
+        qitemId: id,
+        state: "blocked",
+        blockedOn: "external:release",
+      });
+      expect(result).not.toHaveProperty("parkWarning");
+      expect(result).not.toHaveProperty("parkReceipt");
+      expect(calls.filter((call) => call.method === "POST" && call.path === "/api/queue/create")).toHaveLength(1);
+      // #3269: read back once, as this sender's item by its id.
+      expect(calls.filter((call) => call.method === "GET" && call.path.startsWith(`/api/queue/by-sender/${id}?`))).toHaveLength(1);
+    });
+
+    it("keeps the prior forwarder's park warning unchanged", async () => {
+      const id = "qitem-create-prior-forwarder-pending";
+      const priorWarning = "The receiving daemon did not confirm the requested park options. The row was returned as saved; inspect its blocker and timer before relying on a wake.";
+      const { deps, calls } = makeDeps({ routes: {
+        "POST /api/queue/create": { status: 201, data: {
+          qitemId: id,
+          sourceSession: STUB_SENDER,
+          destinationSession: "bob@rig",
+          body: "Wait",
+          state: "pending",
+          parkWarning: { code: "qitem_park_not_confirmed", message: priorWarning },
+        } },
+      } });
+      const program = createProgram({ queueDeps: deps });
+      program.exitOverride();
+      await program.parseAsync(["node", "rig", "queue", "create", "--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait", "--wake-after", "15m", "--json"]);
+
+      const request = calls.find((call) => call.method === "POST" && call.path === "/api/queue/create")!;
+      expect(request.body).toMatchObject({ wakeAfterSeconds: 900, nudge: false });
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result).toMatchObject({ state: "pending", parkWarning: { code: "qitem_park_not_confirmed" } });
+      expect(result.parkWarning.message).toBe(priorWarning);
+      expect(errors.join("\n")).toContain(result.parkWarning.message);
+    });
+
+    it("accepts a matching blocker-only row from an older receiver", async () => {
+      const id = "qitem-create-prior-forwarder-blocked";
+      const { deps, calls } = makeDeps({ routes: {
+        "POST /api/queue/create": { status: 201, data: {
+          qitemId: id,
+          sourceSession: STUB_SENDER,
+          destinationSession: "bob@rig",
+          body: "Wait",
+          state: "blocked",
+          blockedOn: "external:condition",
+        } },
+      } });
+      const program = createProgram({ queueDeps: deps });
+      program.exitOverride();
+      await program.parseAsync(["node", "rig", "queue", "create", "--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait", "--blocked-on", "external:condition", "--json"]);
+
+      const request = calls.find((call) => call.method === "POST" && call.path === "/api/queue/create")!;
+      expect(request.body).toMatchObject({ nudge: false });
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result).toMatchObject({
+        state: "blocked",
+        blockedOn: "external:condition",
+      });
+      expect(result).not.toHaveProperty("parkWarning");
+    });
+
+    it("accepts the current daemon marker for a timed park", async () => {
+      const id = "qitem-create-current-forwarder-blocked";
+      const { deps, calls } = makeDeps({ routes: {
+        "POST /api/queue/create": { status: 201, data: {
+          qitemId: id,
+          sourceSession: STUB_SENDER,
+          destinationSession: "bob@rig",
+          body: "Wait",
+          state: "blocked",
+          blockedOn: "external:condition",
+          parkWarning: null,
+        } },
+      } });
+      const program = createProgram({ queueDeps: deps });
+      program.exitOverride();
+      await program.parseAsync([
+        "node", "rig", "queue", "create",
+        "--id", id,
+        "--destination", "bob@rig",
+        "--body", "Wait",
+        "--summary", "Wait",
+        "--blocked-on", "external:condition",
+        "--wake-after", "15m",
+        "--json",
+      ]);
+
+      const request = calls.find((call) => call.method === "POST" && call.path === "/api/queue/create")!;
+      expect(request.body).toMatchObject({ blockedOn: "external:condition", wakeAfterSeconds: 900, nudge: false });
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result).toMatchObject({ state: "blocked", blockedOn: "external:condition" });
+      expect(result).toHaveProperty("parkWarning", null);
+    });
+
+    it("accepts a no-timer blocker wake when the request sent a blocker", async () => {
+      const id = "qitem-create-blocker-wake";
+      const response = validParkCreateResponse(id, { blockedOn: "qitem-dependency", parkWarning: null });
+      const { deps } = makeDeps({ routes: { "POST /api/queue/create": { status: 201, data: response } } });
+      await runQueueCreate(deps, ["--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait", "--blocked-on", "qitem-dependency", "--json"]);
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result).toMatchObject({ state: "blocked", blockedOn: "qitem-dependency" });
+      expect(result).not.toHaveProperty("parkReceipt");
+    });
+
+    it("keeps a prior park warning unchanged when the requested blocker differs", async () => {
+      const id = "qitem-prior-park-warning";
+      const prior = { code: "remote_warning", message: "The receiver reported a warning.", fields: ["prior"], observed: { prior: 4 } };
+      const response = validParkCreateResponse(id, { parkWarning: prior, blockedOn: "external:other" });
+      const { deps } = makeDeps({ routes: { "POST /api/queue/create": { status: 201, data: response } } });
+      await runQueueCreate(deps, ["--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait", "--blocked-on", "external:condition", "--json"]);
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result.parkWarning).toEqual(prior);
+    });
+
+    it("keeps the returned row and warning from a successful park create", async () => {
+      const id = "qitem-create-malformed-park-receipt";
+      const { deps } = makeDeps({ routes: {
+        "POST /api/queue/create": { status: 201, data: {
+          qitemId: id,
+          sourceSession: STUB_SENDER,
+          destinationSession: "bob@rig",
+          body: "Wait",
+          state: "blocked",
+          blockedOn: "external:condition",
+          privateExtension: "kept-with-row",
+          parkWarning: { code: "remote_warning", message: "Saved with a receiver warning.", fields: ["prior"] },
+        } },
+      } });
+      const program = createProgram({ queueDeps: deps });
+      program.exitOverride();
+      await program.parseAsync(["node", "rig", "queue", "create", "--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait", "--blocked-on", "external:condition", "--json"]);
+
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result).toMatchObject({
+        state: "blocked",
+        parkWarning: { code: "remote_warning", message: "Saved with a receiver warning.", fields: ["prior"] },
+        privateExtension: "kept-with-row",
+      });
+      expect(result).not.toHaveProperty("parkReceipt");
+    });
+
+    it("does not build a park warning when the daemon omits one", async () => {
+      const id = "qitem-timed-park-old-daemon-row";
+      const response = validParkCreateResponse(id, {
+        waiting: { nextBackstop: { mechanism: "timer:existing", intervalSeconds: 900 } },
+      });
+      delete response.parkWarning;
+      const { deps } = makeDeps({ routes: { "POST /api/queue/create": { status: 201, data: response } } });
+      await runQueueCreate(deps, ["--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait", "--blocked-on", "external:condition", "--wake-after", "15m", "--json"]);
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result).toMatchObject({
+        state: "blocked",
+        blockedOn: "external:condition",
+      });
+      expect(result).not.toHaveProperty("parkWarning");
+    });
+
+    const stateWarningCases = ["pending", "blocked", "in-progress", "done", "failed", "denied", "canceled", "handed-off"];
+    it.each(stateWarningCases)("does not synthesize a park warning for state %s", async (state) => {
+      const id = `qitem-warning-${state}`;
+      const { deps } = makeDeps({ routes: { "POST /api/queue/create": { status: 201, data: validParkCreateResponse(id, {
+        state,
+        parkWarning: undefined,
+      }) } } });
+      await runQueueCreate(deps, ["--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait", "--blocked-on", "external:condition", "--json"]);
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result).not.toHaveProperty("parkWarning");
+    });
+
+    it("uses the shared verifier for an earlier gateway post on an unparked same-ID retry", async () => {
+      const id = "qitem-verify-existing-body-unparked";
+      const savedBody = "the existing saved body";
+      const row = validParkCreateResponse(id, {
+        body: savedBody,
+        deliveryOutcome: "posted",
+        createWarning: { code: "qitem_body_not_saved", message: "The supplied body was not saved." },
+      });
+      const { deps, calls } = makeDeps({ routes: {
+        "POST /api/queue/create": { status: 201, data: row },
+        [`GET /api/queue/${id}`]: { status: 200, data: row },
+      } });
+      await runQueueCreate(deps, ["--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait", "--verify", "--json"]);
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result).toMatchObject({
+        qitemId: id,
+        body: savedBody,
+        createWarning: { code: "qitem_body_not_saved", message: "The supplied body was not saved." },
+        persisted: true,
+        delivery: {
+          receiptSource: "gateway",
+          outcome: "posted",
+          connectorAccepted: true,
+        },
+      });
+      expect(result.delivery).not.toHaveProperty("gateway");
+      expect(result.delivery.detail).toBeUndefined();
+      expect(calls.filter((call) => call.method === "POST" && call.path === "/api/queue/create")).toHaveLength(1);
+      expect(calls.filter((call) => call.method === "GET" && call.path === `/api/queue/${id}`)).toHaveLength(1);
+      expect(process.exitCode).toBeUndefined();
+    });
+
+    it.each([
+      {
+        label: "same-body retry",
+        rowOverrides: {
+          destinationClass: "gateway-routable",
+          deliveryOutcome: "posted",
+          replyTo: "qitem-parent",
+          parkWarning: {
+            code: "qitem_park_not_confirmed",
+            message: "qitem qitem-verify-parked-gateway-same-body-retry already exists. The existing row is returned unchanged; this retry cannot confirm that its original blocker or timer matches the supplied park options. No second timer or delivery was created.",
+          },
+        },
+      },
+      {
+        label: "different-body retry",
+        rowOverrides: {
+          body: "the existing saved body",
+          destinationClass: "gateway-routable",
+          deliveryOutcome: "posted",
+          createWarning: { code: "qitem_body_not_saved", message: "The supplied body was not saved." },
+          parkWarning: { code: "qitem_park_not_confirmed", message: "The requested park is not confirmed." },
+        },
+      },
+    ])("does not report an earlier gateway human-ask delivery as current on a parked --verify $label", async ({ label, rowOverrides }) => {
+      const id = `qitem-verify-parked-gateway-${label.replace(/\s+/g, "-")}`;
+      const row = validParkCreateResponse(id, rowOverrides);
+      for (const compact of [false, true]) {
+        logs = [];
+        vi.stubEnv("OPENRIG_OUTPUT_COMPACT", compact ? "1" : "0");
+        const { deps, calls } = makeDeps({ routes: {
+          "POST /api/queue/create": { status: 201, data: row },
+          [`GET /api/queue/${id}`]: { status: 200, data: row },
+        } });
+        const flags = compact
+          ? ["--id", id, "--destination", "human@rig", "--body", "Wait", "--summary", "Wait", "--blocked-on", "external:condition", "--verify"]
+          : ["--id", id, "--destination", "human@rig", "--body", "Wait", "--summary", "Wait", "--blocked-on", "external:condition", "--verify", "--json"];
+        await runQueueCreate(deps, flags);
+        const output = logs.at(-1)!;
+        if (compact) {
+          expect(output).toContain("\"outcome\":\"not-requested\"");
+          expect(output).toContain("\"connectorAccepted\":null");
+          expect(output).toContain("This parked retry returned the existing row and started no new delivery. Row history: Slack receipt was posted.");
+          expect(output).not.toContain("\"outcome\":\"posted\"");
+          expect(output).not.toContain("\"connectorAccepted\":true");
+        } else {
+          const result = JSON.parse(output) as Record<string, any>;
+          expect(result).toMatchObject({
+            qitemId: id,
+            persisted: true,
+            parkWarning: { code: "qitem_park_not_confirmed" },
+            delivery: {
+              receiptSource: "gateway",
+              destinationKind: "human",
+              humanReadership: "unknown",
+              outcome: "not-requested",
+              connectorAccepted: null,
+              nextAction: `rig queue show ${id} --json`,
+            },
+          });
+          expect(result.delivery).not.toHaveProperty("threaded");
+          expect(result.delivery.detail).toContain("This parked retry returned the existing row and started no new delivery.");
+          expect(result.delivery.detail).toContain("Row history: Slack receipt was posted.");
+        }
+        expect(calls.filter((call) => call.method === "POST" && call.path === "/api/queue/create")).toHaveLength(1);
+        expect(calls.filter((call) => call.method === "GET" && call.path === `/api/queue/${id}`)).toHaveLength(1);
+        expect(process.exitCode).toBeUndefined();
+      }
+    });
+
+    it.each([
+      {
+        label: "earlier Slack post",
+        slackFields: { deliveryOutcome: "posted" },
+        expectedHistory: "Row history: Slack receipt was posted.",
+        forbiddenCurrent: ". Slack receipt: posted.",
+        expectNotFailed: true,
+      },
+      {
+        label: "earlier Slack transport failure",
+        slackFields: { deliveryOutcome: "transport-failed", deliveryFailureDetail: "old slack error" },
+        expectedHistory: "Row history: Slack delivery transport-failed: old slack error.",
+        forbiddenCurrent: ". Slack delivery transport-failed:",
+        expectNotFailed: false,
+      },
+    ])("marks an $label as row history on a hybrid terminal+Slack parked --verify same-ID retry", async ({
+      label, slackFields, expectedHistory, forbiddenCurrent, expectNotFailed,
+    }) => {
+      const id = `qitem-verify-parked-hybrid-${label.replace(/\s+/g, "-")}`;
+      const row = validParkCreateResponse(id, {
+        destinationClass: "pane-bound",
+        ownerNotificationLevel: "ALERT",
+        lastNudgeResult: "verified",
+        ...slackFields,
+        parkWarning: {
+          code: "qitem_park_not_confirmed",
+          message: `qitem ${id} already exists. The existing row is returned unchanged; this retry cannot confirm that its original blocker or timer matches the supplied park options. No second timer or delivery was created.`,
+        },
+      });
+      for (const compact of [false, true]) {
+        logs = [];
+        vi.stubEnv("OPENRIG_OUTPUT_COMPACT", compact ? "1" : "0");
+        const { deps, calls } = makeDeps({ routes: {
+          "POST /api/queue/create": { status: 201, data: row },
+          [`GET /api/queue/${id}`]: { status: 200, data: row },
+        } });
+        const flags = compact
+          ? ["--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait", "--blocked-on", "external:condition", "--verify"]
+          : ["--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait", "--blocked-on", "external:condition", "--verify", "--json"];
+        await runQueueCreate(deps, flags);
+        const output = logs.at(-1)!;
+        if (compact) {
+          expect(output).toContain(expectedHistory);
+          expect(output).not.toContain(forbiddenCurrent);
+          expect(output).not.toContain("\"gateway\":");
+        } else {
+          const result = JSON.parse(output) as Record<string, any>;
+          expect(result.delivery).toMatchObject({
+            receiptSource: "terminal",
+            destinationKind: "human",
+            humanReadership: "unknown",
+            outcome: "not-requested",
+            wakeResult: "verified",
+          });
+          expect(result.delivery).not.toHaveProperty("gateway");
+          expect(result.delivery.detail).toContain(expectedHistory);
+          expect(result.delivery.detail).not.toContain(forbiddenCurrent);
+          if (expectNotFailed) expect(result.delivery.detail).toContain("This is not a failed handoff.");
+          else expect(result.delivery.detail).not.toContain("This is not a failed handoff.");
+        }
+        expect(calls.filter((call) => call.method === "GET" && call.path === `/api/queue/${id}`)).toHaveLength(1);
+      }
+    });
+
+    it("keeps an existing matching row from a same-ID retry but does not infer its earlier park", async () => {
+      const id = "qitem-same-id-retry";
+      const row = validParkCreateResponse(id, {
+        parkWarning: {
+          code: "qitem_park_not_confirmed",
+          message: `qitem ${id} already exists. The existing row is returned unchanged; this retry cannot confirm that its original blocker or timer matches the supplied park options. No second timer or delivery was created.`,
+        },
+      });
+      const { deps } = makeDeps({ routes: { "POST /api/queue/create": { status: 201, data: row } } });
+      await runQueueCreate(deps, ["--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait", "--blocked-on", "external:condition", "--json"]);
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result).toMatchObject({
+        qitemId: id,
+        parkWarning: { code: "qitem_park_not_confirmed" },
+      });
+      expect(result).not.toHaveProperty("parkReceipt");
+      expect(result.parkWarning.message).toContain("this retry cannot confirm that its original blocker or timer matches the supplied park options");
+      expect(process.exitCode).toBeUndefined();
+    });
+
+    it("returns the saved row and warns when a same-ID retry body was not saved", async () => {
+      const id = "qitem-same-id-body-mismatch";
+      const receivedBody = "private-body-text";
+      const row = validParkCreateResponse(id, {
+        body: receivedBody,
+        createWarning: { code: "qitem_body_not_saved", message: "The existing row body was not saved." },
+        parkWarning: { code: "qitem_park_not_confirmed", message: "The requested park is not confirmed." },
+      });
+      const { deps, calls } = makeDeps({ routes: { "POST /api/queue/create": { status: 201, data: row } } });
+      await runQueueCreate(deps, ["--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait", "--blocked-on", "external:condition", "--json"]);
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result).toMatchObject({ qitemId: id, body: receivedBody, createWarning: { code: "qitem_body_not_saved" } });
+      expect(result).not.toHaveProperty("parkReceipt");
+      expect(result).not.toHaveProperty("createOutcome");
+      expect(calls.filter((call) => call.method === "GET")).toHaveLength(0);
+    });
+
+    it.each([
+      {
+        label: "a previous Slack transport failure",
+        extra: { deliveryOutcome: "transport-failed", deliveryFailureDetail: "old connector failure" },
+      },
+      {
+        label: "a recorded-only Slack row",
+        extra: { ownerNotificationLevel: "RECORD", deliveryOutcome: null },
+      },
+    ])("does not synthesize a Slack receipt from $label for an exact same-body parked retry", async ({ extra }) => {
+      const id = "qitem-same-body-parked-slack-history";
+      const row = validParkCreateResponse(id, {
+        destinationClass: "gateway-routable",
+        ...extra,
+        parkWarning: {
+          code: "qitem_park_not_confirmed",
+          message: `qitem ${id} already exists. The existing row is returned unchanged; this retry cannot confirm that its original blocker or timer matches the supplied park options. No second timer or delivery was created.`,
+        },
+      });
+      const { deps, calls } = makeDeps({ routes: { "POST /api/queue/create": { status: 201, data: row } } });
+      await runQueueCreate(deps, ["--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait", "--blocked-on", "external:condition", "--json"]);
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result.deliveryOutcome).toBe(extra.deliveryOutcome ?? null);
+      expect(result.deliveryFailureDetail).toBe(extra.deliveryFailureDetail);
+      expect(result).not.toHaveProperty("delivery");
+      expect(JSON.stringify(result)).not.toContain("Prior row history: Slack");
+      expect(result.parkWarning).toMatchObject({ code: "qitem_park_not_confirmed" });
+      expect(calls.filter((call) => call.method === "GET")).toHaveLength(0);
+    });
+
+    it("does not treat a matching watchdog backstop as this request's live one-shot timer after readback", async () => {
+      const id = "qitem-park-readback-watchdog";
+      const { deps, calls } = makeDeps({
+        postError: { path: "/api/queue/create", error: new DaemonConnectionError("connection dropped", "ECONNRESET") },
+        routes: { ["GET /api/queue/" + id]: { status: 200, data: {
+          qitemId: id, state: "blocked", blockedOn: "external:condition",
+          sourceSession: STUB_SENDER, destinationSession: "bob@rig", body: "Wait",
+          waiting: { nextBackstop: { mechanism: "watchdog:existing", intervalSeconds: 900 } },
+        } } },
+      });
+      await runQueueCreate(deps, ["--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait",
+        "--blocked-on", "external:condition", "--wake-after", "15m", "--json"]);
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result).toMatchObject({
+        qitemId: id,
+        state: "blocked",
+      });
+      expect(result).not.toHaveProperty("parkWarning");
+      expect(calls.filter((call) => call.method === "POST" && call.path === "/api/queue/create")).toHaveLength(1);
+      // #3269: read back once, as this sender's item by its id.
+      expect(calls.filter((call) => call.method === "GET" && call.path.startsWith(`/api/queue/by-sender/${id}?`))).toHaveLength(1);
+    });
+
+    it("does not confirm a park from a matching recovery GET", async () => {
+      const id = "qitem-readback-positive-park-row";
+      const { deps, calls } = makeDeps({
+        postError: { path: "/api/queue/create", error: new DaemonConnectionError("connection dropped", "ECONNRESET") },
+        // #3269: the read-back names this daemon as the sender, so it reads its host id first.
+        routes: { "GET /healthz": { status: 200, data: { selfHostId: "h1" } }, [`GET /api/queue/${id}`]: { status: 200, data: {
+          qitemId: id,
+          sourceSession: STUB_SENDER,
+          destinationSession: "bob@rig",
+          body: "Wait",
+          state: "blocked",
+          blockedOn: "external:condition",
+        } } },
+      });
+
+      await runQueueCreate(deps, ["--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait", "--blocked-on", "external:condition", "--json"]);
+
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result).toMatchObject({ qitemId: id, state: "blocked", blockedOn: "external:condition" });
+      expect(result).not.toHaveProperty("parkWarning");
+      expect(result).not.toHaveProperty("persisted");
+      expect(process.exitCode).toBeUndefined();
+      // #3269: read back once, as this sender's item by its id.
+      expect(calls.filter((call) => call.method === "GET" && call.path.startsWith(`/api/queue/by-sender/${id}?`))).toHaveLength(1);
     });
 
     it("create with both --body and --body-file errors with exit 1 + 3-part error + does NOT contact the daemon", async () => {
@@ -1158,6 +1934,48 @@ describe("rig queue CLI", () => {
       evidenceRef: undefined,
       transitionNote: "audit bytes",
     });
+    expect(calls.some((c) => c.method === "GET" && c.path === "/api/queue/qitem-note")).toBe(true);
+  });
+
+  it("update reports success only after canonical read-back matches the requested state", async () => {
+    const row = { qitemId: "qitem-verified", state: "in-progress", summary: "working" };
+    const { deps, calls } = makeDeps({ routes: {
+      "POST /api/queue/qitem-verified/update": { status: 200, data: { qitemId: "qitem-verified", state: "in-progress" } },
+      "GET /api/queue/qitem-verified": { status: 200, data: row },
+    } });
+    await createProgram({ queueDeps: deps }).parseAsync([
+      "node", "rig", "queue", "update", "qitem-verified", "--state", "in-progress", "--summary", "working", "--json",
+    ]);
+    expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual([
+      "POST /api/queue/qitem-verified/update",
+      "GET /api/queue/qitem-verified",
+    ]);
+    expect(JSON.parse(logs.at(-1)!)).toMatchObject(row);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it("update fails closed when canonical read-back does not contain the requested state", async () => {
+    const { deps } = makeDeps({ routes: {
+      "POST /api/queue/qitem-mismatch/update": { status: 200, data: { qitemId: "qitem-mismatch", state: "in-progress" } },
+      "GET /api/queue/qitem-mismatch": { status: 200, data: { qitemId: "qitem-mismatch", state: "pending" } },
+    } });
+    await createProgram({ queueDeps: deps }).parseAsync([
+      "node", "rig", "queue", "update", "qitem-mismatch", "--state", "in-progress", "--json",
+    ]);
+    expect(process.exitCode).toBe(1);
+    expect(JSON.parse(errors.at(-1)!)).toMatchObject({ error: "queue_update_readback_failed" });
+    expect(logs).toEqual([]);
+  });
+
+  it("update forwards an explicitly accepted closure deadline without a state change", async () => {
+    const { deps, calls } = makeDeps();
+    const program = createProgram({ queueDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "queue", "update", "qitem-estimate", "--closure-required-at", "2026-11-04T10:00:00.000Z", "--note", "Coordinator accepted the revised estimate", "--json"]);
+    expect(calls.find(c => c.path === "/api/queue/qitem-estimate/update")?.body).toMatchObject({
+      closureRequiredAt: "2026-11-04T10:00:00.000Z", transitionNote: "Coordinator accepted the revised estimate",
+    });
+    expect(calls.find(c => c.path === "/api/queue/qitem-estimate/update")?.body).toHaveProperty("state", undefined);
   });
 
   it("update forwards explicit reopen acknowledgment", async () => {
@@ -1195,6 +2013,30 @@ describe("rig queue CLI", () => {
       state: "blocked",
       blockedOn: "external:cooldown",
       transitionNote: "continuation: resume after the cooldown",
+      wakeAfterSeconds: 90,
+    });
+  });
+
+  it.each([
+    { label: "note only", flags: ["--note", "checked the source"], expected: "checked the source" },
+    { label: "note and continuation", flags: ["--note", "checked the source", "--continuation", "resume the review"], expected: "continuation: resume the review\n\nchecked the source" },
+    { label: "multiline note and continuation", flags: ["--note", "checked the source\nkept the evidence", "--continuation", "resume the review"], expected: "continuation: resume the review\n\nchecked the source\nkept the evidence" },
+    { label: "empty continuation", flags: ["--note", "checked the source", "--continuation", ""], expected: "checked the source" },
+    { label: "whitespace-only continuation with note", flags: ["--note", "checked the source", "--continuation", " \t\n "], expected: "checked the source" },
+    { label: "whitespace-only continuation without note", flags: ["--continuation", " \t\n "], expected: "parked on external:cooldown" },
+    { label: "neither flag", flags: [], expected: "parked on external:cooldown" },
+  ])("block preserves the audit note: $label", async ({ flags, expected }) => {
+    const { deps, calls } = makeDeps();
+    const program = createProgram({ queueDeps: deps });
+    program.exitOverride();
+    await program.parseAsync([
+      "node", "rig", "queue", "block", "qitem-park",
+      "--on", "external:cooldown", "--wake-after", "90s", ...flags, "--json",
+    ]);
+    expect(calls.find((c) => c.path === "/api/queue/qitem-park/update")?.body).toMatchObject({
+      state: "blocked",
+      blockedOn: "external:cooldown",
+      transitionNote: expected,
       wakeAfterSeconds: 90,
     });
   });
@@ -1277,6 +2119,22 @@ describe("rig queue CLI", () => {
     expect(call).toBeDefined();
     expect(call!.path).toContain("session=bob%40rig");
     expect(call!.path).toContain("recentLimit=10");
+  });
+
+  // The refocus hook passes --held-work on its one lookup; every other whoami asks for nothing more.
+  it("whoami asks for held and pending work (held=1) only with --held-work", async () => {
+    const pathFor = async (extra: string[]) => {
+      const { deps, calls } = makeDeps();
+      const program = createProgram({ queueDeps: deps });
+      program.exitOverride();
+      await program.parseAsync(["node", "rig", "queue", "whoami", "--session", "bob@rig", "--json", ...extra]);
+      return calls.find((c) => c.method === "GET" && c.path.startsWith("/api/queue/whoami"))!.path;
+    };
+    expect(await pathFor([])).toBe("/api/queue/whoami?session=bob%40rig&recentLimit=25");
+    expect(await pathFor(["--held-work"])).toBe("/api/queue/whoami?session=bob%40rig&recentLimit=25&held=1");
+    expect(await pathFor(["--work-candidates", "--held-work"])).toBe("/api/queue/whoami?session=bob%40rig&recentLimit=25&candidates=1&held=1");
+    // After a compaction the refocus hook also asks for the seat's current workflow packets.
+    expect(await pathFor(["--held-work", "--workflow-packets"])).toBe("/api/queue/whoami?session=bob%40rig&recentLimit=25&held=1&workflow=1");
   });
 
   it("plain whoami ends with one line per candidate to choose from; --json adds nothing", async () => {
@@ -1564,6 +2422,267 @@ describe("rig queue CLI", () => {
     expect(call!.path).not.toContain("rig=");
   });
 
+  it("issue2728 list sends repeated exact tags and canonical mission/slice aliases once", async () => {
+    const { deps, calls } = makeDeps();
+    const program = createProgram({ queueDeps: deps });
+    program.exitOverride();
+    await program.parseAsync([
+      "node", "rig", "queue", "list", "--all", "--all-rigs",
+      "--tag", "review", "--tag", "publish", "--tag", "mission:launch",
+      "--mission", "launch", "--slice", "docs", "--tag", "comma,separated", "--json",
+    ]);
+    const call = calls.find((candidate) => candidate.method === "GET" && candidate.path.startsWith("/api/queue/list"));
+    expect(call).toBeDefined();
+    const params = new URLSearchParams(call!.path.split("?")[1]);
+    expect(params.getAll("tag")).toEqual(["review", "publish", "mission:launch", "slice:docs", "comma,separated"]);
+    expect(params.get("limit")).toBe("100");
+  });
+
+  it("issue2728 refuses a blank tag before contacting the daemon", async () => {
+    const { deps, calls } = makeDeps();
+    const program = createProgram({ queueDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "queue", "list", "--tag", " ", "--json"]);
+    expect(calls).toHaveLength(0);
+    expect(process.exitCode).toBe(1);
+    expect(logs.join("\n")).toContain('"error":"tag_invalid"');
+    expect(logs.join("\n")).toContain("tag filters cannot be blank");
+  });
+
+  it("issue2728 clears captured list tags after blank refusal when reusing the same command", async () => {
+    const { deps, calls } = makeDeps({
+      routes: {
+        "GET /api/queue/list?tag=fresh&limit=100": { status: 200, data: [] },
+      },
+    });
+    const program = createProgram({ queueDeps: deps });
+    program.exitOverride();
+
+    await program.parseAsync([
+      "node", "rig", "queue", "list", "--all", "--all-rigs", "--full", "--tag", "stale", "--tag", " ", "--json",
+    ]);
+    expect(calls).toHaveLength(0);
+    expect(process.exitCode).toBe(1);
+
+    process.exitCode = undefined;
+    await program.parseAsync([
+      "node", "rig", "queue", "list", "--all", "--all-rigs", "--full", "--tag", "fresh", "--json",
+    ]);
+
+    const call = calls.find((candidate) => candidate.method === "GET" && candidate.path.startsWith("/api/queue/list"));
+    expect(call).toBeDefined();
+    const params = new URLSearchParams(call!.path.split("?")[1]);
+    expect(params.getAll("tag")).toEqual(["fresh"]);
+  });
+
+  it.each([
+    {
+      after: "an invalid option argument",
+      abortedArgs: ["node", "rig", "queue", "list", "--tag", "stale", "--limit", "0"],
+      exitCode: "commander.invalidArgument",
+      nextArgs: ["node", "rig", "queue", "list", "--all", "--all-rigs", "--json"],
+      expectedTags: [],
+    },
+    {
+      after: "help following tag and mission collection",
+      abortedArgs: ["node", "rig", "queue", "list", "--tag", "stale", "--mission", "old", "--help"],
+      exitCode: "commander.helpDisplayed",
+      nextArgs: ["node", "rig", "queue", "list", "--all", "--all-rigs", "--slice", "fresh", "--json"],
+      expectedTags: ["slice:fresh"],
+    },
+  ])("issue2728 clears list tags after $after when reusing the same command", async ({ abortedArgs, exitCode, nextArgs, expectedTags }) => {
+    const { deps, calls } = makeDeps();
+    const program = createProgram({ queueDeps: deps });
+    program.exitOverride();
+    program.commands.find((command) => command.name() === "queue")!.commands.find((command) => command.name() === "list")!.exitOverride();
+    program.configureOutput({ writeOut: () => {}, writeErr: () => {} });
+
+    let abortedWith: unknown;
+    try {
+      await program.parseAsync(abortedArgs);
+    } catch (error) {
+      abortedWith = error;
+    }
+    expect(abortedWith).toBeInstanceOf(CommanderError);
+    expect((abortedWith as CommanderError).code).toBe(exitCode);
+    expect(calls).toHaveLength(0);
+
+    await program.parseAsync(nextArgs);
+
+    const call = calls.find((candidate) => candidate.method === "GET" && candidate.path.startsWith("/api/queue/list"));
+    expect(call).toBeDefined();
+    const params = new URLSearchParams(call!.path.split("?")[1]);
+    expect(params.getAll("tag")).toEqual(expectedTags);
+    expect(params.has("tag")).toBe(expectedTags.length > 0);
+  });
+
+  it("issue2728 does not print rows when a daemon returns a row missing a requested tag", async () => {
+    const { deps, calls } = makeDeps({
+      routes: {
+        "GET /api/queue/list?tag=review&limit=100": {
+          status: 200,
+          data: [{ qitemId: "qitem-unfiltered", tags: ["other"] }],
+        },
+      },
+    });
+    const program = createProgram({ queueDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "queue", "list", "--all", "--all-rigs", "--full", "--tag", "review", "--json"]);
+    expect(calls).toHaveLength(1);
+    expect(process.exitCode).toBe(1);
+    expect(logs.join("\n")).toContain("filter_unsupported");
+    expect(logs.join("\n")).not.toContain("qitem-unfiltered");
+  });
+
+  it("list help describes accepted time forms and the stderr notice", async () => {
+    const { deps, calls } = makeDeps();
+    const program = createProgram({ queueDeps: deps });
+    const list = program.commands.find(command => command.name() === "queue")!
+      .commands.find(command => command.name() === "list")!;
+    let help = "";
+    list.exitOverride().configureOutput({ writeOut: text => { help += text; } });
+    await expect(program.parseAsync(["node", "rig", "queue", "list", "--help"]))
+      .rejects.toMatchObject({ code: "commander.helpDisplayed" });
+    expect(help).toContain("Date-only values, local times and legacy date formats also work");
+    expect(help).toContain("stderr notice for assumed zones or normalized dates");
+    expect(calls).toEqual([]);
+  });
+
+  it("list --updated-since forwards an inclusive time bound and keeps the page output", async () => {
+    const rows = [{ qitemId: "qitem-at-bound", tsUpdated: "2026-12-01T05:00:00.000Z" }];
+    const headers = new Headers({ "X-OpenRig-Limit": "1", "X-OpenRig-Truncated": "1" });
+    const { deps, calls } = makeDeps({
+      routes: {
+        "GET /api/queue/list?activeOnly=1&compact=1&destinationSession=bob%40rig&state=pending&updatedSince=2026-12-01T05%3A00%3A00.000Z&limit=1":
+          { status: 200, data: rows, headers },
+      },
+    });
+    const program = createProgram({ queueDeps: deps });
+    program.exitOverride();
+    await program.parseAsync([
+      "node", "rig", "queue", "list", "--destination", "bob@rig", "--state", "pending",
+      "--updated-since", "2026-12-01T00:00:00-05:00", "--limit", "1", "--json",
+    ]);
+    expect(calls).toHaveLength(1);
+    expect(logs).toEqual([JSON.stringify(rows)]);
+    expect(errors).toEqual(["this page stops at --limit 1 and more rows match; pass a larger --limit to see the rest"]);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it.each(["", " ", "yesterday"])("list --updated-since rejects %j before a daemon read", async (time) => {
+    const { deps, calls } = makeDeps();
+    const program = createProgram({ queueDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "queue", "list", "--updated-since", time, "--json"]);
+    expect(calls).toEqual([]);
+    expect(JSON.parse(logs.join("\n"))).toMatchObject({ error: "updated_since_invalid" });
+    expect(process.exitCode).toBe(1);
+  });
+
+  it.each([
+    ["2026-12-01", "2026-12-01T00:00:00.000Z", /midnight UTC/],
+    ["2026-12-01T05:00:00", "2026-12-01T13:00:00.000Z", /host local time.*America\/Los_Angeles/],
+    ["December 1 2026 05:00 GMT", "2026-12-01T05:00:00.000Z", null],
+    ["December 1 2026 05:00 (GMT)", "2026-12-01T13:00:00.000Z", /host local time/],
+    ["GMT December 1 2026 05:00", "2026-12-01T13:00:00.000Z", /host local time/],
+    ["2026-12-01 ", "2026-12-01T08:00:00.000Z", /host local time/],
+    ["December 1 2026 05:00 -0800", "2026-12-01T13:00:00.000Z", null],
+    ["December 1 2026 05:00 PM -0500", "2026-12-01T22:00:00.000Z", null],
+    ["December 1 2026 05:00 AM +02:30", "2026-12-01T02:30:00.000Z", null],
+    ["December 1 2026 05:00 PM", "2026-12-02T01:00:00.000Z", /host local time/],
+    ["2026-02-30T00:00:00Z", "2026-03-02T00:00:00.000Z", /normalized.*calendar date/],
+    ["2026-02-30T00:00:00", "2026-03-02T08:00:00.000Z", /host local time.*normalized.*calendar date/],
+    ["2026-12-01T23:00:00-05:00", "2026-12-02T04:00:00.000Z", null],
+  ])("list --updated-since accepts %j and reports its interpretation on stderr", async (time, instant, notice) => {
+    vi.stubEnv("TZ", "America/Los_Angeles");
+    const route = `/api/queue/list?updatedSince=${encodeURIComponent(instant)}&limit=100`;
+    const { deps, calls } = makeDeps({ routes: { [`GET ${route}`]: { status: 200, data: [] } } });
+    const program = createProgram({ queueDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "queue", "list", "--all", "--all-rigs", "--full", "--updated-since", time, "--json"]);
+    expect(calls.map((call) => call.path)).toEqual([route]);
+    expect(logs).toEqual(["[]"]);
+    if (notice) {
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toMatch(notice);
+      expect(errors[0]).toContain(instant);
+    } else {
+      expect(errors).toEqual([]);
+    }
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it.each([
+    [{ qitemId: "qitem-older", tsUpdated: "2026-12-01T04:59:59.999Z" }, "filter_unsupported"],
+    [{ qitemId: "qitem-no-time" }, "filter_unverifiable"],
+    [{ qitemId: "qitem-bad-time", tsUpdated: "unknown" }, "filter_unverifiable"],
+  ])("list --updated-since reports %j as %s without filtering the page locally", async (row, error) => {
+    const { deps } = makeDeps({
+      routes: {
+        "GET /api/queue/list?activeOnly=1&updatedSince=2026-12-01T05%3A00%3A00.000Z&limit=100":
+          { status: 200, data: [row] },
+      },
+    });
+    const program = createProgram({ queueDeps: deps });
+    program.exitOverride();
+    await program.parseAsync([
+      "node", "rig", "queue", "list", "--all-rigs", "--full", "--updated-since", "2026-12-01T05:00:00Z", "--json",
+    ]);
+    expect(JSON.parse(logs.join("\n"))).toMatchObject({ error });
+    expect(logs.join("\n")).not.toContain(row.qitemId);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("list --updated-since prints an empty page unchanged", async () => {
+    const { deps } = makeDeps({
+      routes: {
+        "GET /api/queue/list?activeOnly=1&compact=1&updatedSince=2026-12-01T05%3A00%3A00.000Z&limit=100":
+          { status: 200, data: [] },
+      },
+    });
+    const program = createProgram({ queueDeps: deps });
+    program.exitOverride();
+    await program.parseAsync([
+      "node", "rig", "queue", "list", "--all-rigs", "--updated-since", "2026-12-01T05:00:00Z", "--json",
+    ]);
+    expect(logs).toEqual(["[]"]);
+    expect(errors).toEqual([]);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it("list says on stderr when the daemon cut the page, and leaves stdout as it was (#3572)", async () => {
+    const rows = [{ qitemId: "qitem-newest" }, { qitemId: "qitem-next" }];
+    // The notice names the limit the daemon says it applied, not the one asked for.
+    const page = (truncated: string) => new Headers({ "X-OpenRig-Limit": "7", "X-OpenRig-Truncated": truncated });
+    const { deps } = makeDeps({
+      routes: {
+        "GET /api/queue/list?limit=2": [
+          { status: 200, data: rows, headers: page("1") },
+          { status: 200, data: rows, headers: page("1") },
+          { status: 200, data: rows, headers: page("0") },
+          { status: 200, data: rows },
+        ],
+      },
+    });
+    const run = async (...extra: string[]) => {
+      logs.length = 0; errors.length = 0;
+      const program = createProgram({ queueDeps: deps });
+      program.exitOverride();
+      await program.parseAsync(["node", "rig", "queue", "list", "--full", "--all", "--all-rigs", "--limit", "2", ...extra]);
+      return { stdout: [...logs], stderr: [...errors] };
+    };
+    const notice = "this page stops at --limit 7 and more rows match; pass a larger --limit to see the rest";
+
+    // Cut, in JSON and in the default output: the rows unchanged on stdout, one line on stderr naming the limit.
+    expect(await run("--json")).toEqual({ stdout: [JSON.stringify(rows)], stderr: [notice] });
+    expect(await run()).toEqual({ stdout: [JSON.stringify(rows, null, 2)], stderr: [notice] });
+    // Exactly the limit matched: nothing on stderr.
+    expect(await run("--json")).toEqual({ stdout: [JSON.stringify(rows)], stderr: [] });
+    // A daemon that doesn't send the marker: nothing on stderr either.
+    expect(await run("--json")).toEqual({ stdout: [JSON.stringify(rows)], stderr: [] });
+    expect(process.exitCode).toBeUndefined();
+  });
+
   it("list -a includes history (no activeOnly param)", async () => {
     const saved = process.env.OPENRIG_SESSION_NAME;
     process.env.OPENRIG_SESSION_NAME = "dev1@my-rig";
@@ -1611,6 +2730,7 @@ describe("rig queue CLI", () => {
     expect(call).toBeDefined();
     expect(call!.path).not.toContain("compact=");
     expect(call!.path).not.toContain("activeOnly=");
+    expect(call!.path).not.toContain("updatedSince=");
     expect(call!.path).not.toContain("rig=");
     expect(call!.path).not.toContain("as=");
   });
@@ -1704,6 +2824,50 @@ describe("rig queue CLI", () => {
     expect(process.exitCode).toBe(1);
     expect(errors.join("\n")).toMatch(/--owned.*OPENRIG_SESSION_NAME.*RIGGED_SESSION_NAME/i);
     expect(calls.some((call) => call.method === "GET" && call.path.startsWith("/api/queue/list"))).toBe(false);
+  });
+
+  it.each([[], ["--json"]])("list --mine without either seat identity warns and keeps the unfiltered list %j", async (...mode) => {
+    vi.stubEnv("OPENRIG_SESSION_NAME", "");
+    vi.stubEnv("RIGGED_SESSION_NAME", "");
+    const listCall = async (...args: string[]) => {
+      const { deps, calls } = makeDeps();
+      const program = createProgram({ queueDeps: deps });
+      program.exitOverride();
+      logs.length = 0;
+      errors.length = 0;
+      await program.parseAsync(["node", "rig", "queue", "list", ...args, ...mode]);
+      return {
+        paths: calls.filter((call) => call.method === "GET" && call.path.startsWith("/api/queue/list")).map((call) => call.path),
+        stdout: [...logs],
+        stderr: errors.join("\n"),
+      };
+    };
+
+    const plain = await listCall();
+    const mine = await listCall("--mine");
+
+    expect(process.exitCode).toBeUndefined();
+    expect(mine.paths).toEqual(plain.paths);
+    expect(mine.stdout).toEqual(plain.stdout);
+    expect(plain.stderr).not.toMatch(/--mine/);
+    expect(mine.stderr).toMatch(/--mine could not identify a seat.*not filtered by caller identity/i);
+    expect(mine.stderr).toMatch(/OPENRIG_SESSION_NAME.*RIGGED_SESSION_NAME.*--source.*--destination/);
+
+    const filtered = await listCall("--mine", "--source", "lead@r", "--destination", "next@r");
+    expect(filtered.paths).toHaveLength(1);
+    expect(filtered.paths[0]).toContain("sourceSession=lead%40r");
+    expect(filtered.paths[0]).toContain("destinationSession=next%40r");
+    expect(filtered.paths[0]).not.toContain("as=");
+    expect(filtered.stderr).toMatch(/--mine could not identify a seat/);
+  });
+
+  it("list --mine with a known seat does not warn", async () => {
+    vi.stubEnv("OPENRIG_SESSION_NAME", "dev1-driver@openrig-delivery");
+    const { deps } = makeDeps();
+    const program = createProgram({ queueDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "queue", "list", "--mine", "--json"]);
+    expect(errors.join("\n")).not.toMatch(/--mine could not identify/);
   });
 
   it("S4b RED: list help distinguishes destination-owned obligations from --mine's authored union", () => {
@@ -1805,7 +2969,8 @@ describe("rig queue CLI", () => {
       const printed = JSON.parse(logs[0]);
       expect(printed.bodyTruncated).toBe(true);
       expect(printed.bodyBytes).toBe(1000);
-      expect(Array.from(printed.body).length).toBe(512);
+      // Keep the first 512 code points, then mark the cut inside the body.
+      expect(printed.body).toBe(`${"A".repeat(512)}…[cut at 512 of 1000 chars; rig queue show 'qitem-1' --full]`);
       // #1806: stdout is the record alone and parses as JSON; the marker line, with the honest total byte size, is on stderr
       expect(JSON.parse(logs.join("\n"))).toMatchObject({ qitemId: "qitem-1", bodyTruncated: true });
       expect(errors.join("\n")).toContain("bounded preview — complete body is 1000 bytes; full record");
@@ -1848,7 +3013,24 @@ describe("rig queue CLI", () => {
       const printed = JSON.parse(logs[0]);
       expect(printed.bodyTruncated).toBe(true);
       expect(printed.bodyBytes).toBe(1000);
-      expect(Array.from(printed.body).length).toBe(PREVIEW_MAX_CODEPOINTS);
+      const marker = "…[cut at 512 of 1000 chars; rig queue show 'qitem-1' --full]";
+      expect(printed.body.endsWith(marker)).toBe(true);
+      expect(Array.from(printed.body.slice(0, -marker.length)).length).toBe(PREVIEW_MAX_CODEPOINTS);
+    });
+
+    it("show default: a multibyte body's marker counts code points, not bytes", async () => {
+      const full = "😀".repeat(600); // 600 code points, 2400 bytes
+      const { deps } = showRoute({ qitemId: "qitem-1", body: full });
+      const program = createProgram({ queueDeps: deps });
+      program.exitOverride();
+      await program.parseAsync(["node", "rig", "queue", "show", "qitem-1", "--json"]);
+      const printed = JSON.parse(logs[0]);
+      expect(printed.bodyBytes).toBe(2400);
+      expect(printed.body).toBe(`${"😀".repeat(512)}…[cut at 512 of 600 chars; rig queue show 'qitem-1' --full]`);
+    });
+
+    it("previewCutMarker quotes the row id for the shell", () => {
+      expect(previewCutMarker("qitem-it's", 512, 3983)).toBe(`…[cut at 512 of 3983 chars; rig queue show 'qitem-it'\\''s' --full]`);
     });
 
     it("show --full --json: byte-identical COMPLETE item body (compatibility contract — no preview fields)", async () => {
@@ -1932,6 +3114,14 @@ describe("rig queue CLI", () => {
       expect(help).not.toContain("resolution_already_closed");
     });
 
+    it("update --help says how to cancel a row: --state done --closure-reason canceled", async () => {
+      const { deps } = makeDeps();
+      const program = createProgram({ queueDeps: deps });
+      const help = program.commands.find((c) => c.name() === "queue")!.commands.find((c) => c.name() === "update")!.helpInformation().replace(/\s+/g, " ");
+      expect(help).toContain("To cancel a row: --state done --closure-reason canceled");
+      expect(help).toContain("--state canceled takes no reason, except 'superseded'");
+    });
+
     it("update without --resolution sends no resolution", async () => {
       const { deps, calls } = makeDeps();
       const program = createProgram({ queueDeps: deps });
@@ -1944,6 +3134,19 @@ describe("rig queue CLI", () => {
       qitemId: "qitem-1", state: "done", body: "work",
       closingTransition: { transitionId: 7, ts: "2026-10-14T21:00:00.000Z", state: "done", closureReason: "no-follow-on", closureTarget: null, actorSession: "b@r", transitionNote: "shipped it" },
     };
+
+    it.each([[[]], [["--full"]], [["--json"]], [["--full", "--json"]]])("show preserves the open note summary with flags %j", async (flags) => {
+      const notesSinceClaim = {
+        count: 2,
+        latest: { actorSession: "a@r", ts: "2026-11-19T12:59:00.000Z", excerpt: "also do Y" },
+        transitionsCommand: "rig queue transitions 'qitem-1' --full",
+      };
+      const { deps } = showRoute({ qitemId: "qitem-1", state: "in-progress", body: "work", notesSinceClaim });
+      const program = createProgram({ queueDeps: deps });
+      program.exitOverride();
+      await program.parseAsync(["node", "rig", "queue", "show", "qitem-1", ...flags]);
+      expect(JSON.parse(logs[0]).notesSinceClaim).toEqual(notesSinceClaim);
+    });
 
     it("show without --full: an open row's readView stays complete", async () => {
       const { deps } = showRoute({ qitemId: "qitem-1", state: "pending", body: "work" });

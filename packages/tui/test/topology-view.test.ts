@@ -2,7 +2,8 @@
 // SHIPPED shell: one view-state, one reducer, the shipped renderScreen/
 // stylize/hit-map (PIN-1 on the real path, not the spike store). New file;
 // shipped floors untouched.
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
+import { GraphCanvas } from "../src/topology/canvas.js";
 import { createViewState } from "../src/state.js";
 import { parseCommand } from "../src/grammar.js";
 import { renderScreen } from "../src/render.js";
@@ -248,6 +249,13 @@ describe("box opacity is a CLASS invariant, not a draw-order artifact (pm kickba
     };
   }
 
+  it("keeps a delegating root ahead of its collaborators in the pod", async () => {
+    const { layoutGraph } = await import("../src/topology/layout.js");
+    const graph = crossingGraph();
+    graph.edges.push({ id: "e4", source: "nC", target: "nA", label: "collaborates_with" });
+    expect(layoutGraph(graph, 140).placed.map(({ node }) => node.id)).toEqual(["nA", "nB", "nC"]);
+  });
+
   it("an edge corridor crossing an intermediate box never paints inside it — hatchet AND braille", async () => {
     const { renderGraphStyle } = await import("../src/topology/render-graph.js");
     for (const style of ["hatchet", "braille", "braille-fallback"] as const) {
@@ -286,6 +294,34 @@ describe("Phase-3 live-glyph honesty (the states the fleet GENUINELY serves)", (
       });
       expect(g.glyph, `status=${status}`).not.toBe("●");
     }
+  });
+
+  it("a ready, running seat the daemon reads as unknown renders ○, never idle; served words and the screen still decide", async () => {
+    const { statusGlyph } = await import("../src/topology/glyphs.js");
+    const seat = (agentActivity: { state?: string } | null | undefined, terminalActive: boolean | null) => statusGlyph({
+      logicalId: "dev.impl", podNamespace: "dev", runtime: "claude-code", model: null,
+      status: "running", nodeKind: "agent", startupStatus: "ready", contextUsedPercentage: null, agentActivity, terminalActive,
+    });
+    expect(seat({ state: "unknown" }, false)).toMatchObject({ glyph: "○", token: "actDetached" });
+    expect(seat({ state: "unknown" }, true)).toMatchObject({ glyph: "●", token: "actActive" });
+    expect(seat({ state: "running" }, false)).toMatchObject({ glyph: "●", token: "actActive" });
+    expect(seat({ state: "idle" }, false)).toMatchObject({ glyph: "●", token: "actIdle" });
+    // No activity word served: the screen fallback remains.
+    expect(seat(null, false)).toMatchObject({ glyph: "●", token: "actIdle" });
+    expect(seat(undefined, null)).toMatchObject({ glyph: "●", token: "actIdle" });
+  });
+
+  it("reads the served activity decision before the older activity word: its display, and needs-input by count", async () => {
+    const { statusGlyph } = await import("../src/topology/glyphs.js");
+    const seat = (display: string, count = 0) => statusGlyph({
+      logicalId: "dev.impl", podNamespace: "dev", runtime: "synth", model: null, status: "running", nodeKind: "agent",
+      startupStatus: "ready", contextUsedPercentage: null, agentActivity: { state: "idle" }, terminalActive: true,
+      activityState: { display, needsInput: { count } },
+    });
+    expect(seat("working")).toMatchObject({ glyph: "●", token: "actActive" });
+    expect(seat("idle")).toMatchObject({ glyph: "●", token: "actIdle" });
+    expect(seat("unknown")).toMatchObject({ glyph: "○", token: "actDetached" });
+    expect(seat("needs-input", 1)).toMatchObject({ glyph: "◐", token: "actAttention" });
   });
 });
 
@@ -389,6 +425,15 @@ describe("R2 c47219f1 — offscreen nodes are neither keyboard-selectable nor ac
     return { s, snap, screen };
   }
 
+  it("paints only the visible part of a wide container", () => {
+    const canvas = new GraphCanvas(12);
+    const writes = vi.spyOn(canvas, "set");
+    canvas.box(2, 0, 1000, 3);
+    expect(canvas.plainLines()).toEqual(["  ┌─────────", "  │         ", "  └─────────"]);
+    expect(canvas.isProtected(900, 1)).toBe(true);
+    expect(writes.mock.calls.length).toBeLessThan(80);
+  });
+
   it("every content target's hit region intersects the VISIBLE pane at 140x34 AND 80x34 (zones derive from the clipped truth)", () => {
     for (const cols of [140, 80]) {
       const { screen } = screenAt(cols);
@@ -478,7 +523,7 @@ describe("S19 MR3 — activity design language (role-level, palette-value-agnost
     const active = statusGlyph({ ...base, status: "running", startupStatus: "ready", agentActivity: { state: "running" } });
     const idle = statusGlyph({ ...base, status: "running", startupStatus: "ready", agentActivity: { state: "idle" } });
     const detached = statusGlyph({ ...base, status: "detached", startupStatus: null, agentActivity: null });
-    const attention = statusGlyph({ ...base, status: "running", startupStatus: "attention_required", agentActivity: null });
+    const attention = statusGlyph({ ...base, status: "running", startupStatus: "attention_required", needsAttention: true, agentActivity: null });
     // glyphs stay the honest 4-vocab
     expect(active.glyph).toBe("●");
     expect(idle.glyph).toBe("●");

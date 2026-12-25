@@ -63,6 +63,14 @@ describe("ConfigStore", () => {
   });
 
   // Test 1
+  it("persists the built-in inventory preference as a validated boolean", () => {
+    const store = new ConfigStore(join(tmpDir, "config.json"));
+    expect(store.resolveOne("specs.builtins_visible").value).toBe(true);
+    store.set("specs.builtins_visible", "false");
+    expect(store.resolve().specs.builtinsVisible).toBe(false);
+    expect(() => store.set("specs.builtins_visible", "no")).toThrow();
+  });
+
   it("resolve() returns defaults when no config file and no env", () => {
     const store = new ConfigStore(join(tmpDir, "config.json"));
     const config = store.resolve();
@@ -286,6 +294,20 @@ describe("Config CLI", () => {
     expect(parsed.daemon.port).toBe(7433);
     expect(parsed.transcripts).toBeDefined();
     expect(parsed.health.contextPressure).toEqual({ warningPercent: 95, criticalPercent: 99 });
+  });
+
+  // An origin the browser boundary reads as written and ignores is saved as written, and the set says so.
+  it("rig config set daemon.allowed_origins saves an entry the browser check ignores, and warns with the entry and the expected form", async () => {
+    const prev = process.env.OPENRIG_ALLOWED_ORIGINS; delete process.env.OPENRIG_ALLOWED_ORIGINS;
+    try {
+      const prog = new Command(); prog.exitOverride(); prog.addCommand(configCommand(join(tmpDir, "config.json")));
+      const { logs, exitCode } = await captureLogs(async () => {
+        await prog.parseAsync(["node", "rig", "config", "set", "daemon.allowed_origins", "https:///me.ts.net"]);
+      });
+      expect(exitCode).toBeUndefined();
+      expect(logs).toContain("daemon.allowed_origins = https:///me.ts.net");
+      expect(logs).toContain('warning: daemon.allowed_origins entry "https:///me.ts.net" is saved, but the browser origin check ignores it: write an origin as scheme://host[:port], e.g. https://me.ts.net');
+    } finally { if (prev === undefined) delete process.env.OPENRIG_ALLOWED_ORIGINS; else process.env.OPENRIG_ALLOWED_ORIGINS = prev; }
   });
 
   it("rig config get exposes context-pressure policy provenance", async () => {

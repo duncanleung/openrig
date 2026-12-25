@@ -12,18 +12,31 @@ In your project folder, add OpenRig's `rigs` skill to the agent you use:
 
 ```sh
 # Claude Code
-npx skills add https://github.com/mvschwarz/openrig/tree/<release-tag>/skills/rigs --skill rigs --agent claude-code
+npx skills add https://github.com/mvschwarz/openrig/tree/v0.8.0/skills/rigs --skill rigs --agent claude-code
 # Codex
-npx skills add https://github.com/mvschwarz/openrig/tree/<release-tag>/skills/rigs --skill rigs --agent codex
+npx skills add https://github.com/mvschwarz/openrig/tree/v0.8.0/skills/rigs --skill rigs --agent codex
+# OMP (Oh My Pi): the pi target installs to .agents/skills, which OMP reads
+npx skills add https://github.com/mvschwarz/openrig/tree/v0.8.0/skills/rigs --skill rigs --agent pi
 ```
 
-For a new install, use the latest release's tag, for example `v0.7.0`. If OpenRig is already installed, use the tag
-that matches `rig --version`, or upgrade first. If the command fails with `npx: command not found`, Node.js isn't
-installed or isn't on your PATH yet (see [What you need](#what-you-need)). Then type `/rigs` in Claude Code, or `$rigs` in Codex, and say what
-you want built.
+**OMP:** this pin installs the shared skill only. The `v0.8.0` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
+but complete setup from OMP has not been verified. OMP isn't a kernel provider; Claude Code or Codex must still be
+signed in.
+
+These use this release's tag, for a new install. If OpenRig is already installed, replace the tag after `tree/` with
+the one that matches `rig --version` (`v` and its version number), or upgrade first. If the command fails with `npx: command not found`, Node.js isn't
+installed or isn't on your PATH yet (see [What you need](#what-you-need)). Then type `/rigs` in Claude Code, `$rigs`
+in Codex, or `/skill:rigs` in OMP (after `/reload-plugins` if OMP was already open), and say what you want built.
+If Claude Code was already running when you added the skill, type `/reload-skills` first, or start a new
+session: a session doesn't see a skills folder created after it started.
+
+**Agents: if you ran that command yourself, in the session that's running now,** your skill tool may not list the
+skill yet, and `/reload-skills` is the person's to type. Read the `SKILL.md` the command just wrote (it prints the
+folder, such as `~/project/.claude/skills/rigs`) with your file-read tool now, and follow it from there. It carries the
+install, the OpenRig view and the handoff to the Operator, OpenRig's own agent, so adding it isn't the last setup step: it's the first.
 
 The skill has your agent work through the steps below in order. It says what it will run and change before it runs
-it, and it asks before installing anything on your system. It finishes when you're talking to the operator.
+it, and it asks before installing anything on your system. It finishes when you're talking to the Operator.
 
 ## How the pieces fit
 
@@ -32,16 +45,17 @@ it, and it asks before installing anything on your system. It finishes when you'
   database. `rig daemon start` starts it.
 - **tmux** runs each agent in its own terminal session. Agents keep running when you close a window, and one agent
   can type into another's terminal.
-- **The kernel** is OpenRig's own small team, which starts with the daemon. You talk to its **operator**, which
-  starts and runs teams for you. Its **advisor** helps you think through what you want.
+- **The kernel** is OpenRig's own small team, which starts with the daemon. You talk to the **Operator**, which
+  starts and runs teams for you. Your **Advisor** helps you think through what you want.
 - **Your team** (a *rig*) is the set of agents that work on your project, such as `starter`.
-- **The OpenRig view** is a terminal window with the operator and, beside it or on another page, a dashboard of your
+- **The OpenRig view** is a terminal window with the Operator and, beside it or on another page, a dashboard of your
   agents.
 
 ## What you need
 
 - macOS or Linux. On Windows, use WSL2 ([one person's working setup](getting-started.md#wsl2-a-reported-working-setup)).
-- Node.js 22 or 24 (on Apple silicon, Node.js 22) and tmux.
+- Node.js 22 (22.14.0 or newer) or 24, and tmux. Use Node.js 22 on Apple silicon.
+- Optional: Python 3 (the `python3` command), for signing agents in from Studio's Sign-ins ([what Studio needs](studio-local-install.md#what-studio-needs)).
 - Claude Code or Codex, signed in. One is enough to start.
 
 If `node --version` does not show a supported version, first check your existing Node installation and PATH.
@@ -90,7 +104,8 @@ Use `codex` or `both` in place of `claude` to match the coding agents you use. A
 - it adds an OpenRig block to `~/.tmux.conf` (mouse support and longer scrollback).
 
 It doesn't start anything. It ends with a summary of what's done and what still needs you. A missing sign-in shows
-there: run `claude auth login` or `codex login`, then carry on.
+there: run `claude auth login` or `codex login`, then carry on. Setup also tries to record the selected providers
+for a new kernel's first boot; its summary warns if it could not save the choice.
 
 ### 3. Start OpenRig
 
@@ -100,12 +115,19 @@ rig status
 rig ps --nodes --rig kernel
 ```
 
-The daemon starts and boots the kernel with the coding agents you're signed in to, or both if you're signed in to both.
+On the kernel's first boot, the daemon uses the providers selected by `rig setup --providers` that are signed in.
+If no provider choice was recorded, it considers every signed-in provider. An existing kernel keeps its seats;
+changing the setup choice does not replace them. An `OPENRIG_PROVIDER_SELECTED` value in the daemon's environment
+takes precedence over the saved choice.
 
 **What starting OpenRig changes, for the coding agents you use** (paths are the usual defaults):
-- **For Codex:** hooks and trust in `~/.codex/config.toml`, when OpenRig or a Codex agent starts.
-- **For Claude Code:** workspace trust in `~/.claude.json`, and activity hooks in the project's
-  `.claude/settings.local.json`, plus a status line unless you already have your own.
+- **For Codex:** trust in `~/.codex/config.toml`, and hooks there too, or in `~/.codex/hooks.json` when that file exists
+  and your own hooks aren't only in `config.toml`, when OpenRig or a Codex agent starts.
+- **For Claude Code:** workspace trust in `~/.claude.json`, plus activity hooks and context collection in each managed
+  launch's own settings, not your project's files; your own status line takes precedence. A Claude session that's
+  already running and joins a team inside tmux (with `rig attach --self`, for example) gets OpenRig's status line in
+  the project's `.claude/settings.local.json` instead, unless that file already sets your own. `rig down` takes
+  OpenRig's entries back out of that file once no Claude seat uses that directory.
 - **For both:** small discovery skills in `~/.claude/skills` and `~/.agents/skills`.
 - **Kernel access:** by default the kernel gets broader permissions than a project team gets by default. On Codex
   that's full access with no approval prompts. On Claude Code, its file tools, web fetches and operational commands,
@@ -117,7 +139,16 @@ OpenRig doesn't guarantee it can preserve or roll back these files, so back them
 Started isn't the same as ready. `rig status` shows a `Kernel:` line, and `rig ps --nodes --rig kernel` shows each
 kernel agent's state. They can take a moment after the daemon is up.
 
-### 4. Open the OpenRig view
+### 4. Open Studio
+
+Run `rig ui open`, or open the address `rig daemon start` printed (`Studio ready at http://127.0.0.1:<port>`).
+Studio shows your agents as they start. Needs you is where they ask you things, and the Press is where your team's
+posts and front page appear. Studio sets them up by itself once your first team starts: each team's post comes at
+05:00 and the front page at 07:00, in your time zone.
+
+The daemon's own address, `http://127.0.0.1:7433` unless you changed `daemon.port`, takes you there too.
+
+### 5. Open the OpenRig view
 
 ```sh
 rig terminal open saved:kernel --window
@@ -126,24 +157,24 @@ rig terminal open saved:kernel --window
 **What you'll see:**
 - **Where it opens:** a new terminal window or tab. If your agent is already running inside Herdr, it opens a new
   Herdr space instead. It uses Herdr when installed, plain tmux otherwise.
-- **Layout:** in a narrow window, or when the width can't be measured, the operator fills the first page. From 120
-  columns, the dashboard and the operator share it. The advisor has its own tab.
+- **Layout:** in a narrow window, or when the width can't be measured, the Operator fills the first page. From 120
+  columns, the dashboard and the Operator share it. Your Advisor has its own tab.
 - **On a Mac:** you may be asked to let your terminal app be controlled. Allowing it is fine.
 - **Over SSH or with no display:** the window can't open. The command says why and, where it can, prints a command
-  to run in a new terminal. Otherwise your agent works out the exact command to join the operator.
+  to run in a new terminal. Otherwise your agent works out the exact command to join the Operator.
 
-You're installed when you're talking to the operator.
+You're installed when you're talking to the Operator.
 
-### 5. Start your first team
+### 6. Start your first team
 
-Tell the operator what you want built, and in which folder. It recommends one of three teams:
+Tell the Operator what you want built, and in which folder. It recommends one of three teams:
 - `starter`: a builder and a reviewer, for one bounded change;
 - `workshop`: a lead, a builder, QA and a reviewer, for ongoing work in one repository;
 - `factory`: seven agents, for sustained product work.
 
 Before it starts one, it tells you what starting a team in your folder changes: managed guidance in `AGENTS.md` or
 `CLAUDE.md`, plus the team's skills. Then it waits for your yes. As shipped, `starter` uses both Claude Code and
-Codex. With only one of them, ask the operator to adapt it.
+Codex. With only one of them, ask the Operator to adapt it.
 
 By hand, from your repository (the first command shows what it would start, and starts nothing):
 
@@ -157,7 +188,7 @@ If an agent stops at a sign-in, trust or permission prompt, `rig up` reports `St
 Answer it in that agent's terminal, then run the `rig seat continue <seat>` command it prints. The team is ready
 for work once its agents show as ready in `rig ps --nodes --rig starter`.
 
-### 6. Give the team work, and stop it
+### 7. Give the team work, and stop it
 
 ```sh
 rig send dev-build@starter 'Fix <one useful thing>. Ask dev-review to check it, and record the result and how I can try it.'
@@ -189,9 +220,21 @@ it as the step to finish: sign in, then continue at step 3.
 - **Operator:** the kernel's agent you talk to first. It recommends a team for your goal and starts it when you say
   yes.
 - **Advisor:** the kernel's agent for thinking through what you want before a team starts. It has its own tab.
-- **OpenRig view:** the terminal view that opens on the operator. In a wide window the dashboard sits beside it;
+- **OpenRig view:** the terminal view that opens on the Operator. In a wide window the dashboard sits beside it;
   otherwise, or when the width can't be measured, the dashboard is on its own page. `saved:kernel` in
   `rig terminal open saved:kernel` is the name of this saved view.
+
+## Learn it in this order
+
+1. **How OpenRig works:** [the world and its purpose](../../packages/daemon/assets/onboarding/01-world-and-purpose.md),
+   the first page a new agent in a team gets. It's written to agents, and it's the shortest account of rigs, seats and
+   queued work. Your install has the same page under `$(npm root -g)/@openrig/cli/daemon/assets/onboarding/`.
+2. **First use:** this page, and [what these words mean](#what-these-words-mean).
+3. **One command:** `rig <command> --help` is the exact answer for the version you have installed, and `rig --help`
+   lists every command.
+4. **Every command and flag:** the [CLI reference](../as-built/cli-reference.md).
+   It describes the source commit it names, so where it and your installed `--help` disagree, `--help` is right for
+   your version.
 
 ## More
 

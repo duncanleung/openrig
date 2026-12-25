@@ -1,0 +1,100 @@
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { waitForKernelReady, type KernelReadyResult } from "../src/daemon-lifecycle.js";
+import { daemonCommand } from "../src/commands/daemon.js";
+import { checkKernelAttention } from "../src/seat-attention.js";
+
+vi.mock("../src/daemon-lifecycle.js", async (original) => {
+  const actual = await original<typeof import("../src/daemon-lifecycle.js")>();
+  return {
+    ...actual,
+    getDaemonStatus: vi.fn(async () => ({ state: "stopped" })),
+    startDaemon: vi.fn(async () => ({ pid: 4242, port: 7433, host: "127.0.0.1" })),
+    waitForKernelReady: vi.fn(),
+    // The start reports its Studio after the daemon binds; no daemon runs here, so these cases see none configured.
+    waitForStudioReady: vi.fn(async () => ({ state: "not-configured" as const })),
+  };
+});
+// The held-seat read goes to the daemon this start reports; never a real one from a test.
+vi.mock("../src/seat-attention.js", async (original) => ({
+  ...await original<typeof import("../src/seat-attention.js")>(),
+  checkKernelAttention: vi.fn(async () => ({ attention: [], unknown: [] })),
+}));
+vi.mock("../src/system-preflight.js", () => ({ SystemPreflight: class { run = async () => ({ ready: true, checks: [] }); }, quietPreflightExec: async () => "" }));
+let home: string;
+let errors: string[];
+let logs: string[];
+beforeEach(() => {
+  home = mkdtempSync(join(tmpdir(), "daemon-start-wait-for-kernel-"));
+  vi.stubEnv("OPENRIG_HOME", home);
+  errors = [];
+  logs = [];
+  vi.mocked(checkKernelAttention).mockReset().mockResolvedValue({ attention: [], unknown: [] });
+  vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => { logs.push(args.join(" ")); });
+  vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => { errors.push(args.join(" ")); });
+});
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: true }); process.exitCode = undefined; });
+
+async function startWaiting(result: Partial<KernelReadyResult>) {
+  vi.mocked(waitForKernelReady).mockResolvedValue({ ok: false, kernelState: null, variant: null, detail: null, ...result });
+  await daemonCommand({} as never).parseAsync(["start", "--wait-for-kernel"], { from: "user" });
+  return errors.join("\n");
+}
+
+it("a kernel already down before this start: says so and how to bring it back, not a timeout or an auth fix", async () => {
+  const out = await startWaiting({ kernelState: "skipped",
+    detail: "kernel rig already managed; it was already down before this daemon start, so it was not restored. Bring it back with: rig up kernel --existing" });
+  expect(out).toContain("Kernel auto-boot skipped: kernel rig already managed; it was already down before this daemon start");
+  expect(out).toContain("rig up kernel --existing");
+  expect(out).not.toContain("did not reach ready");
+  expect(out).not.toContain("auth status");
+  expect(process.exitCode).toBe(1);
+});
+
+it("a kernel skipped on purpose: names the opt-out, not a timeout or an auth fix", async () => {
+  const out = await startWaiting({ kernelState: "skipped", detail: "OPENRIG_NO_KERNEL=1" });
+  expect(out).toContain("Kernel auto-boot skipped (--no-kernel or test mode)");
+  expect(out).not.toContain("did not reach ready");
+  expect(out).not.toContain("auth status");
+  expect(process.exitCode).toBe(1);
+});
+
+it("reports a degraded kernel as not ready", async () => {
+  const out = await startWaiting({ kernelState: "degraded" });
+  expect(out).toContain("did not reach ready");
+  expect(out).toContain("kernel_state=degraded");
+});
+
+it.each(["auth_blocked", "spec_missing", "bootstrap_failed"])("reports the observed %s failure without claiming the wait expired", async kernelState => {
+  const out = await startWaiting({ kernelState, detail: "fixture detail" });
+  expect(out).toContain("Error: kernel failed to start.");
+  expect(out).toContain(`kernel_state=${kernelState}; fixture detail`);
+  expect(out).not.toContain("60000ms");
+  expect(process.exitCode).toBe(1);
+});
+
+it("a kernel still booting at the deadline keeps the timeout and its fix", async () => {
+  const out = await startWaiting({ kernelState: "booting" });
+  expect(out).toContain("Error: kernel did not reach ready / partial_ready within 60000ms.");
+  expect(out).toContain("Reason: kernel_state=booting");
+  expect(out).toContain("Fix: inspect `rig ps --rig kernel` for stalled agents");
+  expect(process.exitCode).toBe(1);
+});
+
+it("a partial_ready kernel names the seat that needs attention and why, and any it couldn't check (D#52)", async () => {
+  vi.mocked(checkKernelAttention).mockResolvedValue({
+    attention: [{ seat: "advisor-lead@kernel", reason: "Startup requires attention: Login expired · Please run /login", waitingOnPerson: false }],
+    unknown: [{ seat: "queue-worker@kernel", why: "not in kernel's seats on this daemon" }] });
+  await startWaiting({ ok: true, kernelState: "partial_ready", variant: "claude-only" });
+  expect(logs).toContain("Kernel partial_ready; variant=claude-only");
+  expect(logs).toContain("  advisor-lead@kernel needs attention: Startup requires attention: Login expired · Please run /login. Look at it with: rig capture advisor-lead@kernel");
+  expect(logs).toContain("  Couldn't check whether queue-worker@kernel needs attention: not in kernel's seats on this daemon.");
+  expect(process.exitCode).toBeUndefined();
+});
+
+it("a ready kernel asks nothing more of the daemon", async () => {
+  await startWaiting({ ok: true, kernelState: "ready", variant: "claude-only" });
+  expect(checkKernelAttention).not.toHaveBeenCalled();
+});
