@@ -2424,7 +2424,7 @@ export class ClaudeCompactionEnforcer {
     // A map cannot satisfy an unknown occupant. Keep the failed attempt visible and
     // disarmed; explicit skip-map still bypasses only the artifact prerequisite.
     if (occupantGeneration === null && !skipMap) this.stopPreparation(input.sessionName, "occupant_generation_unavailable");
-    if (skipMap && preparationRoot) { this.startRecord(input.sessionName, attempt); return attempt; }
+    if (skipMap && preparationRoot) { this.deferredUnconfirmed.delete(input.sessionName); this.startRecord(input.sessionName, attempt); return attempt; }
     if (attempt.status !== "stopped") this.deferredUnconfirmed.delete(input.sessionName);
     if (attempt.status !== "stopped" && (preparationRoot || (input.cwd && path.isAbsolute(input.cwd)))) {
       // An explicit root can be outside a workspace denied by Claude file permissions.
