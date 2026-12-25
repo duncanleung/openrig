@@ -567,7 +567,6 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         : ageMinutes;
       const rowCutoff = new Date(now.getTime() - rowAgeThreshold * 60_000).toISOString();
       if (actionableAt > rowCutoff) {
-        if ((row.tags ?? []).includes(COMPACTION_LIFECYCLE_POLICY_NAME)) suppressedTags.add(findingDedupTag("unclaimed-obligation", row.qitemId));
         continue;
       }
       // #514 — an ask already posted to its registered human in the current delivery episode waits on
