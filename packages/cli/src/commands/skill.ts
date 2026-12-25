@@ -40,6 +40,8 @@ interface AuditResponse {
   totalFindings: number;
   mirrorDriftError?: string;
   mirrorDriftSkipped?: string;
+  /** Skill files OpenRig's scan couldn't index, with the parser's reason. */
+  rejected?: Array<{ path: string; reason: string }>;
   error?: string;
 }
 
@@ -47,6 +49,8 @@ interface SeatInspection {
   seat: { sessionName: string; runtime: string };
   storage: string | null;
   skills: Array<{ id: string; trigger: string; path: string }>;
+  /** Each SKILL.md in the seat's storage OpenRig couldn't index, as the files are now; absent from an older daemon. */
+  rejected?: Array<{ path: string; reason: string }>;
   catalogDigest: string | null;
   occupant: string | null;
   delivery: { outcome: string; at: string; deliveryId: string } | null;
@@ -56,6 +60,9 @@ interface SeatInspection {
   bootstrapLine?: { state: "unasked" | "unknown" } | { state: "yes" | "no"; by: "saved" | "environment" } | null;
   /** OPR.0.7.0.9: what the seat's launch passes of its own additions; absent from an older daemon. */
   launchAdditions?: SeatLaunchAdditionsView | null;
+  /** #2895 (b): set for a seat on a runtime without seat skills; absent from an older daemon. */
+  unsupported?: true;
+  note?: string;
 }
 
 interface SeatApplyResponse {
@@ -76,7 +83,7 @@ export function skillCommand(depsOverride?: StatusDeps): Command {
   cmd
     .command("loadout")
     .description("Inspect or reconcile the composed managed skill loadout for one Claude/Codex working directory, or (with --seat) one seat's own skills")
-    .option("--runtime <runtime>", "Target runtime: claude-code or codex (folder mode; required there)")
+    .option("--runtime <runtime>", "Target runtime: claude-code, codex or omp-tui (folder mode; required there)")
     .option("--seat <session>", "Seat mode: a seat's own skills, kept outside the project. `self` is this seat (its OPENRIG_SESSION_NAME)")
     .option("--wait-for-idle <ms>", "Seat mode with --apply: wait up to this long for the seat to be idle before telling it")
     .option("--resend", "Seat mode with --apply: send this list again after an earlier attempt that failed or wasn't confirmed, once you've checked the seat")
@@ -105,8 +112,8 @@ export function skillCommand(depsOverride?: StatusDeps): Command {
         process.exitCode = 1;
         return;
       }
-      if (opts.runtime !== "claude-code" && opts.runtime !== "codex") {
-        console.error("invalid_runtime: --runtime must be claude-code or codex");
+      if (opts.runtime !== "claude-code" && opts.runtime !== "codex" && opts.runtime !== "omp-tui") {
+        console.error("invalid_runtime: --runtime must be claude-code, codex or omp-tui");
         process.exitCode = 1;
         return;
       }
@@ -175,7 +182,7 @@ export function skillCommand(depsOverride?: StatusDeps): Command {
     const client = deps.clientFactory(getDaemonUrl(status));
     const wait = opts.waitForIdle !== undefined ? Number(opts.waitForIdle) : undefined;
     const res = opts.apply
-      ? await client.post<SeatApplyResponse>("/api/skills/seat/apply", { session, ...(wait && wait > 0 ? { waitForIdleMs: wait } : {}), ...(opts.resend ? { resend: true } : {}) })
+      ? await client.post<SeatApplyResponse>("/api/skills/seat/apply", { session, ...(wait && wait > 0 ? { waitForIdleMs: wait } : {}), ...(opts.resend ? { resend: true } : {}) }, wait && wait > 0 ? { timeoutMs: wait + 5_000 } : undefined)
       : await client.get<SeatInspection>(`/api/skills/seat?session=${encodeURIComponent(session)}`);
     const data = res.data as SeatApplyResponse & SeatInspection;
     const failure = (res.data as { error?: string }).error;
@@ -183,6 +190,10 @@ export function skillCommand(depsOverride?: StatusDeps): Command {
     if (res.status >= 400 && !("disk" in data)) {
       if (!opts.json) console.error(failure ?? `seat loadout failed (HTTP ${res.status})`);
       process.exitCode = 1;
+      return;
+    }
+    if (!opts.apply && data.unsupported) {
+      if (!opts.json) console.log(data.note);
       return;
     }
     const inspection = opts.apply ? data.inspection : data;
@@ -207,6 +218,18 @@ export function skillCommand(depsOverride?: StatusDeps): Command {
     for (const skill of seat.skills) {
       console.log(`skill       ${skill.id}: ${skill.trigger}`);
       console.log(`            ${skill.path}`);
+    }
+    // A file OpenRig couldn't index is named with the parser's reason, so a seat lacking a skill is never unexplained.
+    const rejected = seat.rejected ?? [];
+    if (seat.storage && seat.skills.length === 0) {
+      console.log(`skills      ${rejected.length ? `none indexed: OpenRig couldn't read ${rejected.length === 1 ? "the skill file" : `any of the ${rejected.length} skill files`} below` : "none in this seat's storage"}`);
+    }
+    for (const file of rejected) {
+      console.log(`not indexed ${file.path}`);
+      console.log(`            ${file.reason}`);
+    }
+    if (rejected.length > 0) {
+      console.log("            OpenRig's view, as the files are now: they're unchanged, and the seat's harness may still load them. Resolve the reported read or front matter error, then run this again.");
     }
     if (seat.router) {
       const state = seat.router.written ? "" : seat.router.kept === "edited" ? " (kept as it is: it differs from what OpenRig wrote)"
@@ -246,10 +269,28 @@ export function skillCommand(depsOverride?: StatusDeps): Command {
     .command("audit")
     .description("Read-only skill provenance and freshness audit")
     .option("--json", "JSON output")
+    .addHelpText("after", `
+What it reports: each copy's declared provenance (owner, source_ref or version), whether its verified date is within
+90 days and names an evidence source (stale_verified, bare_verified; state "stale" in --json), its content hash, and
+whether it is a byte-identical copy of a bundled plugin skill. "stale" is a date finding. Two copies of one skill with
+different hashes have different bytes; that alone doesn't say which is newer or that either was edited on purpose.
+
+What it doesn't say: whether a copy is safe to refresh or overwrite. For a managed copy in a working folder, run the
+read-only loadout check first (no --apply):
+  rig skill loadout --runtime <claude-code|codex|omp-tui> --cwd <target> --project-root <project> --json
+It reports each copy as current; stale, still OpenRig's last projection, so --apply can refresh it; conflicting;
+shadowed; or missing. Read the detail of conflicting and shadowed: conflicting can mean the bytes differ or that the
+target couldn't be inspected, which leaves any difference unknown, and a confirmed difference doesn't prove a
+deliberate local edit. A seat's own skills, kept outside the project (0.7.1 and later), are listed with where they're
+stored by rig skill loadout --seat <session|self> --json; that read doesn't classify them.
+
+A global or untracked copy has no install record, so its origin stays unknown: ask the skill's owner before replacing
+it. Don't move global skills into a project just to get a record.
+`)
     .action(async (opts: { json?: boolean }) => {
       const deps = getDeps();
       const status = await getDaemonStatus(deps.lifecycleDeps);
-      if (!daemonStatusGuard(status)) return;
+      if (!daemonStatusGuard(status, { json: opts.json })) return;
       const client = deps.clientFactory(getDaemonUrl(status));
 
       const res = await client.get<AuditResponse>("/api/skills/audit");
@@ -304,6 +345,17 @@ export function skillCommand(depsOverride?: StatusDeps): Command {
         console.log("");
       }
 
+      // Reported, never counted as a finding: the audit's result and exit code are as before.
+      const rejected = res.data.rejected ?? [];
+      if (rejected.length > 0) {
+        console.log("NOT INDEXED (OpenRig couldn't read these skill files; they're unchanged, and a harness may still load them):");
+        for (const r of rejected) {
+          console.log(`  ${r.path}`);
+          console.log(`    reason: ${r.reason.split("\n")[0]!.trimEnd()}`);
+        }
+        console.log("");
+      }
+
       if (hasFail) {
         const parts: string[] = [];
         if (totalFindings > 0) parts.push(`${totalFindings} finding(s) on active skills`);
@@ -313,6 +365,9 @@ export function skillCommand(depsOverride?: StatusDeps): Command {
       } else {
         console.log("PASS: all active skills have provenance and verified freshness");
       }
+      console.log("Refreshing a copy? This audit doesn't say whether that's safe. For a managed copy, run the read-only "
+        + "rig skill loadout --runtime <claude-code|codex|omp-tui> --cwd <target> --project-root <project> --json first; "
+        + "rig skill audit --help says what its answers mean.");
     });
 
   return cmd;

@@ -19,7 +19,7 @@ last-updated: 2026-10-08
 # Adapters and Runtimes
 
 How OpenRig drives the agent harnesses. Pod-aware launches go through a
-`RuntimeAdapter`: five adapter classes implement one contract of five required
+`RuntimeAdapter`: six adapter classes implement one contract of five required
 methods. Legacy (non-pod-aware) restore resumes through separate resume
 adapters (`ClaudeResumeAdapter`, `CodexResumeAdapter`, `PiResumeAdapter` and
 `OmpResumeAdapter` in `packages/daemon/src/adapters/*-resume.ts`), which are not
@@ -82,9 +82,10 @@ optional `evidence` (last-N pane lines, flowed through to
 `RestoreNodeResult.attentionEvidence` for `attention_required` outcomes,
 `:99–102`). This is the honest-failure shape, not a smoothed optional `error`.
 
-Readiness has its own attention codes (`runtime-adapter.ts:74–87`):
+Readiness has its own attention codes (`ATTENTION_REQUIRED_READINESS_CODES` in `runtime-adapter.ts`):
 `trust_gate`, `hook_trust_gate`, `update_gate`, `login_required`, `mcp_gate`,
-`bypass_consent_gate`, `codex_auth_refusal` and `codex_client_incompatible`.
+`bypass_consent_gate`, `claude_resume_selection_prompt`, `claude_gated_grants_gate`,
+`codex_auth_refusal` and `codex_client_incompatible`.
 When `checkReady` reports one, the readiness wait returns at once and startup
 ends `attention_required`.
 
@@ -123,14 +124,14 @@ login-refusal UI, and its scenario runner does not bind the restore action.
 
 ## 2. The runtime adapters
 
-**5** classes implement `RuntimeAdapter`
+**6** classes implement `RuntimeAdapter`
 (`git grep -l 'implements RuntimeAdapter' packages/daemon/src | wc -l`):
 `ClaudeCodeAdapter`, `CodexRuntimeAdapter`, `PiRuntimeAdapter`,
-`StubRuntimeAdapter` and `TerminalAdapter`. All live under
+`OmpTuiRuntimeAdapter`, `StubRuntimeAdapter` and `TerminalAdapter`. All live under
 `packages/daemon/src/adapters/` (Architecture Rule 1: **0** files there import
 Hono, `git grep -l 'from "hono' -- packages/daemon/src/adapters | wc -l`).
 `OmpRuntimeAdapter` (Oh My Pi) extends `PiRuntimeAdapter`, so the daemon wires
-**6** runtime keys — `claude-code`, `codex`, `pi`, `omp`, `stub`, `terminal`
+**7** runtime keys — `claude-code`, `codex`, `pi`, `omp`, `omp-tui`, `stub`, `terminal`
 (`startup.ts:989`, and the same map at `:1259`;
 `grep 'adapters: {' packages/daemon/src/startup.ts | grep -o -E '"[a-z-]+": ' | wc -l`).
 
@@ -210,20 +211,25 @@ permission mode keeps `--permission-mode acceptEdits` and gets
 `--settings` (`kernel-authority.ts:64–66`):
 `TEAM_CLAUDE_ALLOW` (`:33`) is `Skill`, `Read(./**)`, `Glob`, `Grep`,
 `Bash(rig:*)`, eight read-only shell commands and 17 test-runner commands, and
-`TEAM_CLAUDE_ASK` (`:40`) asks before 29 `rig` commands: the 23 that start, stop or
+`TEAM_CLAUDE_ASK` (`:40`) asks before 30 `rig` commands: the 23 that start, stop or
 remove teams or agents (such as `up`, `down`, `seat stop`, `seat restart` and `bundle install`),
-and six kept for a person: `import` (its `--instantiate` mode launches nodes), `seat
-set-permissions` and `policy apply` under both spellings (an explicit permission choice),
+and seven kept for a person: `import` (its `--instantiate` mode launches nodes), `seat
+set-permissions`, `seat decide-permission` (it answers a seat's permission prompt, its own included)
+and `policy apply` under both spellings (an explicit permission choice),
 `setup` (kept for its `--policy` path, which records one; a prefix rule can't tell that path
 from ordinary setup, so ordinary setup prompts too), and `compact` (it replaces a peer's
-working context). Other `rig` commands fall under the `Bash(rig:*)` allowance. The list was
+working context). Other `rig` commands fall under the `Bash(rig:*)` allowance. One seat skips
+the `seat decide-permission` ask (`RECEIVING_AGENT_NO_ASK`): the host's receiving agent, `agents.operator_session`,
+which settles the permission requests a person answered. When a command names `decide-permission`, the hook reads
+that setting through the seat's own `rig` and compares it with `OPENRIG_SESSION_NAME`; a setting it can't read keeps
+the ask. The list was
 42 before: 15 commands were removed and 2 added (`seat restart` and `policy permissions
 apply`), 13 fewer prompts. The settings carry the allow list and a
 `PreToolUse` Bash hook, `packages/daemon/assets/claude-team-permissions.cjs`, that applies
 both lists (`kernel-authority.ts:43–53`): it asks before a lifecycle command unless the
 command only asks for `--help` or `-h`, allows a simple literal command that matches an
-allow rule, and otherwise leaves the decision to Claude (`claude-team-permissions.cjs:234`,
-`:240`). Without the hook file, the settings carry both lists as plain `allow` and `ask`
+allow rule, and otherwise leaves the decision to Claude (`claude-team-permissions.cjs:235`,
+`:241`). Without the hook file, the settings carry both lists as plain `allow` and `ask`
 rules (`kernel-authority.ts:46`). A Codex seat launching at
 `-s workspace-write` gets `--add-dir` for the workspace root (`workspace.root`)
 and its pod's state directory, each created first and skipped with a warning if
@@ -269,9 +275,16 @@ resume launches (`codex-runtime-adapter.ts:378`, `codex-resume.ts:103`).
   and forwarded keys).
 - **Managed bootstrap.** Before delivery the adapter marks the seat's working
   directory as trusted and onboarding as completed in Claude's state file,
-  writing only when a flag is missing (`provisionManagedBootstrap`, `:697`).
-  It writes no permission settings. The Codex adapter does the same for
-  project trust in its `config.toml` (`codex-runtime-adapter.ts:736`).
+  writing only when a flag is missing (`provisionManagedBootstrap`, `:1364`).
+  It writes no permission settings. The Codex adapter also trusts the
+  workspace, but not only when a flag is missing: every Codex
+  `deliverStartup` with a working directory (`codex-runtime-adapter.ts:983`,
+  through `ensureManagedBootstrap`, `:1618`) rewrites `config.toml` with
+  `trust_level = "trusted"` under `[projects."<path>"]` for the workspace
+  path and its real path (`provisionWorkspaceTrust`, `:1908`). An existing
+  `trust_level` there is replaced (`upsertCodexProjectTrust`, `:2307`); a
+  project the file already defines another way (an inline table or dotted
+  keys) is left as it is.
 - **Readiness** (`checkReady`, `:356`): verifies tmux session alive (`:361`),
   captures the pane command and 40 pane lines, and assesses them with
   `assessNativeResumeProbe` (§3) through `assessManagedProbe` (called `:368`,
@@ -281,6 +294,34 @@ resume launches (`codex-runtime-adapter.ts:378`, `codex-resume.ts:103`).
   `no_conversation_found` (`:429–434`) and with `recovery:
   "attention_required"` plus pane evidence on an `attention_required` probe
   (`:444–450`) — the adapter never relaunches on its own.
+- **Fresh in-place handover readiness.** `assessFreshInPlaceProbe` qualifies an
+  otherwise ready history probe only for the matching fresh launch, binding and
+  launch generation. The current pane must show a prompt, and `assessManagedProbe`
+  must confirm the new launch's exact session token in the same foreground process
+  across two observations, with the pane and launch still current. It reuses the
+  existing managed identity proof, including its process fingerprint. A process
+  label alone, old scrollback, an unavailable screen, an unreadable process list
+  or an unidentified Claude process cannot admit the handover. Those cases stay
+  `awaiting_runtime`; a positive identity conflict and visible approval or login
+  gates keep their specific results. The handover waits within its existing
+  readiness budget before sending the context packet.
+
+  The fresh path requires the last `❯` prompt to sit inside Claude's complete
+  input frame: its top rule directly above the prompt and a bottom rule below.
+  A shell's echoed launch command cannot borrow an earlier header or input
+  frame, even when the matching Claude process is already running. A header
+  and prompt alone, or a partially drawn frame, remain pending. This may delay
+  readiness until the full frame is visible; other launch paths keep their
+  existing screen predicates.
+
+  Previously, unavailable observations and ambiguous headerless prompts could
+  retain the old ready result. `claude-fresh-in-place-scope.test.ts` now checks
+  missing observations, unknown or changing process identity, retained UI above
+  direct and script launch commands, partial frames, recovery and normal prompt
+  controls. `claude-handover-readiness.test.ts` exercises the real handover
+  service with migrated SQLite, modeled pane/process observations and one synthetic
+  clock. Readiness and the later packet-submission receipt remain separate checks;
+  these tests do not run a live Claude account.
 
 ### CodexRuntimeAdapter (`codex-runtime-adapter.ts:65`)
 
@@ -306,7 +347,13 @@ resume launches (`codex-runtime-adapter.ts:378`, `codex-resume.ts:103`).
   applied launch but no token (`:466`). Every Codex launch, fresh, fork or resume,
   also carries `-c check_for_update_on_startup=false`, so a managed seat leaves Codex
   upgrades to the operator (`kernel-authority.ts:60`, added to the posture at
-  `codex-runtime-adapter.ts:363`).
+  `codex-runtime-adapter.ts:363`). When a config file Codex loads for the seat (its home's, the
+  selected profile's, a project's or the managed one) names the person's conversation plugin, the posture also carries
+  `-c plugins.openrig@openrig-app.enabled=false` (`conversationPluginOff`; restore's resume
+  reaches it through `CodexResumeOptions.conversationPluginOff`), so the seat neither loads it
+  nor stops at its hook review. Which files it reads (`visibleConfigLayers`) and what it reports
+  (`codexConversationPluginPlan`: an unread file, a managed config that outranks the flag, an
+  unknown or older Codex) travel in the launch's, restart's and restore's warnings.
 - **Network default.** On the plain `-s workspace-write` floor,
   `domain/codex-network-default.ts` asks a one-shot `codex app-server` for the
   effective configuration; when it allows it, the launch adds
@@ -331,6 +378,7 @@ resume launches (`codex-runtime-adapter.ts:378`, `codex-resume.ts:103`).
 - `PiRuntimeAdapter` (`pi-runtime-adapter.ts:64`), `runtime` `"pi"` (`:65`).
 - `OmpRuntimeAdapter` (`omp-runtime-adapter.ts:7`) extends it with
   `runtime = "omp"` (`:8`).
+- `OmpTuiRuntimeAdapter` (`omp-tui-runtime-adapter.ts`) launches the stock OMP terminal UI for members declaring `runtime: omp-tui`.
 - `StubRuntimeAdapter` (`stub-runtime-adapter.ts:69`), `runtime` defaulting to
   `"stub"` (`:81`).
 
@@ -356,6 +404,78 @@ and stays on Herdr when neither is (`providerNameFor`,
 `terminal-service.ts:175`); a named provider is used as named. These place existing tmux
 sessions in views; they do not launch harnesses.
 
+`RexAdapter` (`rex-adapter.ts`) opens a view as a new Rex session through
+the `rex` CLI (`rex --autostart=false api call <method> -`, `rex-transport.ts`):
+it creates an empty session (`session.create`), adds one window per grid page
+(`session.new_window`), and checks the tiles once after a short wait. It is used only when named;
+the CLI and TUI name it when they run inside Rex (`openRexView`,
+`packages/cli/src/terminal-window-rex.ts`), and an omitted provider never picks
+it. It refuses with `rex_unavailable` when the Rex server does not answer.
+Discovery (`server.version` and `server.status`) has a 1 s budget, and
+`status()` and `liveness()` share one probe. A request whose reply is lost (a
+timeout, a killed client, an unreadable reply) is `unknown`, not failed: the
+adapter never closes a session on it and reports `rex_outcome_unknown`.
+After the check, the local seats whose tiles opened go to `RexAgentStatusRelay`
+(`rex-agent-status.ts`), which writes an OSC 7501 report to the tty of each tmux
+client attached to the seat whose `client_termtype` (its XTVERSION reply) names
+Rex. Later activity changes (the same hook-or-pane resolution that recovers
+prompt wakes in `startup.ts`) are written to each Rex client that doesn't already
+have that report; an unknown activity is written as `state=clear`. Every report,
+a clear included, carries `id=openrig`, so it replaces and clears only OpenRig's
+own record and leaves the agent's own report (the record without an id) and its
+other records alone. A client the
+relay has no record for (after a daemon restart, or one that moved from another
+seat) gets the current report too, a clear included. After a partial write, the
+next write to that terminal starts with ST to close the unfinished OSC. The relay
+records what each client last took, and a sweep every 5 s lists a shown seat's
+clients again, so a new client or a failed write is caught up without another
+activity change. A seat found without a Rex client is looked at again when a Rex
+view opens it or after five minutes; a failed `list-clients` leaves it as it was.
+Herdr and Rex build their layout trees from one grid helper
+(`buildTileGrid`, `tile-layout.ts`).
+
+`HerdrAppProvider` (`herdr-app-provider.ts`) opens a view in a herdr-app
+window (one provider per app home, cached in `startup.ts`). In the daemon it is
+used only when named (`resolveHerdrAppProvider` in `terminal-service.ts`). Its
+transport (`herdr-app-transport.ts`) sends one JSON line per
+connection to `<app home>/herdr-app.sock` and reads the window's own "did not
+answer" as `unknown`. A view is a child of OpenRig's stack in a derived
+`layouts/rig.json` (`deriveRigLayout`, `herdr-app-layout.ts`), written
+atomically, with viewers started by `hc run --bg --no-parent` and journalled
+first (`herdr-app-state.ts`). Removal rewrites the file before a viewer ends,
+and ends it only after the `rig-strip` mod's acknowledgement
+(`<app home>/openrig/ack.json`) shows a layout without it. An `hc events`
+watcher (`startup.ts`) turns a viewer that ended elsewhere into an ended cell.
+Its four mods ship in `packages/daemon/assets/herdr-app/mods/` and are
+installed by `herdr-app-install.ts`.
+
+### Tmux server selection
+
+Before reconciliation, `startup.ts` calls `selectTmuxServer` in
+`domain/tmux-server-selection.ts`. `terminal.tmux_server` defaults to `inherit`;
+`isolated` selects a socket derived from the canonical OpenRig home. The effective
+choice is persisted in `tmux-server.json`. A registered live seat, or an
+uninspectable old server, defers a requested change until a later restart.
+The persisted `pinned` flag and active marker make isolation and migration records
+mandatory, while ordinary inherited records remain advisory. Returning to inheritance
+commits an unpinned record before clearing the marker, so offline cleanup cannot reuse
+a stale inherited socket or keep enforcing a completed isolation choice.
+
+`TmuxAdapter` receives the selection's `executionArgs` for both shell and argv
+transports, including its direct probe/cleanup calls. They are empty for ordinary
+`inherit` mode, preserving tmux's environment-based selection; `serverArgs` still
+names the server for attachments. The opt-in control client uses the same execution
+arguments for its connection, probes and fallback commands. The same startup choice feeds node
+inventory, `TerminalService.status()` and previews, composed panes, shared TUI attachment and
+CLI viewer management. Inherited SSH panes retain the remote-tmux replacement
+wrapper and plain recovery command without requiring remote OpenRig. Isolated
+SSH panes resolve the remote instance through its own `rig terminal attach`.
+For isolation, self-attachment checks the caller's socket before binding;
+offline destruction reads the persisted socket before removing state.
+
+See [tmux server selection](../../reference/tmux-servers.md) for configuration
+loading, first-upgrade migration, discovery scope and platform behavior.
+
 ## 3. Resume honesty
 
 The daemon does not assume a harness resumed just because the launch command
@@ -379,7 +499,8 @@ command + pane content and returns one of four honest statuses
   conversation"; it is *distinct* from `inconclusive` and `failed` (comment
   `:4–6`).
 
-Other codes include `bypass_consent_gate`, `mcp_gate`, `login_required` and
+Other codes include `bypass_consent_gate`, `claude_gated_grants_gate` (the
+"gated grants" trust check, which is never auto-driven), `mcp_gate`, `login_required` and
 `returned_to_shell` for Claude, and `codex_client_incompatible`,
 `no_saved_session`, `codex_auth_refusal` and `model_selection_gate` for Codex;
 an unknown runtime gets `unsupported_runtime`. For Claude, `assessManagedProbe`

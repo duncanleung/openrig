@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 import type { ClaudeCompactionEnforcer } from "./claude-compaction-enforcer.js";
-import type { ContextUsageStore } from "./context-usage-store.js";
+import { compactionBasisPercentage, type ContextUsageStore } from "./context-usage-store.js";
 import {
   isAttentionRequiredReadinessCode,
   type NodeBinding,
@@ -11,6 +11,8 @@ import type { UsageSamplesStore, ProviderWindowSampleInput } from "./usage-sampl
 import type { ContextUsage } from "./types.js";
 import { getLatestStartupFailedEvent, hasClaudeResumeIdentityWork, readPendingStartupContext } from "./startup-orchestrator.js";
 import { claudeResumeRotation, SessionRegistry } from "./session-registry.js";
+import { ObservationPass } from "./process-observation-pass.js";
+import { contextSampleOwnership } from "./context-sample-ownership.js";
 
 /** Default polling interval: 30 seconds. */
 export const DEFAULT_POLL_INTERVAL_MS = 30_000;
@@ -19,6 +21,8 @@ interface EligibleSession {
   node_id: string;
   session_id: string;
   session_name: string;
+  origin: string | null;
+  created_at: string;
   runtime: string | null;
   resume_token: string | null;
   resume_provenance: string | null;
@@ -39,7 +43,7 @@ interface EligibleSession {
 }
 
 interface ClaudeContextProvisioner {
-  ensureContextCollector(binding: { cwd?: string | null; tmuxSession?: string | null }): void;
+  ensureContextCollector(binding: { nodeId?: string; cwd?: string | null; tmuxSession?: string | null }): void;
   checkReady?(binding: NodeBinding, options?: ReadinessOptions): Promise<ReadinessResult>;
 }
 
@@ -76,6 +80,7 @@ export class ContextMonitor {
     readinessCheckers?: Record<string, RuntimeReadinessChecker | undefined>,
     usageSamples?: UsageSamplesStore,
     providerWindowSampler?: () => ProviderWindowSampleInput[],
+    private readonly continueAfterSignIn?: (seat: string, expected: { sessionId: string; eventSeq: number }) => Promise<unknown>,
   ) {
     this.db = db;
     this.store = store;
@@ -104,19 +109,23 @@ export class ContextMonitor {
   private async runPoll(): Promise<void> {
     this.compactionEnforcer?.reconcilePreparations?.();
     const sessions = this.getEligibleSessions();
+    // One pass per poll: the seats re-checked this poll share their process listings; the next poll starts fresh.
+    const pass = new ObservationPass();
     for (const session of sessions) {
       if (!this.isCurrentSession(session, true)) continue;
       let observed: ContextUsage | null = null;
+      let sampleAccepted = false;
       const canReadContextUsage = session.runtime !== "codex" || !!session.resume_token;
       if (canReadContextUsage) {
         try {
-          observed = this.readContextUsage(session);
-          this.store.persist(session.node_id, observed);
+          const sample = this.readContextUsage(session);
+          observed = this.store.persist(session.node_id, sample);
+          sampleAccepted = observed === sample;
           // 51-08 A1: the over-time twin — advance-only append on the SAME tick
           // (PM decision 1: piggyback, no parallel sampler). Known samples only:
           // unknown is a query-side judgment, never a stored zero (Option-A bar
           // + BR-2 absent-never-zero).
-          if (this.usageSamples && observed.availability === "known") {
+          if (sampleAccepted && this.usageSamples && observed.availability === "known") {
             try {
               this.usageSamples.appendContextSample(
                 {
@@ -143,8 +152,9 @@ export class ContextMonitor {
         }
       }
 
-      await this.normalizeStartupStatus(session);
-      await this.maybeAutoCompact(session, observed);
+      // Usage observation cannot establish that native OMP resumed the requested conversation.
+      if (session.runtime !== "pi" && session.runtime !== "omp-tui") await this.normalizeStartupStatus(session, pass);
+      await this.maybeAutoCompact(session, observed, sampleAccepted);
     }
     this.drainProviderWindowSamples();
   }
@@ -167,38 +177,71 @@ export class ContextMonitor {
    * data and absorbs enforcer errors so a trigger-path fault never
    * crashes telemetry polling.
    *
-   * Only a fresh, known sample can start a compaction. A stale or unknown
-   * sample still drains a post-compact stage that is already pending: the
+   * Only a fresh, known sample can start a preparation. A stale or unknown
+   * sample can finish an already-armed complete map or drain a pending restore: the
    * seat may take no turn after /compact, and only a turn refreshes its
    * sample.
    */
   private async maybeAutoCompact(
     session: EligibleSession,
     usage: ContextUsage | null,
+    sampleAccepted: boolean,
   ): Promise<void> {
     if (!this.compactionEnforcer) return;
     try {
-      if (usage && usage.availability === "known" && usage.fresh && usage.usedPercentage != null) {
+      // A retained fallback is owned history, not this poll's observation. Any rejected writer leaves a prepared
+      // map cancellation-only; an owed restore needs agreement between retained usage and the hook.
+      const rejectedObservation = usage !== null && !sampleAccepted;
+      // The enforcer compares Claude's compaction figure where there is one: it says how close Claude is to compacting.
+      const percentage = !rejectedObservation && usage?.availability === "known" ? compactionBasisPercentage(usage) : null;
+      if (usage && usage.fresh && percentage != null) {
         await this.compactionEnforcer.maybeAutoCompact({
           nodeId: session.node_id,
           sessionName: session.session_name,
           cwd: session.cwd,
           runtime: session.runtime,
-          usedPercentage: usage.usedPercentage,
+          usedPercentage: percentage,
+          sampledAt: usage.sampledAt,
           transcriptPath: usage.transcriptPath,
           sessionId: usage.sessionId,
-          isObservationCurrent: () => this.isCurrentSession(session),
+          isObservationCurrent: phase => this.isCurrentSession(session, false, phase === "after_paste"),
         });
         return;
       }
-      if (!this.compactionEnforcer.hasPendingPostCompactStage?.(session.session_name)) return;
+      // Read the owned hook once. Without an accepted sample it can agree with the attempt or expose a conflict;
+      // it cannot establish that a different conversation replaced it.
+      const hookIdentity = { sessionName: session.session_name, sessionId: session.resume_token };
+      const hookSessionId = contextSampleOwnership(this.db, session.node_id, hookIdentity, session.generation_uuid) === "current"
+        ? session.resume_token : null;
+      // The newest sample, however old: a held map whose context has since dropped, or whose conversation changed, never
+      // compacts (#2682).
+      const prepared = await this.compactionEnforcer.drainPendingPreparedCompact?.({
+        nodeId: session.node_id, sessionName: session.session_name, cwd: session.cwd, runtime: session.runtime,
+        lastUsedPercentage: percentage, sessionId: usage?.sessionId ?? null,
+        ...(rejectedObservation ? { conversationChangeOnly: true } : {}),
+        ...(!rejectedObservation && !usage?.sessionId ? { fallbackSessionId: hookSessionId } : {}),
+        isObservationCurrent: phase => this.isCurrentSession(session, false, phase === "after_paste"),
+      });
+      if (prepared && (prepared.triggered || prepared.reason !== "no_pending_stage")) return;
+      if (!this.compactionEnforcer.hasPendingPostCompactStage?.(session.session_name, { cwd: session.cwd, runtime: session.runtime })) return;
+      // A rejected write cannot start /compact, but it must not strand this occupant's owed restore.
+      // When usage is absent, the existing hook/resume record can still identify its conversation.
+      // A matching hook belongs to this occupant, but may predate the retained sample. A disagreement on a rejected
+      // poll proves no conversation order: keep the restore owed until an accepted sample establishes the identity.
+      const restoreSessionId = rejectedObservation
+        ? (hookSessionId === usage?.sessionId ? hookSessionId : null)
+        : usage?.sessionId ?? null;
       await this.compactionEnforcer.drainPendingPostCompactStage({
         sessionName: session.session_name,
         cwd: session.cwd,
         runtime: session.runtime,
         transcriptPath: usage?.transcriptPath ?? null,
-        sessionId: usage?.sessionId ?? null,
-        isObservationCurrent: () => this.isCurrentSession(session),
+        sessionId: rejectedObservation ? null : restoreSessionId,
+        // Retained usage plus a matching hook can deliver, but cannot clear an earlier unresolved conflict.
+        ...(rejectedObservation
+          ? { identityConflict: !restoreSessionId, fallbackSessionId: restoreSessionId }
+          : !usage?.sessionId ? { fallbackSessionId: hookSessionId } : {}),
+        isObservationCurrent: phase => this.isCurrentSession(session, false, phase === "after_paste"),
       });
     } catch {
       // Defensive: enforcer should not throw, but absorb here so the
@@ -208,11 +251,13 @@ export class ContextMonitor {
 
   /** Every field must match the observation, including this poll's own readiness writes.
    * Usage telemetry passes `ignoreReadiness`: readiness does not change how usage is
-   * read, so an independent readiness change must not drop that tick's sample. */
-  private isCurrentSession(session: EligibleSession, ignoreReadiness = false): boolean {
+   * read, so an independent readiness change must not drop that tick's sample. After paste, a same-token
+   * provenance promotion is metadata only; every identity, binding and lifecycle field must still match. */
+  private isCurrentSession(session: EligibleSession, ignoreReadiness = false, afterPaste = false): boolean {
     const current = this.getEligibleSessions(session.node_id)[0];
     return current !== undefined && Object.entries(session).every(([key, value]) =>
       (ignoreReadiness && (key === "startup_status" || key === "startup_completed_at"))
+      || (afterPaste && key === "resume_provenance")
       || current[key as keyof EligibleSession] === value);
   }
 
@@ -243,6 +288,8 @@ export class ContextMonitor {
         n.id as node_id,
         s.id as session_id,
         s.session_name,
+        s.origin,
+        s.created_at,
         n.runtime,
         s.resume_token,
         s.resume_provenance,
@@ -269,7 +316,7 @@ export class ContextMonitor {
       LEFT JOIN bindings b ON b.node_id = n.id
       WHERE (
           (n.runtime = 'claude-code' AND s.status = 'running')
-          OR (n.runtime = 'stub' AND s.status = 'running')
+          OR (n.runtime IN ('pi', 'stub', 'omp-tui') AND s.status = 'running')
           OR (
             n.runtime = 'codex'
             AND (
@@ -286,6 +333,12 @@ export class ContextMonitor {
   }
 
   private readContextUsage(session: EligibleSession) {
+    // A Pi seat's usage arrives as persisted entries its runner posts (no sidecar to poll), so the same tick
+    // reads the store the runner already wrote — one sampler, not a second one.
+    if (session.runtime === "pi") {
+      return this.store.readPiUsageAndNormalize({ nodeId: session.node_id, seatSession: session.session_name, sessionStartedAt: session.created_at });
+    }
+
     if (session.runtime === "codex") {
       return this.store.readCodexAndNormalize({
         threadId: session.resume_token,
@@ -293,12 +346,10 @@ export class ContextMonitor {
       });
     }
 
-    // Only claude-code seats get the Claude context collector provisioned into
-    // their cwd. A runtime:stub seat self-provides its context sidecar, so the
-    // monitor consumes it via readAndNormalize below WITHOUT writing any
-    // Claude-specific collector config into the stub's cwd.
-    if (session.runtime === "claude-code") {
+    // Launched Claude seats receive the collector in launch settings. Only an adopted session needs its cwd updated.
+    if (session.runtime === "claude-code" && session.origin === "claimed") {
       this.claudeContextProvisioner?.ensureContextCollector({
+        nodeId: session.node_id,
         cwd: session.cwd ?? undefined,
         tmuxSession: session.session_name,
       });
@@ -306,7 +357,7 @@ export class ContextMonitor {
     return this.store.readAndNormalize(session.session_name);
   }
 
-  private async normalizeStartupStatus(session: EligibleSession): Promise<void> {
+  private async normalizeStartupStatus(session: EligibleSession, pass: ObservationPass): Promise<void> {
     const checker = session.runtime ? this.readinessCheckers[session.runtime] : undefined;
     if (!checker?.checkReady) return;
     if (session.startup_status !== "failed" && session.startup_status !== "attention_required") return;
@@ -332,7 +383,14 @@ export class ContextMonitor {
         updatedAt: "",
         cwd: session.cwd ?? "",
         ...(claude && session.generation_uuid ? { launchGeneration: session.generation_uuid } : {}),
-      }, ...(claude && session.resume_token ? [{ resumeToken: session.resume_token, ...(rotation ? { resumeRotation: rotation } : {}) }] : []));
+      }, ...(claude ? [{ observationPass: pass, ...(session.resume_token ? { resumeToken: session.resume_token } : {}), ...(rotation ? { resumeRotation: rotation } : {}) }]
+        : session.runtime === "codex" ? [{ observationPass: pass }] : []));
+      const pending = readiness.ready && claude && isCurrent()
+        ? readPendingStartupContext(this.db, session.node_id, session.session_id) : null;
+      if (pending?.mode === "fresh" && pending.signinContinuation && this.continueAfterSignIn) {
+        await this.continueAfterSignIn(session.session_name, { sessionId: session.session_id, eventSeq: pending.eventSeq });
+        return; // Continuation owns its status. Never turn a failed/deferred delivery into ready here.
+      }
       // Hold no database lock while observing the runtime. Revalidation and
       // the write share an immediate transaction, reserving the writer before the
       // snapshot read so WAL contention cannot fail a later read-to-write upgrade.
@@ -341,7 +399,8 @@ export class ContextMonitor {
         if (readiness.ready) {
           // A live prompt does not deliver saved context. Check after the await:
           // startup may have reached an attention gate while we were observing.
-          if (readPendingStartupContext(this.db, session.node_id, session.session_id)) return;
+          if (readPendingStartupContext(this.db, session.node_id, session.session_id)
+            || getLatestStartupFailedEvent(this.db, session.node_id, session.session_id)?.hasPendingWork === true) return;
           if (readiness.provedWithoutLaunch && this.requestedConversationDiffers(session)) return;
           const completedAt = new Date().toISOString();
           const updated = this.db.prepare(`

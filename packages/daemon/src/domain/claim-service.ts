@@ -18,7 +18,22 @@ import {
 } from "./pane-binding-observation.js";
 import { SeatIdentityStore } from "./seat-identity-store.js";
 import { DeliveryGuardError } from "./seat-delivery-guard.js";
-import { SessionTransport } from "./session-transport.js";
+import { SessionTransport, type SendResult } from "./session-transport.js";
+
+/** Describe a failed identity-hint send by what the transport positively reported about the seat's input. Only
+ *  `inputPhase: "not_reached"` establishes that nothing was written; an `attempted` write may have landed, a `written`
+ *  text may sit unsubmitted, and a result without a phase does not say. The transport's reason and error are kept. */
+function describeHintFailure(tmuxSession: string, result: SendResult): string {
+  const detail = [result.reason ?? "send_failed", result.error ?? ""].join(". ").trim();
+  if (result.sent === true || result.inputPhase === "written") {
+    return `identity hint text was written into ${tmuxSession}, but submission is not confirmed: ${detail}`;
+  }
+  if (result.inputPhase === "not_reached") return `identity hint not typed into ${tmuxSession}: ${detail}`;
+  if (result.inputPhase === "attempted") {
+    return `identity hint may have been typed into ${tmuxSession}: the text write was issued and reported a failure, so it may or may not have landed: ${detail}`;
+  }
+  return `could not establish whether identity hint was typed into ${tmuxSession}: the send did not report input placement: ${detail}`;
+}
 
 export type ClaimResult =
   | { ok: true; nodeId: string; sessionId: string }
@@ -87,7 +102,7 @@ interface ClaimServiceDeps {
   tmuxAdapter?: TmuxAdapter;
   transcriptStore?: TranscriptStore;
   claudeContextProvisioner?: {
-    ensureContextCollector(binding: { cwd?: string | null; tmuxSession?: string | null }): void;
+    ensureContextCollector(binding: { nodeId?: string; cwd?: string | null; tmuxSession?: string | null }): void;
   };
   // OPR.0.4.3.20 FR-3 — adoption-boundary resume-token capture. Both optional
   // and structurally typed (avoid a domain import cycle; older wirings / tests
@@ -100,14 +115,13 @@ interface ClaimServiceDeps {
   claudeProcessStartedAt?: ResumeTokenCaptureDeps["claudeProcessStartedAt"];
   /** Process census for the runtime proof in `reconcileSession`; defaults to the live process table. */
   listProcesses?: NativeProcessLister;
-  resumeTokenCapturer?: {
-    captureCodexThreadId(sessionName: string): Promise<string | undefined>;
-  };
+  resumeTokenCapturer?: ResumeTokenCaptureDeps["resumeTokenCapturer"];
   /** OPR.0.4.6.PI1 FR-6 — pi-runner sidecar reader for Pi resume-token capture. */
   piRunnerStateStore?: {
     readSessionFile(sessionName: string): { ok: true; sessionFile: string } | { ok: false; reason: string };
   };
   ompRunnerStateStore?: ResumeTokenCaptureDeps["ompRunnerStateStore"];
+  ompTuiStateStore?: ResumeTokenCaptureDeps["ompTuiStateStore"];
 }
 
 interface BindOptions {
@@ -144,6 +158,7 @@ export class ClaimService {
   private resumeTokenCapturer: ClaimServiceDeps["resumeTokenCapturer"] | null;
   private piRunnerStateStore: ClaimServiceDeps["piRunnerStateStore"] | null;
   private ompRunnerStateStore: ClaimServiceDeps["ompRunnerStateStore"] | null;
+  private ompTuiStateStore: ClaimServiceDeps["ompTuiStateStore"] | null;
   /** Delivers the claim hint the way the startup retry is delivered (startup-orchestrator.ts builds the same transport). */
   private sessionTransport: SessionTransport | null;
 
@@ -166,6 +181,7 @@ export class ClaimService {
     this.resumeTokenCapturer = deps.resumeTokenCapturer ?? null;
     this.piRunnerStateStore = deps.piRunnerStateStore ?? null;
     this.ompRunnerStateStore = deps.ompRunnerStateStore ?? null;
+    this.ompTuiStateStore = deps.ompTuiStateStore ?? null;
     this.sessionTransport = this.tmuxAdapter ? new SessionTransport({
       db: deps.db, rigRepo: deps.rigRepo, sessionRegistry: deps.sessionRegistry, tmuxAdapter: this.tmuxAdapter, eventBus: deps.eventBus,
     }) : null;
@@ -244,13 +260,14 @@ export class ClaimService {
     const result = await this.sessionTransport.send(tmuxSession, hint, {
       actorSession: "claim@system", openrigNotice: true, ...(deliveryId ? { deliveryId } : {}),
     });
-    if (!result.ok) console.warn(`[claim] identity hint not typed into ${tmuxSession}: ${result.reason ?? "send_failed"}. ${result.error ?? ""}`.trim());
+    if (!result.ok) console.warn(`[claim] ${describeHintFailure(tmuxSession, result)}`);
   }
 
-  private maybeProvisionContextCollector(runtime: string | null | undefined, cwd: string | null | undefined, tmuxSession: string): void {
+  private maybeProvisionContextCollector(nodeId: string, runtime: string | null | undefined, cwd: string | null | undefined, tmuxSession: string): void {
     if (runtime !== "claude-code") return;
     try {
       this.claudeContextProvisioner?.ensureContextCollector({
+        nodeId,
         cwd: cwd ?? undefined,
         tmuxSession,
       });
@@ -282,9 +299,11 @@ export class ClaimService {
       // Derivation is the shared PURE helper (OPR.0.4.3.04 B2 — reused by the
       // seat-handover discovered-mode capture); persistence + events stay here so
       // FR-3's adoption provenance/audit semantics are unchanged.
+      const cwd = input.runtime === "claude-code"
+        ? (this.db.prepare("SELECT cwd FROM nodes WHERE id=?").get(input.nodeId) as { cwd: string | null } | undefined)?.cwd ?? undefined : undefined;
       const derived = await deriveResumeToken(
-        { runtime: input.runtime, sessionName: input.sessionName },
-        { contextUsageStore: this.contextUsageStore, claudeProcessStartedAt: this.claudeProcessStartedAt, resumeTokenCapturer: this.resumeTokenCapturer, piRunnerStateStore: this.piRunnerStateStore, ompRunnerStateStore: this.ompRunnerStateStore },
+        { runtime: input.runtime, sessionName: input.sessionName, nodeId: input.nodeId, cwd },
+        { contextUsageStore: this.contextUsageStore, claudeProcessStartedAt: this.claudeProcessStartedAt, resumeTokenCapturer: this.resumeTokenCapturer, piRunnerStateStore: this.piRunnerStateStore, ompRunnerStateStore: this.ompRunnerStateStore, ompTuiStateStore: this.ompTuiStateStore },
       );
       if (derived.outcome === "exempt" || derived.outcome === "noop") return { outcome: derived.outcome };
       const runtime = input.runtime as string; // non-null past exempt
@@ -420,7 +439,7 @@ export class ClaimService {
           rigId: opts.rigId, rigName: rig!.rig.name, logicalId: opts.logicalId,
         });
       } catch { /* best-effort */ }
-      this.maybeProvisionContextCollector(node.runtime ?? discoveredRuntime, node.cwd ?? discovered.cwd, discovered.tmuxSession);
+      this.maybeProvisionContextCollector(nodeId, node.runtime ?? discoveredRuntime, node.cwd ?? discovered.cwd, discovered.tmuxSession);
       try {
         await startTmuxTranscriptCapture(this.tmuxAdapter, this.transcriptStore, rig!.rig.name, discovered.tmuxSession);
       } catch { /* best-effort */ }
@@ -447,7 +466,7 @@ export class ClaimService {
     const input = { target, tmux: this.tmuxAdapter, listProcesses: this.listProcesses };
     try {
       if (runtime === "claude-code") return !!await verifyClaudePaneRuntime(input);
-      if (runtime === "codex") return !!await verifyCodexPaneProcess(input);
+      if (runtime === "codex") return !!await verifyCodexPaneProcess({ ...input, requireArgv: true });
     } catch { /* unproven */ }
     return false;
   }
@@ -867,7 +886,7 @@ export class ClaimService {
           rigId: opts.rigId, rigName: rig!.rig.name, logicalId,
         });
       } catch { /* best-effort */ }
-      this.maybeProvisionContextCollector(discoveredRuntime, discovered.cwd, discovered.tmuxSession);
+      this.maybeProvisionContextCollector(nodeId, discoveredRuntime, discovered.cwd, discovered.tmuxSession);
       try {
         await startTmuxTranscriptCapture(this.tmuxAdapter, this.transcriptStore, rig!.rig.name, discovered.tmuxSession);
       } catch { /* best-effort */ }

@@ -15,7 +15,7 @@ import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { withPluginDirs } from "../src/domain/claude-core-plugin-env.js";
 import {
   ensureSeatSkillPlugin, listSeatSkillRoots, rehydrateSeatSkills, seatSkillDiffers, seatSkillLocation, seatSkillName, seatSkillPaths, seatSkillsToKeep, cleanSeatSkills, recordSeatSkillWrite, hasSeatSkillRecords,
-  seatSkillPluginDir, seatSkillPluginDirForNode, writeSeatSkillCatalog,
+  seatSkillPluginDir, seatSkillPluginDirForNode, writeSeatSkillCatalog, seatSkillReplay,
 } from "../src/domain/seat-skill-storage.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { discoverSkillsWithProvenance } from "../src/domain/skill-discovery.js";
@@ -191,6 +191,24 @@ describe("a restore keeps a Claude seat's selected skills, and repairs only what
     expect(existsSync(outside)).toBe(false);
   });
 
+  it("on a fresh relaunch, leaves an unresolvable Windows skill target alone and continues with the other skills", () => {
+    const { paths, source } = seatWith({ "SKILL.md": "skill" });
+    writeFileSync(join(paths.skillsRoot, "blocked"), "a regular file where a skill folder was");
+    const entries = ["blocked", "not-there-yet"].map((id) => ({ category: "skill", effectiveId: id, absolutePath: source }));
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    try {
+      const warning = `Restore: kept blocked: its skill folder can't be resolved in ${paths.skillsRoot}; nothing was written`;
+      expect(seatSkillsToKeep(entries, paths)).toEqual({ keep: new Set(["blocked"]), warnings: [warning] });
+      const replay = seatSkillReplay({ entries, files: [], paths, rehydration: { missing: [], refused: [] } });
+      expect(replay.skipEntryIds).toEqual(new Set(["blocked"]));
+      expect(replay.warnings).toEqual([warning]);
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
+    expect(readFileSync(join(paths.skillsRoot, "blocked"), "utf8")).toBe("a regular file where a skill folder was");
+  });
+
   it("on a fresh relaunch, leaves a skill already in storage alone (naming an edited one) and projects only a missing one", () => {
     const { paths, source, target } = seatWith({ "SKILL.md": "skill" });
     const entry = (id: string) => ({ category: "skill", effectiveId: id, absolutePath: source });
@@ -201,6 +219,28 @@ describe("a restore keeps a Claude seat's selected skills, and repairs only what
     expect([...edited.keep]).toEqual(["queue-handoff"]);
     expect(edited.warnings).toEqual([`Restore: kept ${target}: it differs from its source ${source} (an edit is never overwritten)`]);
     expect(readFileSync(join(target, "SKILL.md"), "utf8")).toBe("someone's edit");
+  });
+
+  it.each(["file", "directory"])("ignores repository metadata on either side when .git is a %s", metadata => {
+    const { source, target } = seatWith({ "SKILL.md": "skill", ".gitignore": "generated/", ".github/guide.md": "guide" });
+    const putMetadata = (root: string) => {
+      const marker = join(root, metadata === "file" ? ".git" : ".git/HEAD");
+      mkdirSync(dirname(marker), { recursive: true });
+      writeFileSync(marker, "metadata");
+    };
+    putMetadata(source);
+    expect(seatSkillDiffers(source, target)).toBe(false);
+    rmSync(join(source, ".git"), { recursive: true });
+    putMetadata(target);
+    expect(seatSkillDiffers(source, target)).toBe(false);
+    putMetadata(source);
+    writeFileSync(join(source, metadata === "file" ? ".git" : ".git/HEAD"), "different metadata");
+    expect(seatSkillDiffers(source, target)).toBe(false);
+    writeFileSync(join(target, ".gitignore"), "edited");
+    expect(seatSkillDiffers(source, target)).toBe(true);
+    copyFileSync(join(source, ".gitignore"), join(target, ".gitignore"));
+    writeFileSync(join(target, ".github/guide.md"), "edited");
+    expect(seatSkillDiffers(source, target)).toBe(true);
   });
 
   it("tells an unchanged copy of a skill folder from an edited or incomplete one", () => {
@@ -220,6 +260,7 @@ describe("a Claude seat with storage gets every skill there, and the audit sees 
   afterEach(() => { rmSync(home, { recursive: true, force: true }); });
 
   const realFs = {
+    readBytes: (p: string) => readFileSync(p),
     readFile: (p: string) => readFileSync(p, "utf8"), writeFile: (p: string, c: string) => writeFileSync(p, c),
     exists: (p: string) => existsSync(p), mkdirp: (p: string) => { mkdirSync(p, { recursive: true }); },
     copyFile: (a: string, b: string) => copyFileSync(a, b), listFiles: (p: string) => readdirSync(p),
@@ -292,6 +333,30 @@ describe("rig down removes only what OpenRig wrote into a seat's storage, and ke
     expect(existsSync(join(paths.skillsRoot, "queue-handoff"))).toBe(false);
     expect(existsSync(paths.pluginManifestPath)).toBe(false);
     expect(hasSeatSkillRecords(paths)).toBe(true);
+  });
+
+  it("keeps a recorded copy its source no longer has, so a restore brings back the copy the seat had", () => {
+    const { paths, src, write } = seat();
+    write("review-pr/SKILL.md", "v1");
+    write("queue-handoff/SKILL.md", "handoff");
+    const copy = join(paths.skillsRoot, "review-pr/SKILL.md");
+    const orphan = join(paths.skillsRoot, "queue-handoff/SKILL.md");
+    writeFileSync(join(src, "review-pr/SKILL.md"), "v2"); // the source moved on between down and up
+    rmSync(join(src, "queue-handoff"), { recursive: true }); // and this source is gone
+    const down = cleanSeatSkills(paths);
+    expect(down.removed).toEqual([]);
+    expect(down.kept.sort()).toEqual([copy, orphan].sort());
+    expect(readFileSync(copy, "utf8")).toBe("v1");
+    // The restore finds each copy as it was: present and matching its record, so neither is missing nor substituted.
+    ensureSeatSkillPlugin(paths);
+    expect(rehydrateSeatSkills(paths)).toEqual({ restored: [], kept: [], missing: [], refused: [] });
+    expect(readFileSync(copy, "utf8")).toBe("v1");
+    // A deleted rig still takes them: nothing will restore it.
+    ensureSeatSkillPlugin(paths);
+    const deleted = cleanSeatSkills(paths, { dropRecords: true });
+    expect(deleted.removed.sort()).toEqual([copy, orphan].sort());
+    expect(deleted.kept).toEqual([]);
+    expect(deleted.refused).toEqual([]);
   });
 
   it("puts the removed files back from the records, then drops everything once the rig itself is deleted", () => {

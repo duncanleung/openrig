@@ -1,4 +1,4 @@
-import type { RigWithRelations, Session, Binding, Pod, AgentActivity, SeatIdentityVerdict } from "./types.js";
+import type { RigWithRelations, Session, Binding, Pod, AgentActivity, SeatIdentityVerdict, NodeInventoryEntry, ConfiguredContextBudget } from "./types.js";
 import { identityVerdictDownranksRunning } from "./types.js";
 
 export interface RigGraphInput extends RigWithRelations {
@@ -35,11 +35,16 @@ interface RFNodeData {
   profile: string | null;
   edgeCount: number;
   contextUsedPercentage: number | null;
+  contextConfiguredBudget?: ConfiguredContextBudget | null;
+  contextCompactionUsedPercentage?: number | null;
   contextFresh: boolean;
   contextAvailability: string;
   contextTotalInputTokens: number | null;
   contextTotalOutputTokens: number | null;
+  needsAttention?: boolean;
   agentActivity?: AgentActivity | null;
+  /** The served oracle state: its display and needs-input count decide the graph's glyph. Null when it has no answer. */
+  activityState?: NodeInventoryEntry["activityState"];
   currentQitems?: CurrentQitemSummary[];
   terminalActive?: boolean | null;
   hasAssignedWork?: boolean;
@@ -83,11 +88,16 @@ export interface InventoryOverlay {
   restoreOutcome: string;
   oriented?: string;
   contextUsedPercentage?: number | null;
+  contextConfiguredBudget?: ConfiguredContextBudget | null;
+  contextCompactionUsedPercentage?: number | null;
   contextFresh?: boolean;
   contextAvailability?: string;
   contextTotalInputTokens?: number | null;
   contextTotalOutputTokens?: number | null;
+  needsAttention?: boolean;
   agentActivity?: AgentActivity | null;
+  /** The served oracle state: its display and needs-input count decide the graph's glyph. Null when it has no answer. */
+  activityState?: NodeInventoryEntry["activityState"];
   currentQitems?: CurrentQitemSummary[];
   terminalActive?: boolean | null;
   hasAssignedWork?: boolean;
@@ -168,11 +178,15 @@ export function projectRigToGraph(input: RigGraphInput, inventoryOverlay?: Inven
         profile: node.profile ?? null,
         edgeCount: rigEdges.filter((e) => e.sourceId === node.id || e.targetId === node.id).length,
         contextUsedPercentage: overlay?.contextUsedPercentage ?? null,
+        contextConfiguredBudget: overlay?.contextConfiguredBudget ?? null,
+        contextCompactionUsedPercentage: overlay?.contextCompactionUsedPercentage ?? null,
         contextFresh: overlay?.contextFresh ?? false,
         contextAvailability: overlay?.contextAvailability ?? "unknown",
         contextTotalInputTokens: overlay?.contextTotalInputTokens ?? null,
         contextTotalOutputTokens: overlay?.contextTotalOutputTokens ?? null,
+        needsAttention: overlay?.needsAttention,
         agentActivity: overlay?.agentActivity ?? null,
+        activityState: overlay?.activityState ?? null,
         currentQitems: overlay?.currentQitems ?? [],
         terminalActive: overlay?.terminalActive,
         hasAssignedWork: overlay?.hasAssignedWork ?? false,
@@ -233,7 +247,8 @@ export function projectRigToGraph(input: RigGraphInput, inventoryOverlay?: Inven
     });
   }
 
-  const edges: RFEdge[] = rigEdges.map((edge) => ({
+  // Deferred cross-rig addresses are not nodes in this rig-local graph.
+  const edges: RFEdge[] = rigEdges.filter(edge => !edge.targetRef).map((edge) => ({
     id: edge.id,
     source: edge.sourceId,
     target: edge.targetId,

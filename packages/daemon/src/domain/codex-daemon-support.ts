@@ -9,13 +9,17 @@
 //   unknown   → failure, timeout or non-Codex output: refuse rather than start a possibly
 //               shared seat.
 
+import { resolveCodexCommand } from "./windows-provider-command.js";
+import { prepareWindowsJobProcess } from "./windows-job-process.js";
+
 export type CodexDaemonSupport =
   | { kind: "supported" }
   | { kind: "legacy" }
   | { kind: "unknown"; detail: string };
 
 /** Detects support for the Codex a seat in `cwd` would run. */
-export type CodexDaemonSupportDetector = (cwd: string) => Promise<CodexDaemonSupport>;
+/** `codexHome` is the seat's own home when it has one; it wins over the detector's own. */
+export type CodexDaemonSupportDetector = (cwd: string, codexHome?: string) => Promise<CodexDaemonSupport>;
 
 const CODEX_USAGE = /^Usage: codex(?:[ \t]|$)/m;
 const NO_DAEMON_OPTION = /^[ \t]*--no-daemon(?:[ \t]|$)/m;
@@ -34,19 +38,31 @@ export async function probeCodexDaemonSupport(runHelp: () => Promise<string>): P
 
 /** The production detector: runs `codex --help` asynchronously, so the daemon keeps serving. */
 export function codexDaemonSupportProbe(launchPath?: string, timeoutMs = 10_000, codexHome?: string): CodexDaemonSupportDetector {
-  return (cwd) => probeCodexDaemonSupport(async () => {
+  return (cwd, seatHome) => probeCodexDaemonSupport(async () => {
     const { execFile } = await import("node:child_process");
-    const env = { ...process.env, ...(launchPath ? { PATH: launchPath } : {}), ...(codexHome ? { CODEX_HOME: codexHome } : {}) };
+    const { existsSync } = await import("node:fs");
+    const home = seatHome ?? codexHome;
+    const env = { ...process.env, ...(launchPath !== undefined ? { PATH: launchPath } : {}), ...(home ? { CODEX_HOME: home } : {}) };
+    const executable = resolveCodexCommand(env, cwd);
+    const launch = process.platform === "win32"
+      ? prepareWindowsJobProcess(executable.command, [...executable.prefix, "--help"], { cwd, env })
+      : { file: executable.command, args: [...executable.prefix, "--help"], options: { cwd, env }, dispose: () => {} };
     let deadline: ReturnType<typeof setTimeout> | undefined;
     return new Promise<string>((resolve, reject) => {
       // execFile closes its pipes on timeout, but can report success if a wrapper
       // already exited zero while a descendant kept them open. Bound the decision
-      // separately; execFile still owns pipe/direct-child cleanup, not the whole tree.
+      // separately. Windows executes through the owning Job helper, so ending
+      // that helper also ends descendants; POSIX retains execFile cleanup.
       deadline = setTimeout(() => reject(new Error(`timed out after ${timeoutMs} ms`)), timeoutMs);
-      execFile("codex", ["--help"], { cwd, env, timeout: timeoutMs, killSignal: "SIGKILL", encoding: "utf-8" }, (error, stdout) => {
-        if (error) reject(error.killed ? new Error(`timed out after ${timeoutMs} ms`) : error);
+      const child = execFile(launch.file, launch.args, { ...launch.options, timeout: timeoutMs, killSignal: "SIGKILL", encoding: "utf-8" }, (error, stdout) => {
+        // Node reports a working directory that doesn't exist as `spawn codex ENOENT`, which reads as a missing Codex.
+        const missingCwd = ((error as NodeJS.ErrnoException | null)?.code === "ENOENT" || /\bENOENT\b/.test(String(error?.message)))
+          && !existsSync(cwd);
+        if (error) reject(error.killed ? new Error(`timed out after ${timeoutMs} ms`)
+          : missingCwd ? new Error(`the seat's working directory ${cwd} doesn't exist`) : error);
         else resolve(stdout);
       });
+      child?.once("close", launch.dispose);
     }).finally(() => clearTimeout(deadline));
   });
 }

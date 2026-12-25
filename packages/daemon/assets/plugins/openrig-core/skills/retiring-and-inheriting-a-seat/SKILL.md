@@ -61,7 +61,22 @@ threshold you can see coming; fall back to compaction only when a transition was
    cadence, on which surface, and who will hold it after cutover. Carry each duty both in this
    packet and in durable seat state, because recurring duties are the content most often lost at
    a generation boundary while urgent one-off work carries cleanly.
-   **Write the seat's recap too:** run `rig context recap-write --rig <rig> --seat <seat> --file <draft>`
+   **Check outbound reviews and decisions before finalizing the packet and recap.**
+   Use `rig queue list --source <seat@rig> --all --limit 20` to find recent requests,
+   including closed ones. For each request you cite, even one outside that list, read
+   `rig queue show <id> --full` and `rig queue transitions <id> --full`. For a remote
+   request, add `--host <host-id>` to all three commands to query the host that holds
+   the row. Use the source address as that host records it. If `show` reports
+   `senderLocalQitemId`, discard the unrelated row and rerun both `show` and
+   `transitions` with that remote ID. If `show` lists `senderLocalQitemIds`,
+   run both commands with `--full` for each listed ID directly on the host holding
+   the rows, without `--host`. One ID can equal the original ID, for which
+   `transitions --host` returns `sender_item_ambiguous` (409). Cite a verdict
+   only after matching the request and its history to the same local ID.
+   Check the closure note and any later corrections in the transition history. Carry the
+   latest verdict, the exact candidate it covers, and who acts next into both documents. For example,
+   a review closed with `REQUEST_CHANGES` leaves the author with revisions to make.
+   **Write the seat's recap too:** run `rig context recap-write --file <draft>`
    alongside updating `LEARNED.md`. A `rebuild` reads `RECAP.md` before anything else. The format
    the store checks is in `seat-continuity-and-handover`, "Write the seat's recap before a handover".
 3. **Prime the fresh successor** — `rig walk` the packet into the seat (paced delivery lets the
@@ -108,7 +123,12 @@ tenure:
 
 - **generation** — `v1`, `v2`, … (a seat accumulates 20–40 tenures over months)
 - **harness session id** — **captured AT BOOT**, not at retirement (a crash never gets the
-  chance to write it later)
+  chance to write it later). OpenRig's own handle is a different thing: the resume token on the
+  occupant's session row, recorded as the runtime starts. It isn't a boot record, since an
+  authorized `rig seat set-resume-token` can replace it later. `rig ask <rig> "<q>" --wake
+  <seat>@<rig>@N` resumes the tenure by that token; `rig seat history` shows only whether one is
+  present (`token: <state>`), not its value. The normal session-registration path writes null to
+  the daemon's `occupant_tenures.native_session_id_at_boot`, so don't look for the id there.
 - **started / retired** timestamps
 - **handover-packet pointer** — the pack ref
 - **tombstone** — one line: what this tenure did, written by the retiring agent itself
@@ -145,7 +165,13 @@ Check `rig ask --help` for `--runtime`
 and `--wake-timeout`. The wrapper uses a runtime resume; its presence is not
 proof that a particular retained history is available. For a Claude history,
 `claude -p --resume <full-uuid>` is the runtime-level fallback when supported.
-Diagnose the specific failure before declaring the channel unavailable.
+Diagnose the specific failure before declaring the channel unavailable. A wake that doesn't
+return within `--wake-timeout` says so, and names the retained session file's size when it finds it: a large
+retired conversation can take minutes to resume, so retry with a longer timeout before calling it
+lost. A seat that runs Claude with its own `CLAUDE_CONFIG_DIR` keeps its sessions in that home. A
+seat-resolved wake (`<seat>@<rig>@N`) that fails or times out from another home names it, when the
+seat's home can be read. A raw-token wake, or a failed read, gives no note, so a missing note
+doesn't mean the homes match.
 
 **What to write in your packet about reaching you** — your successor asking you questions is the
 reason this is a handover and not a compaction:
@@ -194,7 +220,19 @@ question can answer, and act, as if it still held the seat. Two rules close it:
   registry; absence from `rig ps` alone does not prove that history is gone.
 - **Recheck work at the boundary.** Queue items can arrive after the packet was
   frozen. The successor reads its current owned queue, reconciles transition-window
-  work and staged inputs, and records every remaining obligation.
+  work and staged inputs, and records every remaining obligation. The handover also
+  returns the retiring occupant's remaining in-progress claims stamped with its
+  generation to pending (transition note `released: claimant generation retired (seat
+  handover)`), so rows the packet lists as claimed come back unclaimed: the successor
+  claims again the ones it continues. A claim with no generation recorded, such as one
+  made before generation stamps were added, isn't released and stays in progress.
+- **Re-register the wakes the handover stopped.** It also stops the armed watchdog jobs the
+  retiring generation registered to wake this seat, so a stale reminder doesn't fire into the
+  successor's context. A stopped job stays stopped: the successor checks its active jobs
+  (`rig watchdog list --full`), then registers again the ones it still needs. Which jobs
+  stop, how to choose among the stopped ones, and how to register again a job that requires
+  another are in the "Across a restart or handover" section of
+  `docs/reference/keeping-a-watch.md` (installed: `$OPENRIG_HOME/reference/keeping-a-watch.md`).
 - **Verify identity across surfaces.** Canonical binding, provider history,
   process environment, queue identity and attached clients must agree. Correct a
   staged identity residue through the supported cutover/reconciliation path;

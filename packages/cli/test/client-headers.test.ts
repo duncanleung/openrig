@@ -2,7 +2,7 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { DaemonClient, remoteDaemonClient, senderIdentityHeaders, SENDER_IDENTITY_HEADER } from "../src/client.js";
+import { DaemonClient, remoteDaemonClient, senderIdentityHeaders, SENDER_IDENTITY_HEADER, OCCUPANT_GENERATION_HEADER } from "../src/client.js";
 import { resolveOriginSelfHostId } from "../src/daemon-lifecycle.js";
 
 /** Walk every non-test, non-dist .ts under a package's src/, returning [absPath, contents]. */
@@ -107,14 +107,14 @@ describe("DaemonClient sender-identity header (P18)", () => {
   };
 
   it("derives the identity header from OPENRIG_SESSION_NAME", () => {
-    process.env.OPENRIG_SESSION_NAME = "dev50-driver@rig";
-    expect(senderIdentityHeaders()).toEqual({ [SENDER_IDENTITY_HEADER]: "dev50-driver@rig" });
+    process.env.OPENRIG_SESSION_NAME = "driver@rig";
+    expect(senderIdentityHeaders()).toEqual({ [SENDER_IDENTITY_HEADER]: "driver@rig" });
   });
 
   it("carries an authenticated caller's seat instead of the process env when the client is built for that caller", () => {
     process.env.OPENRIG_SESSION_NAME = "env-seat@rig";
     expect(senderIdentityHeaders(undefined, "alice@team")).toEqual({ [SENDER_IDENTITY_HEADER]: "alice@team" });
-    expect(senderIdentityHeaders("mm2-openrig1", "alice@team")).toEqual({ [SENDER_IDENTITY_HEADER]: "alice@team@mm2-openrig1" });
+    expect(senderIdentityHeaders("mock-vm-self", "alice@team")).toEqual({ [SENDER_IDENTITY_HEADER]: "alice@team@mock-vm-self" });
   });
 
   it("emits NO header when the seat env is absent (the daemon refuses; the CLI never fabricates)", () => {
@@ -138,6 +138,34 @@ describe("DaemonClient sender-identity header (P18)", () => {
   });
 });
 
+describe("slice 16: a seat's request carries its own occupant generation", () => {
+  const saved = { session: process.env.OPENRIG_SESSION_NAME, generation: process.env.OPENRIG_OCCUPANT_GENERATION };
+  afterEach(() => {
+    if (saved.session === undefined) delete process.env.OPENRIG_SESSION_NAME; else process.env.OPENRIG_SESSION_NAME = saved.session;
+    if (saved.generation === undefined) delete process.env.OPENRIG_OCCUPANT_GENERATION; else process.env.OPENRIG_OCCUPANT_GENERATION = saved.generation;
+  });
+
+  it("so a runtime switch can tell the seat's two processes apart", () => {
+    process.env.OPENRIG_SESSION_NAME = "dev-impl@rig";
+    process.env.OPENRIG_OCCUPANT_GENERATION = "0b9d8c7e-1111-4222-8333-444455556666";
+    expect(senderIdentityHeaders()).toEqual({ [SENDER_IDENTITY_HEADER]: "dev-impl@rig", [OCCUPANT_GENERATION_HEADER]: "0b9d8c7e-1111-4222-8333-444455556666" });
+  });
+
+  it("no generation without one in the seat env, and none for a client acting for another caller", () => {
+    process.env.OPENRIG_SESSION_NAME = "dev-impl@rig";
+    delete process.env.OPENRIG_OCCUPANT_GENERATION;
+    expect(senderIdentityHeaders()).toEqual({ [SENDER_IDENTITY_HEADER]: "dev-impl@rig" });
+    process.env.OPENRIG_OCCUPANT_GENERATION = "0b9d8c7e-1111-4222-8333-444455556666";
+    expect(senderIdentityHeaders(undefined, "alice@team")).toEqual({ [SENDER_IDENTITY_HEADER]: "alice@team" });
+  });
+
+  it("a malformed generation isn't sent", () => {
+    process.env.OPENRIG_SESSION_NAME = "dev-impl@rig";
+    process.env.OPENRIG_OCCUPANT_GENERATION = "not a generation\nX-Injected: 1";
+    expect(senderIdentityHeaders()).toEqual({ [SENDER_IDENTITY_HEADER]: "dev-impl@rig" });
+  });
+});
+
 // ── A4 — HTTP-path origin-triple carry: a REMOTE-targeting client stamps the ORIGIN triple so the
 //    remote daemon's wrapPaneEnvelope renders the ORIGIN host, not the destination's. Identity stays
 //    DERIVED (env session + THIS host's selfHostId), never caller-supplied. These lock the composition
@@ -151,29 +179,29 @@ describe("A4 — origin-triple carry (senderIdentityHeaders + remoteDaemonClient
   });
 
   it("2-part session + originSelfHostId ⇒ composes the ORIGIN triple member@rig@selfHostId", () => {
-    process.env.OPENRIG_SESSION_NAME = "dev50@v-rig";
-    expect(senderIdentityHeaders("mm2-openrig1")).toEqual({ [SENDER_IDENTITY_HEADER]: "dev50@v-rig@mm2-openrig1" });
+    process.env.OPENRIG_SESSION_NAME = "driver@my-rig";
+    expect(senderIdentityHeaders("mock-vm-self")).toEqual({ [SENDER_IDENTITY_HEADER]: "driver@my-rig@mock-vm-self" });
   });
 
   it("pin 6 — an already-3-part origin is preserved VERBATIM, never re-stamped with this host", () => {
-    process.env.OPENRIG_SESSION_NAME = "dev50@v-rig@origin-host";
-    expect(senderIdentityHeaders("relay-host")).toEqual({ [SENDER_IDENTITY_HEADER]: "dev50@v-rig@origin-host" });
+    process.env.OPENRIG_SESSION_NAME = "driver@my-rig@origin-host";
+    expect(senderIdentityHeaders("relay-host")).toEqual({ [SENDER_IDENTITY_HEADER]: "driver@my-rig@origin-host" });
   });
 
   it("pin 4 — no originSelfHostId (LOCAL client) ⇒ 2-part, byte-identical to today", () => {
-    process.env.OPENRIG_SESSION_NAME = "dev50@v-rig";
-    expect(senderIdentityHeaders()).toEqual({ [SENDER_IDENTITY_HEADER]: "dev50@v-rig" });
+    process.env.OPENRIG_SESSION_NAME = "driver@my-rig";
+    expect(senderIdentityHeaders()).toEqual({ [SENDER_IDENTITY_HEADER]: "driver@my-rig" });
   });
 
   it("pin 5 — absent selfHostId (fetchSelfHostId fail-open ⇒ empty) ⇒ 2-part, no new failure mode", () => {
-    process.env.OPENRIG_SESSION_NAME = "dev50@v-rig";
-    expect(senderIdentityHeaders("")).toEqual({ [SENDER_IDENTITY_HEADER]: "dev50@v-rig" });
+    process.env.OPENRIG_SESSION_NAME = "driver@my-rig";
+    expect(senderIdentityHeaders("")).toEqual({ [SENDER_IDENTITY_HEADER]: "driver@my-rig" });
   });
 
   it("no session ⇒ NO header regardless of originSelfHostId (the daemon refuses; CLI never fabricates)", () => {
     delete process.env.OPENRIG_SESSION_NAME;
     delete process.env.RIGGED_SESSION_NAME;
-    expect(senderIdentityHeaders("mm2-openrig1")).toEqual({});
+    expect(senderIdentityHeaders("mock-vm-self")).toEqual({});
   });
 
   it("pin 5 (fail-open, whole resolution) — resolveOriginSelfHostId SWALLOWS a throwing local probe ⇒ undefined; a remote op NEVER depends on local daemon health", async () => {
@@ -191,7 +219,7 @@ describe("A4 — origin-triple carry (senderIdentityHeaders + remoteDaemonClient
   });
 
   it("remoteDaemonClient ⇒ the constructed client stamps the TRIPLE on the wire (via the injected factory)", async () => {
-    process.env.OPENRIG_SESSION_NAME = "dev50@v-rig";
+    process.env.OPENRIG_SESSION_NAME = "driver@my-rig";
     const box: { headers: Record<string, string> } = { headers: {} };
     const factory = (url: string) => new DaemonClient(url, {
       fetchImpl: (async (_u: string, init: RequestInit) => {
@@ -199,14 +227,14 @@ describe("A4 — origin-triple carry (senderIdentityHeaders + remoteDaemonClient
         return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
       }) as unknown as typeof fetch,
     });
-    const client = remoteDaemonClient(factory, "http://vps-b:7433", "mm2-openrig1");
-    expect(client.originSelfHostId).toBe("mm2-openrig1");
+    const client = remoteDaemonClient(factory, "http://vps-b:7433", "mock-vm-self");
+    expect(client.originSelfHostId).toBe("mock-vm-self");
     await client.post("/api/transport/broadcast", { text: "hi" });
-    expect(box.headers[SENDER_IDENTITY_HEADER]).toBe("dev50@v-rig@mm2-openrig1"); // ORIGIN triple on the wire
+    expect(box.headers[SENDER_IDENTITY_HEADER]).toBe("driver@my-rig@mock-vm-self"); // ORIGIN triple on the wire
   });
 
   it("a LOCAL client (not built via remoteDaemonClient) stamps 2-part on the wire — the scope stays narrow", async () => {
-    process.env.OPENRIG_SESSION_NAME = "dev50@v-rig";
+    process.env.OPENRIG_SESSION_NAME = "driver@my-rig";
     const box: { headers: Record<string, string> } = { headers: {} };
     const client = new DaemonClient("http://localhost:7433", {
       fetchImpl: (async (_u: string, init: RequestInit) => {
@@ -216,7 +244,23 @@ describe("A4 — origin-triple carry (senderIdentityHeaders + remoteDaemonClient
     });
     expect(client.originSelfHostId).toBeUndefined();
     await client.post("/api/transport/send", { text: "hi" });
-    expect(box.headers[SENDER_IDENTITY_HEADER]).toBe("dev50@v-rig"); // unchanged — no triple on the local path
+    expect(box.headers[SENDER_IDENTITY_HEADER]).toBe("driver@my-rig"); // unchanged — no triple on the local path
+  });
+
+  // The MCP host router builds a registered remote host's client from its URL, before it knows the caller; binding it then
+  // must stamp THAT caller, not the server process's env seat.
+  it("remoteDaemonClient binds a client to the calling seat it is given, over the process env seat", async () => {
+    process.env.OPENRIG_SESSION_NAME = "env-seat@v-rig";
+    const box: { headers: Record<string, string> } = { headers: {} };
+    const client = new DaemonClient("http://vps-b:7433", {
+      fetchImpl: (async (_u: string, init: RequestInit) => {
+        box.headers = Object.fromEntries(Object.entries((init.headers ?? {}) as Record<string, string>));
+        return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+      }) as unknown as typeof fetch,
+    });
+    remoteDaemonClient(() => client, "http://vps-b:7433", "mock-vm-self", "caller@v-rig");
+    await client.post("/api/queue/create", {});
+    expect(box.headers[SENDER_IDENTITY_HEADER]).toBe("caller@v-rig@mock-vm-self");
   });
 
   // ── A4 GREP-GUARD — the two structural laws, asserted as EFFECTS (canonicity, not comments). ──

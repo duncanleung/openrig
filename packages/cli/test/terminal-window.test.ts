@@ -2,15 +2,16 @@ import { describe, expect, it, vi } from "vitest";
 import type { DaemonClient } from "../src/client.js";
 import { openTerminalWindow, type WindowDeps } from "../src/terminal-window.js";
 import { shellQuote } from "../src/cross-host-executor.js";
+import { composeView } from "../../daemon/src/domain/terminal/view-composer.js";
 
 function fixture(options: { herdr?: boolean; ghostty?: string; refusal?: number; empty?: boolean; alive?: boolean } = {}) {
   const panes = ["tui", "advisor", "operator"].map(seat => ({ seat, label: seat, paneCommand: `tmux attach-session -t '=fixture-${seat}'` }));
-  const composed = { id: "kernel", opened: options.empty ? [] : panes, pages: options.empty ? [] : [panes], columns: 3, absent: [], degraded: [] };
+  const composed = { id: "kernel", localTmuxServer: undefined as string[] | undefined, opened: options.empty ? [] : panes, pages: options.empty ? [] : [panes], columns: 3, absent: [], degraded: [] };
   const preview = { planId: "bound-plan", composed, status: { launch: { socketPath: "/daemon home/herdr.sock", session: "daemon-session" } } };
   const get = vi.fn(async (url: string): Promise<{ status: number; data: unknown }> => ({ status: 200, data: url.includes("preview") ? preview : { providers: [{ liveness: { alive: options.alive !== false } }] } }));
   const post = vi.fn(async (): Promise<{ status: number; data: unknown }> => options.refusal ? { status: options.refusal, data: { error: "view changed" } } : { status: 200, data: { provider: "herdr", ok: true, opened: panes.map(p => p.seat), absent: [], degraded: [], pages: 1 } });
-  const client = { baseUrl: "http://localhost:7433", get, post } as unknown as DaemonClient;
-  let pane = 0;
+  const client = { baseUrl: "http://localhost:7433", isLocalInstance: vi.fn(async () => true), get, post } as unknown as DaemonClient;
+  let pane = 0, window = 0;
   const exec = vi.fn(async (file: string, args: string[]) => {
     if (file === "/usr/bin/env" && args.at(-1) === "list") return JSON.stringify({ result: { workspaces: [] } });
     if (args.includes("--version")) {
@@ -21,7 +22,11 @@ function fixture(options: { herdr?: boolean; ghostty?: string; refusal?: number;
     if (file === "/usr/bin/osascript") return options.ghostty === "1.3.0" ? "tab" : "window";
     if (file === "/bin/sh") return args[1] === "command -v herdr" ? "/fixture/bin/herdr" : "/fixture/bin/tmux";
     if (args.at(-1) === "default-size") return "120x40";
-    if (args[0] === "show-options" && args.at(-1) === "window-size") return "latest";
+    if (args.includes("show-options") && args.at(-1) === "window-size") return "latest";
+    if (args.includes("#{session_id}|#{window_id}|#{pane_id}")) {
+      if (args.includes("new-session") || args.includes("new-window")) window++;
+      return `$1|@${window}|%${++pane}`;
+    }
     if (args.includes("#{pane_id}")) return `%${++pane}`;
     return "";
   });
@@ -30,6 +35,37 @@ function fixture(options: { herdr?: boolean; ghostty?: string; refusal?: number;
 }
 
 describe("desktop terminal view", () => {
+  it("authenticates terminal preview and status GETs with the terminal bearer", async () => {
+    vi.stubEnv("OPENRIG_TERMINAL_BEARER_TOKEN", "synthetic-terminal-window-token");
+    try {
+      const f = fixture();
+      const result = await openTerminalWindow(f.client, "saved:kernel", undefined, f.deps);
+      expect(result.ok).toBe(true);
+      const options = { headers: { Authorization: "Bearer synthetic-terminal-window-token" } };
+      expect(f.get).toHaveBeenCalledWith("/api/terminal/preview?view=saved%3Akernel&provider=herdr", options);
+      expect(f.get).toHaveBeenCalledWith("/api/terminal/status?provider=herdr", options);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("creates and attaches its viewer on the server named by the daemon preview", async () => {
+    const f = fixture({ herdr: false });
+    const socket = "/private/openrig instance.sock";
+    f.preview.composed.localTmuxServer = ["-S", socket];
+    for (const pane of f.preview.composed.opened) {
+      pane.paneCommand = `tmux -S '${socket}' attach -t '=fixture-${pane.seat}'`;
+    }
+    f.deps.env.TMUX = "/unrelated/default,1,0";
+    const result = await openTerminalWindow(f.client, "saved:kernel", "tmux", f.deps);
+    expect(result.ok).toBe(true);
+    const commands = f.exec.mock.calls.filter(([file]) => file === "/fixture/bin/tmux");
+    expect(commands.length).toBeGreaterThan(0);
+    for (const [, args] of commands) expect(args.slice(0, 2)).toEqual(["-S", socket]);
+    expect(f.exec.mock.calls.find(([file]) => file === "/usr/bin/osascript")![1].join(" "))
+      .toContain(`-S '${socket}' attach-session -t '=openrig-view-owned-test'`);
+  });
+
   it.each([
     { TERM_PROGRAM: "Apple_Terminal" },
     { TERM_PROGRAM: "tmux", __CFBundleIdentifier: "com.apple.Terminal" },
@@ -182,7 +218,10 @@ describe("desktop terminal view", () => {
     const f = fixture({ herdr });
     f.deps.env = {};
     Object.assign(f.preview, { status: {} });
-    f.preview.composed.opened[0]!.paneCommand = "ssh 'user@remote-host' 'tmux attach-session -t =operator'";
+    Object.assign(f.preview.composed.opened[0]!, {
+      paneCommand: "ssh 'user@remote-host' 'long reconnect loop'",
+      recoveryCommand: "ssh 'user@remote-host' 'tmux attach-session -t =operator'",
+    });
     const result = await openTerminalWindow(f.client, "saved:kernel", undefined, f.deps);
     expect(result).toMatchObject({ ok: false, windowAttempted: false });
     expect(result.error).toContain("run: env -u TMUX ssh -t 'user@remote-host' 'tmux attach-session -t =operator'");
@@ -233,8 +272,11 @@ describe("desktop terminal view", () => {
 
   it("opens the previewed tmux layout when the expected plan still matches", async () => {
     const f = fixture({ herdr: false });
+    const tile = composeView("kernel", [{ seat: "tui", label: "tui", tmuxSession: "fixture-tui", host: null, readOnly: false, alive: true }], { resolveHost: () => null }).opened[0]!;
+    Object.assign(f.preview.composed.opened[0]!, tile);
     const result = await openTerminalWindow(f.client, "saved:kernel", undefined, f.deps, "bound-plan");
     expect(result).toMatchObject({ ok: true, provider: "tmux", opened: ["tui", "advisor", "operator"] });
+    expect(f.exec.mock.calls.some(([file, args]) => file === "/fixture/bin/tmux" && args.includes(`env -u TMUX ${tile.paneCommand}`))).toBe(true);
   });
 
   it("opens a new Ghostty tab and applies the same daemon plan and Herdr endpoint", async () => {
@@ -285,6 +327,20 @@ describe("desktop terminal view", () => {
     expect(f.deps.launch).not.toHaveBeenCalled();
   });
 
+  it("carries the preview's remote list, so an opened tile's other host isn't mistaken for a local seat", async () => {
+    const f = fixture({ herdr: false });
+    Object.assign(f.preview, { remote: [{ seat: "advisor", host: "edge" }] });
+    const result = await openTerminalWindow(f.client, "saved:kernel", undefined, f.deps);
+    expect(result).toMatchObject({ ok: true, opened: ["tui", "advisor", "operator"], remote: [{ seat: "advisor", host: "edge" }] });
+  });
+
+  it("an older daemon's preview without a remote list leaves provenance unknown, never local", async () => {
+    const f = fixture({ herdr: false });
+    const result = await openTerminalWindow(f.client, "saved:kernel", undefined, f.deps);
+    expect(result.ok).toBe(true);
+    expect(result.remote).toBeUndefined();
+  });
+
   it("creates only a new tmux viewer with the composed three-column ordering", async () => {
     const f = fixture({ herdr: false });
     const result = await openTerminalWindow(f.client, "saved:kernel", undefined, f.deps);
@@ -312,7 +368,7 @@ describe("desktop terminal view", () => {
 
   it.each(["remote", "headless", "empty"])("%s makes no window or tmux mutations", async reason => {
     const f = fixture({ empty: reason === "empty" });
-    if (reason === "remote") Object.assign(f.client, { baseUrl: "http://192.0.2.2:7433" });
+    if (reason === "remote") Object.assign(f.client, { baseUrl: "http://192.0.2.2:7433", isLocalInstance: vi.fn(async () => false) });
     if (reason === "headless") Object.assign(f.deps, { platform: "linux", env: {} });
     const result = await openTerminalWindow(f.client, "saved:kernel", undefined, f.deps);
     expect(result.ok).toBe(false);
@@ -430,7 +486,7 @@ describe("measured welcome layout", () => {
     f.deps.exec = vi.fn(async (file, args) => file === "/usr/bin/osascript" ? `window:${columns}` : original(file, args));
     const result = await openTerminalWindow(f.client, "saved:kernel", undefined, f.deps);
     expect(result.ok).toBe(true);
-    expect(f.get).toHaveBeenCalledWith(`/api/terminal/preview?view=saved%3Akernel&provider=herdr&viewportColumns=${columns}`);
+    expect(f.get).toHaveBeenCalledWith(`/api/terminal/preview?view=saved%3Akernel&provider=herdr&viewportColumns=${columns}`, { headers: {} });
     expect(f.post).toHaveBeenCalledExactlyOnceWith("/api/terminal/open", { view: "saved:kernel", provider: "herdr", viewportColumns: columns, expectedPlan: columns >= 120 ? "wide" : "narrow" }, { timeoutMs: 45_000 });
     expect(vi.mocked(f.deps.exec).mock.calls.filter(([file]) => file === "/usr/bin/osascript")).toHaveLength(1);
   });
@@ -566,8 +622,8 @@ describe("welcome launcher for desktop apps and an existing Herdr client", () =>
     const result = await openTerminalWindow(f.client, "saved:kernel", undefined, f.deps);
     expect(result.ok).toBe(true);
     expect(result.notes?.join(" ")).toContain("width could not be measured");
-    expect(f.get).toHaveBeenCalledWith("/api/terminal/preview?view=saved%3Akernel&provider=herdr&viewportColumns=200");
-    expect(f.get).toHaveBeenCalledWith("/api/terminal/preview?view=saved%3Akernel&provider=herdr");
+    expect(f.get).toHaveBeenCalledWith("/api/terminal/preview?view=saved%3Akernel&provider=herdr&viewportColumns=200", { headers: {} });
+    expect(f.get).toHaveBeenCalledWith("/api/terminal/preview?view=saved%3Akernel&provider=herdr", { headers: {} });
     expect(f.post).toHaveBeenCalledWith("/api/terminal/open", { view: "saved:kernel", provider: "herdr", expectedPlan: "bound-plan" }, expect.anything());
   });
 

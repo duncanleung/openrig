@@ -6,17 +6,20 @@
 // suite proves the wiring, provenance, honest-skip, best-effort, terminal-skip,
 // idempotency, and secret-free-event invariants.
 
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { ResumeMetadataRefresher } from "../src/domain/resume-metadata-refresher.js";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { DiscoveryRepository } from "../src/domain/discovery-repository.js";
 import { ClaimService } from "../src/domain/claim-service.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 
 type SidecarResult = { ok: true; data: { session_id?: string; sampled_at?: string } } | { ok: false; reason: string };
@@ -39,11 +42,12 @@ describe("ClaimService FR-3 — adoption-boundary resume-token capture", () => {
   let readSidecar: ReturnType<typeof vi.fn>;
   let captureCodexThreadId: ReturnType<typeof vi.fn>;
   let claudeProcessStartedAt: ((sessionName: string) => Promise<string | null>) | undefined;
+  let listProcesses: (() => Promise<NativeProcessRow[]>) | undefined;
 
   beforeEach(() => {
     claudeProcessStartedAt = undefined;
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    listProcesses = undefined;
+    db = createAllMigrationsTestDb();
     rigRepo = new RigRepository(db);
     sessionRegistry = new SessionRegistry(db);
     eventBus = new EventBus(db);
@@ -70,6 +74,7 @@ describe("ClaimService FR-3 — adoption-boundary resume-token capture", () => {
       contextUsageStore: { readSidecar: readSidecar as unknown as (n: string) => SidecarResult },
       resumeTokenCapturer: { captureCodexThreadId: captureCodexThreadId as unknown as (n: string) => Promise<string | undefined> },
       ...(claudeProcessStartedAt ? { claudeProcessStartedAt } : {}),
+      ...(listProcesses ? { listProcesses } : {}),
     });
   }
 
@@ -94,6 +99,32 @@ describe("ClaimService FR-3 — adoption-boundary resume-token capture", () => {
     if (!row) return undefined;
     return { type: row.type, payload: JSON.parse(row.payload) as Record<string, unknown> };
   }
+
+  it("bind captures an unnamed Claude from its current PID file without a manual token", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "adopted-claude-"));
+    try {
+      const current = "f16594c5-179a-4be7-bf5e-fd759b2b87a3";
+      const startedAt = "2020-01-01T01:00:00Z";
+      fs.mkdirSync(path.join(home, "sessions"));
+      fs.writeFileSync(path.join(home, "sessions/4243.json"), JSON.stringify({ name: "My existing conversation", sessionId: current }));
+      const rows: NativeProcessRow[] = [
+        { pid: 4242, ppid: 1, pgid: 4242, tpgid: 4243, executableName: "bash", command: "bash", startedAt },
+        { pid: 4243, ppid: 4242, pgid: 4243, tpgid: 4243, executableName: "claude", command: "claude", startedAt },
+      ];
+      const probe = vi.fn(async () => "inconclusive" as const);
+      mockTmux.listPanes = vi.fn(async () => [{ id: "%0" }] as never);
+      const reader = new ResumeMetadataRefresher({ sessionRegistry, tmuxAdapter: mockTmux,
+        claudeConfigDir: home, listClaudeProcesses: async () => rows, probeClaudeResume: probe });
+      const rig = rigRepo.createRig("test-rig");
+      const node = rigRepo.addNode(rig.id, "worker", { runtime: "claude-code", cwd: home });
+      const discovered = seedDiscovery({ runtimeHint: "claude-code", tmuxSession: "r42-original" });
+      const service = new ClaimService({ db, rigRepo, sessionRegistry, discoveryRepo, eventBus, tmuxAdapter: mockTmux,
+        contextUsageStore: { readSidecar }, resumeTokenCapturer: reader });
+      expect((await service.bind({ discoveredId: discovered.id, rigId: rig.id, logicalId: "worker" })).ok).toBe(true);
+      expect(tokenRow(node.id)).toMatchObject({ resume_type: "claude_id", resume_token: current, resume_provenance: "adoption" });
+      expect(probe).not.toHaveBeenCalled();
+    } finally { fs.rmSync(home, { recursive: true, force: true }); }
+  });
 
   // ---- bind() path ----
 
@@ -132,7 +163,8 @@ describe("ClaimService FR-3 — adoption-boundary resume-token capture", () => {
     expect(row.resume_token).toBe("codex-thread-abcd");
     expect(row.resume_type).toBe("codex_id");
     expect(row.resume_provenance).toBe("adoption");
-    expect(captureCodexThreadId).toHaveBeenCalledWith("dev-qa@test-rig");
+    // The bound node goes with it, so a seat with its own CODEX_HOME is searched there.
+    expect(captureCodexThreadId).toHaveBeenCalledWith("dev-qa@test-rig", { nodeId: node.id });
   });
 
   it("bind captures only an OMP seat's own runner session file", async () => {
@@ -338,6 +370,51 @@ describe("ClaimService FR-3 — adoption-boundary resume-token capture", () => {
     sessionRegistry.markDetached(s.id);
     return { rig, node, session: s };
   }
+
+  it("#2279 does not infer the current conversation from unchanged resume argv after an in-app switch", async () => {
+    const { node, session } = seedDetachedManagedSeat("claude-code", "dev-driver@test-rig");
+    const token = "01a15d9d-bbfc-7559-845f-83cdd04d3f3e";
+    sessionRegistry.updateResumeToken(session.id, "claude_id", token, "hook");
+    mockTmux.listPanes = vi.fn(async () => [{ id: "%0" }] as never);
+    mockTmux.getPanePid = vi.fn(async () => 4242);
+    listProcesses = async () => [
+      { pid: 4242, ppid: 1, pgid: 4242, tpgid: 4243, executableName: "bash", command: "bash", startedAt: "start" },
+      { pid: 4243, ppid: 4242, pgid: 4243, tpgid: 4243, executableName: "claude", command: `claude --resume ${token}`, startedAt: "start" },
+    ];
+    const result = await buildService().reconcileSession({ sessionName: "dev-driver@test-rig" });
+    expect(result.ok).toBe(true);
+    // The process still names A after its conversation has moved to B without a hook.
+    // That indistinguishable observation cannot prove either current identity.
+    expect(tokenRow(node.id).resume_token).toBeNull();
+    if (result.ok) expect(result.result.resumeMetadata?.status).toBe("missing");
+    expect(JSON.stringify(result)).not.toContain(token);
+    expect(mockTmux.sendText).not.toHaveBeenCalled();
+    expect(mockTmux.sendKeys).not.toHaveBeenCalled();
+  });
+
+  it.each(["other conversation", "foreign process", "unstable process", "changed pane", "unreadable process"])('#2279 does not recover an unproved prior token: %s', async (kind) => {
+    const { node, session } = seedDetachedManagedSeat("claude-code", "dev-driver@test-rig");
+    const token = "01a15d9d-bbfc-7559-845f-83cdd04d3f3e";
+    sessionRegistry.updateResumeToken(session.id, "claude_id", token, "hook");
+    mockTmux.listPanes = vi.fn(async () => [{ id: "%0" }] as never);
+    let pidReads = 0;
+    mockTmux.getPanePid = vi.fn(async () => kind === "changed pane" && ++pidReads >= 3 ? 9999 : 4242);
+    let samples = 0;
+    listProcesses = async () => {
+      samples++;
+      if (kind === "unreadable process") throw new Error("process table unavailable");
+      return [
+        { pid: 4242, ppid: 1, pgid: 4242, tpgid: 4243, executableName: "bash", command: "bash", startedAt: "start" },
+        { pid: 4243, ppid: kind === "foreign process" ? 99 : 4242, pgid: 4243, tpgid: 4243,
+          executableName: "claude", command: `claude --resume ${kind === "other conversation" ? "other-session" : token}`,
+          startedAt: kind === "unstable process" && samples % 2 === 0 ? "changed" : "start" },
+      ];
+    };
+    const result = await buildService().reconcileSession({ sessionName: "dev-driver@test-rig" });
+    expect(result.ok).toBe(true);
+    expect(tokenRow(node.id).resume_token).toBeNull();
+    expect(mockTmux.sendText).not.toHaveBeenCalled();
+  });
 
   it.each(["codex", "claude-code"].flatMap(runtime => [false, true].map(captured => ({ runtime, captured }))))(
     "reconcile reports future resume metadata for $runtime (captured=$captured), keeping binding success",

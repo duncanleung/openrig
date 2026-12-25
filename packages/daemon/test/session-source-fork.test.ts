@@ -379,6 +379,8 @@ describe("ClaudeCodeAdapter.launchHarness fork branch", () => {
       tmux,
       fsOps: mockClaudeFs(),
       sessionIdFactory: () => "fresh-uuid-aaa",
+      // The resume of a blank pane under Claude's process runs the longer wait; this cell is about the paths, not timing.
+      sleep: async () => {},
     });
     const fresh = await adapter.launchHarness(makeBinding(), { name: "dev-impl@test-rig" });
     expect(fresh.ok).toBe(true);
@@ -454,7 +456,7 @@ describe("CodexRuntimeAdapter.launchHarness fork branch", () => {
     } as unknown as Parameters<typeof CodexRuntimeAdapter>[0]["fsOps"];
   }
 
-  function makeCodexAdapter(captureThreadId?: string) {
+  function makeCodexAdapter(captureThreadId?: string, options: Partial<ConstructorParameters<typeof CodexRuntimeAdapter>[0]> = {}) {
     const tmux = {
       sendText: vi.fn(async () => ({ ok: true as const })),
       hasSession: vi.fn(async () => true),
@@ -475,10 +477,12 @@ describe("CodexRuntimeAdapter.launchHarness fork branch", () => {
       // read for its start time, supplies the new id (the launch verifies both).
       listProcesses: () => [
         { pid: 900, ppid: 1, pgid: 900, tpgid: 901, executableName: "zsh", startedAt: "Sat Jan  1 12:00:00 2000", command: "-zsh" },
-        { pid: 901, ppid: 900, pgid: 901, tpgid: 901, executableName: "codex", startedAt: "Sat Jan  1 12:00:00 2000", command: "codex fork PARENT-THREAD-ABC" },
+        { pid: 901, ppid: 900, pgid: 901, tpgid: 901, executableName: "codex", startedAt: "Sat Jan  1 12:00:00 2000",
+          command: "codex fork PARENT-THREAD-ABC", argv: ["codex", "fork", "PARENT-THREAD-ABC"] },
       ],
       readThreadIdByPid: (pid, identity) => (pid === 901 && identity && captureThreadId ? captureThreadId : undefined),
       sleep: async () => {},
+      ...options,
     });
     return { tmux, adapter };
   }
@@ -492,14 +496,37 @@ describe("CodexRuntimeAdapter.launchHarness fork branch", () => {
     expect(result.ok).toBe(true);
     const sendText = tmux.sendText as ReturnType<typeof vi.fn>;
     const sentCmd = sendText.mock.calls[0]?.[1] as string;
-    // The no-profile floor and managed update setting precede the fork subcommand.
-    expect(sentCmd).toMatch(/^codex -s workspace-write '-c' 'check_for_update_on_startup=false' fork/);
+    // The no-profile floor, managed update setting and non-login tool shells precede the fork subcommand.
+    expect(sentCmd).toMatch(/^codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false' fork/);
     expect(sentCmd).toContain("PARENT-THREAD-ABC");
     if (result.ok) {
       expect(result.resumeToken).toBe("NEW-CODEX-THREAD-XYZ");
       expect(result.resumeToken).not.toBe("PARENT-THREAD-ABC");
       expect(result.resumeType).toBe("codex_id");
     }
+  });
+
+  it("keeps a captured fork's startup context pending when the Windows composer check fails", async () => {
+    const { tmux, adapter } = makeCodexAdapter("NEW-CODEX-THREAD-XYZ");
+    (tmux as { prepareWindowsCodexComposer?: unknown }).prepareWindowsCodexComposer = vi.fn(async () => ({ ok: false as const, message: "composer not ready" }));
+    const result = await adapter.launchHarness(makeBinding(), {
+      name: "dev-impl@test-rig",
+      forkSource: { kind: "native_id", value: "PARENT-THREAD-ABC" },
+    });
+    expect(result).toMatchObject({ ok: false, recovery: "attention_required", resumeToken: "NEW-CODEX-THREAD-XYZ", forkIdentityPending: true });
+  });
+
+  it("keeps the launch's notes when a captured fork's Windows composer check fails", async () => {
+    const { tmux, adapter } = makeCodexAdapter("NEW-CODEX-THREAD-XYZ",
+      { verifyFilesystemPolicy: async () => ({ ok: true, verified: false, reason: "native read timed out" }) });
+    (tmux as { prepareWindowsCodexComposer?: unknown }).prepareWindowsCodexComposer = vi.fn(async () => ({ ok: false as const, message: "composer not ready" }));
+    const result = await adapter.launchHarness({ ...makeBinding(),
+      codexPermissions: { approval: "never", filesystem: { ":minimal": "read", [makeBinding().cwd]: "write" }, network_access: false } }, {
+      name: "dev-impl@test-rig",
+      forkSource: { kind: "native_id", value: "PARENT-THREAD-ABC" },
+    });
+    expect(result).toMatchObject({ ok: false, recovery: "attention_required", forkIdentityPending: true,
+      warnings: ["policy not verified: native read timed out"] });
   });
 
   it("refuses forkSource.kind=artifact_path", async () => {
@@ -585,7 +612,8 @@ describe("CodexRuntimeAdapter.launchHarness fork branch", () => {
       fsOps: makeMinimalCodexFs(),
       listProcesses: () => [
         { pid: 900, ppid: 1, pgid: 900, tpgid: 901, executableName: "zsh", startedAt: "Sat Jan  1 12:00:00 2000", command: "-zsh" },
-        { pid: 901, ppid: 900, pgid: 901, tpgid: 901, executableName: "codex", startedAt: "Sat Jan  1 12:00:00 2000", command: "codex fork PARENT-THREAD-ABC" },
+        { pid: 901, ppid: 900, pgid: 901, tpgid: 901, executableName: "codex", startedAt: "Sat Jan  1 12:00:00 2000",
+          command: "codex fork PARENT-THREAD-ABC", argv: ["codex", "fork", "PARENT-THREAD-ABC"] },
       ],
       readThreadIdByPid: (pid, identity) => (pid === 901 && identity ? "NEW-THREAD-AFTER-TRUST" : undefined),
       sleep: async () => {},
@@ -703,7 +731,8 @@ function mockOrchTmux(): TmuxAdapter {
     killSession: vi.fn(async () => ({ ok: true as const })),
     listSessions: vi.fn(async () => []),
     listWindows: vi.fn(async () => []),
-    listPanes: vi.fn(async () => []),
+    listPanes: vi.fn(async () => [{ id: "%1", index: 0, cwd: "/fixture", width: 80, height: 24, active: true }]),
+    getPanePid: vi.fn(async () => 4242), getPaneCommand: vi.fn(async () => "claude"),
     sendKeys: vi.fn(async () => ({ ok: true as const })),
   } as unknown as TmuxAdapter;
 }

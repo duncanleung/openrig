@@ -3,6 +3,7 @@ import Database from "better-sqlite3";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
+import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -38,7 +39,7 @@ function fakeManaged(modes: readonly string[] | null): ClaudeManagedLaunch {
 const opened: Database.Database[] = [];
 afterEach(() => { for (const db of opened.splice(0)) if (db.open) db.close(); vi.unstubAllEnvs(); });
 function fixture(runtime = "codex", file = ":memory:") {
-  const db = new Database(file); opened.push(db); db.pragma("foreign_keys = ON"); migrate(db, ALL_MIGRATIONS);
+  const db = createDb(file); opened.push(db); migrate(db, ALL_MIGRATIONS);
   const rigRepo = new RigRepository(db); const rig = rigRepo.createRig("permissions");
   const node = rigRepo.addNode(rig.id, "dev.owner", { runtime, cwd: "/inert/project" });
   const sibling = rigRepo.addNode(rig.id, "dev.sibling", { runtime, cwd: "/inert/project" });
@@ -53,6 +54,7 @@ function fixture(runtime = "codex", file = ":memory:") {
   const store = new NativePermissionStore(db);
   return { db, rigRepo, rig, node, sibling, registry, session, eventBus, service, store };
 }
+const memberRules = { allow: ["Bash(node lane.mjs *)"], deny: ["Read(./private/**)"] };
 const input = (mode: string) => ({ seatRef: "dev-owner@permissions", mode, reason: "deliberate operator choice", actor: "operator@permissions" });
 const lineage = (db: Database.Database) => JSON.stringify(["nodes", "sessions", "occupant_tenures", "node_startup_context"].map(t => db.prepare(`SELECT * FROM ${t}`).all()));
 const binding = (nodeId = "node"): NodeBinding => ({ id: "binding", nodeId, attachmentType: "tmux", tmuxSession: "seat", tmuxWindow: null, tmuxPane: "%1", cmuxWorkspace: null, cmuxSurface: null, updatedAt: "", cwd: "/inert/project" });
@@ -86,6 +88,16 @@ describe("S03 future native permission selections (offline; no native effect cla
     expect(f.store.read(f.node.id)).toBeNull(); expect(lineage(f.db)).toBe(before);
     expect(f.db.prepare("SELECT COUNT(*) n FROM events WHERE type='node.permissions_changed'").get()).toEqual({ n: runtime === "codex" ? 3 : 2 });
   });
+  it("an explicit Auto request promotes an automatic default and remains explicit under later policy", async () => {
+    const f = fixture("claude-code"); f.store.recordNewTeamDefault(f.node.id);
+    expect(await f.service.setPermissions(input("auto"))).toMatchObject({ ok: true, changed: true });
+    expect(f.store.read(f.node.id)).toMatchObject({ mode: "auto", actor: input("auto").actor, reason: input("auto").reason });
+    f.db.prepare("UPDATE nodes SET permission_policy = 'builtin:locked' WHERE id = ?").run(f.node.id);
+    expect(f.store.resolve(f.node.id, "claude-code")).toMatchObject({ effectiveMode: "auto", source: "explicit" });
+    expect(f.store.launchOverride(f.node.id, "claude-code").automaticPermissionFallback).toBeUndefined();
+    expect(await f.service.setPermissions(input("auto"))).toMatchObject({ ok: true, changed: false });
+  });
+
   it("rolls back the selection if the audit append fails", async () => {
     const f = fixture(); vi.spyOn(f.eventBus, "persistWithinTransaction").mockImplementation(() => { throw new Error("audit unavailable"); });
     expect(await f.service.setPermissions(input("full_bypass"))).toMatchObject({ ok: false, message: "audit unavailable" });
@@ -102,7 +114,7 @@ describe("S03 future native permission selections (offline; no native effect cla
   it("persists selection across DB reopen, applies explicit precedence and rejects runtime drift", async () => {
     const file = join(tmpdir(), `s03-${randomUUID()}.sqlite`); const f = fixture("codex", file);
     await f.service.setPermissions(input("full_bypass")); f.db.close();
-    const db = new Database(file); opened.push(db); const store = new NativePermissionStore(db);
+    const db = createDb(file); opened.push(db); const store = new NativePermissionStore(db);
     expect(store.apply({ ...binding(f.node.id), launchPosture: "floor" }, "codex").launchPosture).toBe("full_bypass");
     expect(() => store.apply(binding(f.node.id), "claude-code")).toThrow(/runtime changed/);
   });
@@ -165,16 +177,19 @@ describe("S03 future native permission selections (offline; no native effect cla
   });
   it.each(["codex", "claude-code"])("legacy restore resolves current stored selection for %s", async runtime => {
     const f = fixture(runtime); await f.service.setPermissions(input(runtime === "codex" ? "full_bypass" : "auto"));
+    if (runtime === "claude-code") await f.service.setPermissions({ ...input(""), mode: undefined, rules: memberRules });
     const resume = vi.fn(async () => ({ ok: false, code: "offline", message: "stop" }));
     const ctx = { db: f.db, rigRepo: f.rigRepo, sessionRegistry: f.registry, appliedLaunchStore: new AppliedLaunchObservationStore(f.db),
       claudeResume: { canResume: () => runtime === "claude-code", resume }, codexResume: { canResume: () => runtime === "codex", resume } };
     await (RestoreOrchestrator.prototype as any).attemptResume.call(ctx, f.node.id, "seat", runtime === "codex" ? "codex_id" : "claude_id", "original", "/inert", null, "model", "floor");
     expect(resume).toHaveBeenCalledWith(...(runtime === "codex"
-      ? ["seat", "codex_id", "original", "/inert", null, "full_bypass", "model"]
-      : ["seat", "claude_id", "original", "/inert", "floor", "model", "auto", f.node.id]));
+      ? ["seat", "codex_id", "original", "/inert", null, "full_bypass", "model", ...Array(9).fill(undefined), f.node.id]
+      : ["seat", "claude_id", "original", "/inert", "floor", "model", "auto", f.node.id, undefined, undefined, undefined, undefined, undefined, undefined, memberRules,
+        ...Array(6).fill(undefined), f.registry.currentOccupantTenure(f.node.id)!.generationUuid]));
   });
   it.each(["fresh", "resume", "fork"])("shared startup applies selected Claude auto on %s and keeps inherited posture separate", async path => {
     const f = fixture("claude-code"); await f.service.setPermissions(input("auto"));
+    await f.service.setPermissions({ ...input(""), mode: undefined, rules: memberRules });
     const launchHarness = vi.fn(async () => ({ ok: false as const, error: "offline stop before native launch" }));
     const adapter = { runtime: "claude-code", project: async () => ({ projected: [], skipped: [], failed: [] }),
       deliverStartup: async () => ({ delivered: [], failed: [] }), launchHarness } as unknown as RuntimeAdapter;
@@ -184,7 +199,7 @@ describe("S03 future native permission selections (offline; no native effect cla
       resolvedStartupFiles: [], startupActions: [], isRestore: path === "resume",
       ...(path === "resume" ? { resumeToken: "retained", resumeType: "claude_id" } : {}),
       ...(path === "fork" ? { forkSource: { kind: "native_id" as const, value: "parent" } } : {}) });
-    expect(launchHarness).toHaveBeenCalledWith(expect.objectContaining({ permissionMode: "auto", launchPosture: "full_bypass" }), expect.anything());
+    expect(launchHarness).toHaveBeenCalledWith(expect.objectContaining({ permissionMode: "auto", launchPosture: "full_bypass", claudePermissions: memberRules }), expect.anything());
   });
 });
 
@@ -204,7 +219,7 @@ describe("S03 selected arguments and unchanged defaults", () => {
   });
   it("Codex legacy resume uses the same explicit selection", async () => {
     const t = refusedTransport(); await new CodexResumeAdapter(t.tmux).resume("seat", "codex_id", "original", "/inert", null, "full_bypass");
-    expect(t.send.mock.calls[0]?.[1]).toContain("codex -s danger-full-access -a never '-c' 'check_for_update_on_startup=false' resume");
+    expect(t.send.mock.calls[0]?.[1]).toContain("codex -s danger-full-access -a never '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false' resume");
   });
   it("does not widen unset, floor, named-profile or environment-only behavior", () => {
     expect(codexPostureArg("", {})).toBe(" -s workspace-write");
@@ -228,6 +243,17 @@ describe("S03 selected arguments and unchanged defaults", () => {
     expect(t.send).not.toHaveBeenCalled();
     expect(await new ClaudeResumeAdapter(t.tmux, { claudeManagedLaunch: fakeManaged(modes) }).resume("seat", "claude_id", "original", "/inert", "full_bypass", null, "auto", "node")).toMatchObject({ ok: false, code: "permission_selection_refused" });
     expect(t.send).not.toHaveBeenCalled();
+  });
+  it("Claude legacy resume sends the recorded rules with the same conversation and team hook", async () => {
+    const t = refusedTransport();
+    await new ClaudeResumeAdapter(t.tmux).resume("seat", "claude_id", "original", "/inert", "floor", null,
+      undefined, "node", undefined, false, false, true, undefined, undefined, memberRules);
+    const command = t.send.mock.calls[0]![1];
+    expect(command).toContain("--resume 'original'");
+    expect(command).toContain('Read(./private/**)');
+    expect(command).toContain('Bash(node lane.mjs *)');
+    expect(command).toContain('PreToolUse');
+    expect(command.match(/--settings/g)).toHaveLength(1);
   });
   it("Claude legacy resume carries the supported explicit mode", async () => {
     const t = refusedTransport(); await new ClaudeResumeAdapter(t.tmux, { claudeManagedLaunch: fakeManaged(["auto"]) }).resume("seat", "claude_id", "original", "/inert", "full_bypass", null, "auto", "node");

@@ -19,7 +19,13 @@ export function readBounded(file: string, limit = 1024 * 1024): string {
     const s = fs.fstatSync(fd);
     if (!s.isFile() || s.size > limit) throw Error("input must be a bounded regular file");
     // Bounded even if another process grows the file after stat.
-    const bytes = Buffer.alloc(limit + 1); const n = fs.readSync(fd, bytes, 0, bytes.length, 0);
+    const bytes = Buffer.alloc(limit + 1);
+    let n = 0;
+    while (n < bytes.length) {
+      const count = fs.readSync(fd, bytes, n, bytes.length - n, n);
+      if (count === 0) break;
+      n += count;
+    }
     if (n > limit) throw Error("input exceeds byte limit");
     return bytes.subarray(0, n).toString("utf8");
   } finally { fs.closeSync(fd); }
@@ -42,7 +48,7 @@ export function setExperiment(file: string, enabled: boolean, options: Partial<E
   const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW, 0o600);
   try {
     const s = fs.fstatSync(fd);
-    if (!s.isFile() || s.nlink !== 1 || s.uid !== process.getuid?.()) throw Error("experiment config must be an owned regular file");
+    if (!s.isFile() || s.nlink !== 1 || (process.getuid !== undefined && s.uid !== process.getuid())) throw Error("experiment config must be an owned regular file");
     fs.ftruncateSync(fd, 0); fs.writeFileSync(fd, JSON.stringify(config, null, 2) + "\n");
   } finally { fs.closeSync(fd); }
   return config;

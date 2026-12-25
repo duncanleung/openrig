@@ -3,16 +3,18 @@ import { mkdtempSync, rmSync, mkdirSync, chmodSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import net from "node:net";
+import { EventEmitter } from "node:events";
 import { Command } from "commander";
 import { SystemPreflight } from "../src/system-preflight.js";
 import { ConfigStore } from "../src/config-store.js";
 import { preflightCommand } from "../src/commands/preflight.js";
 import type { DaemonStatus } from "../src/daemon-lifecycle.js";
 
-function makeExec(tmuxMode: "healthy" | "missing" | "unhealthy" = "healthy"): (cmd: string) => Promise<string> {
+function makeExec(tmuxMode: "healthy" | "missing" | "unhealthy" | "refused" = "healthy"): (cmd: string) => Promise<string> {
   return async (cmd: string) => {
     if (cmd === "tmux -V") {
       if (tmuxMode === "missing") throw new Error("command not found: tmux");
+      if (tmuxMode === "refused") throw Object.assign(new Error("spawnSync /bin/sh EPERM"), { code: "EPERM" });
       return "tmux 3.6a";
     }
     if (cmd === "tmux list-sessions") {
@@ -44,9 +46,10 @@ describe("SystemPreflight", () => {
   });
 
   function createPreflight(opts?: {
-    tmuxMode?: "healthy" | "missing" | "unhealthy";
+    tmuxMode?: "healthy" | "missing" | "unhealthy" | "refused";
     configOverrides?: Record<string, unknown>;
     daemonStatus?: Partial<DaemonStatus>;
+    pendingStart?: () => { pid?: number; host?: string; port?: number } | undefined;
   }) {
     const configPath = join(tmpDir, "config.json");
     const config = new ConfigStore(configPath);
@@ -58,6 +61,7 @@ describe("SystemPreflight", () => {
       exec: makeExec(opts?.tmuxMode ?? "healthy"),
       configStore: config,
       getDaemonStatus: makeStatus(opts?.daemonStatus),
+      ...(opts?.pendingStart ? { pendingStart: opts.pendingStart } : {}),
       riggedHome: homeDir,
     });
   }
@@ -75,7 +79,7 @@ describe("SystemPreflight", () => {
   it("Node version below 22 → ready: false with guidance", async () => {
     Object.defineProperty(process, "version", { value: "v18.19.0", writable: true });
     const pf = createPreflight();
-    const result = await pf.run();
+    const result = await pf.run({ port: 0 });
     expect(result.ready).toBe(false);
     const nodeCheck = result.checks.find((c) => c.name === "node_version");
     expect(nodeCheck!.ok).toBe(false);
@@ -103,7 +107,7 @@ describe("SystemPreflight", () => {
   // Test 3
   it("tmux missing → ready: false with guidance", async () => {
     const pf = createPreflight({ tmuxMode: "missing" });
-    const result = await pf.run();
+    const result = await pf.run({ port: 0 });
     expect(result.ready).toBe(false);
     const tmuxCheck = result.checks.find((c) => c.name === "tmux");
     expect(tmuxCheck!.ok).toBe(false);
@@ -111,9 +115,20 @@ describe("SystemPreflight", () => {
     expect(tmuxCheck!.fix).toContain("install tmux");
   });
 
+  // A Codex sandbox refused the probe's process: "not found" with install advice sent the agent the wrong way.
+  it("tmux refused permission to run → ready: false, says so, no install advice", async () => {
+    const pf = createPreflight({ tmuxMode: "refused" });
+    const result = await pf.run({ port: 0 });
+    expect(result.ready).toBe(false);
+    const tmuxCheck = result.checks.find((c) => c.name === "tmux");
+    expect(tmuxCheck!.ok).toBe(false);
+    expect(tmuxCheck!.error).toBe("tmux couldn't be run from this shell (spawnSync /bin/sh EPERM).");
+    expect(tmuxCheck!.fix).not.toContain("brew install");
+  });
+
   it("tmux installed but default control socket unhealthy → ready: false with guidance", async () => {
     const pf = createPreflight({ tmuxMode: "unhealthy" });
-    const result = await pf.run();
+    const result = await pf.run({ port: 0 });
 
     expect(result.ready).toBe(false);
     const tmuxCheck = result.checks.find((c) => c.name === "tmux");
@@ -134,7 +149,7 @@ describe("SystemPreflight", () => {
       getDaemonStatus: makeStatus(),
       riggedHome: join(readonlyDir, "nested"),
     });
-    const result = await pf.run();
+    const result = await pf.run({ port: 0 });
     expect(result.ready).toBe(false);
     const homeCheck = result.checks.find((c) => c.name === "writable_home");
     expect(homeCheck!.ok).toBe(false);
@@ -147,7 +162,7 @@ describe("SystemPreflight", () => {
   it("port in use → ready: false with guidance", async () => {
     // Start a server on a known port
     const server = net.createServer();
-    await new Promise<void>((resolve) => server.listen(0, resolve));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const port = (server.address() as net.AddressInfo).port;
 
     const pf = createPreflight();
@@ -161,14 +176,88 @@ describe("SystemPreflight", () => {
     expect(portCheck!.fix).toContain("rig config set daemon.port");
   });
 
+  // A start that ended pending leaves its child listening, and status may read a dead PID's leftover daemon.json as
+  // stale: the start must still reach the finish, which checks that child before anything else.
+  it("lets a start reservation's own child hold its launch port", async () => {
+    const server = net.createServer();
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as net.AddressInfo).port;
+    const pf = createPreflight({ daemonStatus: { state: "stale" }, pendingStart: () => ({ pid: 5151, host: "127.0.0.1", port }) });
+    const result = await pf.run({ port, host: "127.0.0.1" });
+    server.close();
+    expect(result.ready).toBe(true);
+    // The finish says what it waits for; this check adds no text that start would never print.
+    expect(result.checks.find((c) => c.name === "port_available")).toEqual({ name: "port_available", ok: true });
+  });
+
+  // While a reservation stands, this start only finishes that launch (at the launch's own endpoint) or is refused by it,
+  // so the port it would choose for a new launch can't block the finish.
+  it.each([
+    ["at another port", (port: number) => ({ pid: 5151, host: "127.0.0.1", port: port + 1 })],
+    ["at another host", (port: number) => ({ pid: 5151, host: "127.0.0.2", port })],
+    ["that records no endpoint", () => ({ pid: 5151 })],
+  ] as const)("lets a start through to the finish with a standing start reservation %s", async (_case, reservation) => {
+    const server = net.createServer();
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as net.AddressInfo).port;
+    const pf = createPreflight({ daemonStatus: { state: "stale" }, pendingStart: () => reservation(port) });
+    const result = await pf.run({ port, host: "127.0.0.1" });
+    server.close();
+    expect(result.ready).toBe(true);
+    expect(result.checks.find((c) => c.name === "port_available")).toEqual({ name: "port_available", ok: true });
+  });
+
+  it.each([
+    ["with no start reservation", () => undefined],
+    ["with a start reservation that can't be read", () => { throw new Error("unreadable"); }],
+  ] as const)("still refuses an occupied port %s", async (_case, reservation) => {
+    const server = net.createServer();
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as net.AddressInfo).port;
+    const pf = createPreflight({ daemonStatus: { state: "stale" }, pendingStart: () => reservation(port) });
+    const result = await pf.run({ port, host: "127.0.0.1" });
+    server.close();
+    expect(result.ready).toBe(false);
+    expect(result.checks.find((c) => c.name === "port_available")).toMatchObject({ ok: false, error: expect.stringContaining(String(port)) });
+  });
+
+  it.each(["EPERM", "EACCES"])("does not say a blocked port probe is available (%s)", async (code) => {
+    const socket = Object.assign(new EventEmitter(), {
+      setTimeout: vi.fn(), destroy: vi.fn(),
+      connect() { queueMicrotask(() => socket.emit("error", Object.assign(new Error("blocked"), { code }))); },
+    });
+    const constructor = vi.spyOn(net, "Socket").mockImplementation(function () { return socket as unknown as net.Socket; });
+    try {
+      const result = await createPreflight().run({ port: 7433 });
+      expect(result.ready).toBe(true);
+      expect(result.checks.find((c) => c.name === "port_available")).toMatchObject({ ok: true, warning: expect.stringContaining(code) });
+      expect(result.checks.find((c) => c.name === "port_available")!.warning).toContain("could not be checked");
+    } finally { constructor.mockRestore(); }
+  });
+
+  it("warns when a recorded daemon on the same endpoint has a blocked probe", async () => {
+    const pf = createPreflight({ daemonStatus: { state: "running", port: 7433, host: "127.0.0.1", probeErrorCode: "EPERM" } });
+    const result = await pf.run({ port: 7433, host: "127.0.0.1" });
+    expect(result.checks.find((c) => c.name === "port_available")).toMatchObject({ ok: true, warning: expect.stringContaining("EPERM") });
+  });
+
   // Test 6
   it("port check skipped when daemon running on same host:port", async () => {
     const pf = createPreflight({
       daemonStatus: { state: "running", port: 7433, host: "127.0.0.1", healthy: true },
     });
-    const result = await pf.run({ port: 7433, host: "127.0.0.1" });
-    const portCheck = result.checks.find((c) => c.name === "port_available");
-    expect(portCheck!.ok).toBe(true);
+    // A regressed skip would fail at construction before it could reach any socket.
+    const constructor = vi.spyOn(net, "Socket").mockImplementation(function () {
+      throw new Error("same-endpoint preflight must not construct a probe socket");
+    });
+    try {
+      const result = await pf.run({ port: 7433, host: "127.0.0.1" });
+      const portCheck = result.checks.find((c) => c.name === "port_available");
+      expect(portCheck).toMatchObject({ ok: true });
+      expect(constructor).not.toHaveBeenCalled();
+    } finally {
+      constructor.mockRestore();
+    }
   });
 
   // Test 7
@@ -177,18 +266,33 @@ describe("SystemPreflight", () => {
     const pf = createPreflight({
       daemonStatus: { state: "running", port: 7433, host: "127.0.0.1", healthy: true },
     });
-    // Use a port that's actually available, but the skip rule should not apply
-    const result = await pf.run({ port: 7433, host: "10.0.0.5" });
-    const portCheck = result.checks.find((c) => c.name === "port_available");
-    // Should have attempted the check (not skipped)
-    expect(portCheck).toBeDefined();
+    // A deterministic refusal proves the requested endpoint without dialing it.
+    const socket = Object.assign(new EventEmitter(), {
+      setTimeout: vi.fn(),
+      destroy: vi.fn(),
+      connect: vi.fn((_port: number, _host: string) => {
+        queueMicrotask(() => socket.emit("error", Object.assign(new Error("connection refused"), { code: "ECONNREFUSED" })));
+      }),
+    });
+    const constructor = vi.spyOn(net, "Socket").mockImplementation(function () { return socket as unknown as net.Socket; });
+    try {
+      const result = await pf.run({ port: 7433, host: "10.0.0.5" });
+      const portCheck = result.checks.find((c) => c.name === "port_available");
+      expect(portCheck).toMatchObject({ ok: true });
+      expect(constructor).toHaveBeenCalledTimes(1);
+      expect(socket.connect).toHaveBeenCalledTimes(1);
+      expect(socket.connect).toHaveBeenCalledWith(7433, "10.0.0.5");
+      expect(socket.destroy).toHaveBeenCalledTimes(1);
+    } finally {
+      constructor.mockRestore();
+    }
   });
 
   // Test 8
   it("multiple failures reported together (additive)", async () => {
     Object.defineProperty(process, "version", { value: "v18.19.0", writable: true });
     const pf = createPreflight({ tmuxMode: "missing" });
-    const result = await pf.run();
+    const result = await pf.run({ port: 0 });
     expect(result.ready).toBe(false);
     const failedChecks = result.checks.filter((c) => !c.ok);
     expect(failedChecks.length).toBeGreaterThanOrEqual(2);
@@ -292,7 +396,7 @@ describe("Preflight CLI", () => {
     mkdirSync(homeDir, { recursive: true });
     // Create a server on a known port to trigger port-in-use
     const server = (await import("node:net")).createServer();
-    await new Promise<void>((resolve) => server.listen(0, resolve));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const usedPort = (server.address() as net.AddressInfo).port;
     const configPath = join(tmpDir, "config-port.json");
     const { writeFileSync: wf2 } = await import("node:fs");
@@ -322,9 +426,12 @@ describe("Preflight CLI", () => {
   it("rig preflight with failure prints three-part error and exits 1", async () => {
     const homeDir = join(tmpDir, ".openrig");
     mkdirSync(homeDir, { recursive: true });
+    const configPath = join(tmpDir, "config.json");
+    const { writeFileSync } = await import("node:fs");
+    writeFileSync(configPath, JSON.stringify({ daemon: { port: 0 } }));
     const cmd = preflightCommand({
       exec: makeExec("missing"),
-      configPath: join(tmpDir, "config.json"),
+      configPath,
       riggedHome: homeDir,
       getDaemonStatus: makeStatus(),
     });

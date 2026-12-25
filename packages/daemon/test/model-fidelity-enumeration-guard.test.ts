@@ -40,14 +40,14 @@ describe("0.5.2-07 A2-3 — model-fidelity enumeration guard", () => {
   it("codex adapter: the resume branch passes the model into buildCodexResumeCore", () => {
     const src = read("adapters/codex-runtime-adapter.ts");
     // The LAUNCH resume call threads binding.launchPosture, model, then the exact precomputed
-    // posture segment (followed by #275's network segment). The latter prevents W3 observation
-    // from re-deciding policy.
-    expect(src).toMatch(/buildCodexResumeCore\([^;]*binding\.launchPosture,\s*model,\s*(?:postureArg|`\$\{postureArg\}\$\{networkArg\}`)(?:,\s*daemonOptOut)?(?:,\s*effort)?\)/);
+    // posture segment (followed by #275's network segment and the non-login tool-shell segment). The latter
+    // prevents W3 observation from re-deciding policy.
+    expect(src).toMatch(/buildCodexResumeCore\([^;]*binding\.launchPosture,\s*model,\s*(?:postureArg|`\$\{postureArg\}\$\{networkArg\}(?:\$\{loginShellArg\})?`)(?:,\s*daemonOptOut)?(?:,\s*effort)?\)/);
   });
 
   it("claude adapter: every claude seat-launch template threads modelArg", () => {
     const src = read("adapters/claude-code-adapter.ts");
-    const templates = [...src.matchAll(/`(?:\$\{claudeResumeLaunchPrefix\([^)]*\)\})?(?:\$\{rendererPrefix\})?claude \$\{[^`]*`/g)].map((m) => m[0]);
+    const templates = [...src.matchAll(/`(?:\$\{claudeResumeLaunchPrefix\([^)]*\)\})?(?:\$\{commandEnvPrefix\([^)]*\)\})?(?:\$\{rendererPrefix\})?(?:claude|\$\{claudeCommand\}) \$\{[^`]*`/g)].map((m) => m[0]);
     const seatLaunches = templates.filter((t) => /--resume|--session-id|--fork-session/.test(t));
     // fresh (--session-id), resume (--resume … --name), fork (--resume … --fork-session).
     expect(seatLaunches.length).toBeGreaterThanOrEqual(3);
@@ -82,7 +82,7 @@ describe("0.5.2-07 A2-3 — model-fidelity enumeration guard", () => {
     }
 
     const claudeSrc = read("adapters/claude-code-adapter.ts");
-    const claudeTemplates = [...claudeSrc.matchAll(/`(?:\$\{claudeResumeLaunchPrefix\([^)]*\)\})?(?:\$\{rendererPrefix\})?claude \$\{[^`]*`/g)].map((m) => m[0]);
+    const claudeTemplates = [...claudeSrc.matchAll(/`(?:\$\{claudeResumeLaunchPrefix\([^)]*\)\})?(?:\$\{commandEnvPrefix\([^)]*\)\})?(?:\$\{rendererPrefix\})?(?:claude|\$\{claudeCommand\}) \$\{[^`]*`/g)].map((m) => m[0]);
     const claudeSeatLaunches = claudeTemplates.filter((t) => /--resume|--session-id|--fork-session/.test(t));
     expect(claudeSeatLaunches.length).toBeGreaterThanOrEqual(3);
     for (const t of claudeSeatLaunches) {

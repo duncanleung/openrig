@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import type { SkillResource } from "./types.js";
 
-export type SkillRuntime = "claude-code" | "codex" | "pi";
+export type SkillRuntime = "claude-code" | "codex" | "pi" | "omp-tui";
 
 export interface SkillDiscoveryPaths {
   runtime: SkillRuntime;
@@ -33,8 +33,8 @@ export interface SkillDiscoveryPaths {
   /** Config-resolved managed catalog root. Defaults to the legacy
    *  <homedir>/.openrig/skills path when omitted for compatibility. */
   skillsRoot?: string;
-  /** #875 — each Claude team seat's own skill folder under the OpenRig home (`listSeatSkillRoots`). Audited only
-   *  (discoverSkillsWithProvenance); they are projection output, never a source. */
+  /** #875 — each team seat's own skill folder under the OpenRig home (`listSeatSkillRoots`, Claude or Codex). Audited
+   *  only (discoverSkillsWithProvenance); they are projection output, never a source. */
   seatSkillRoots?: string[];
 }
 
@@ -93,7 +93,8 @@ export function parseSkillFrontmatter(content: string): ParseResult {
 
   let parsed: unknown;
   try {
-    parsed = parseYaml(fmText!);
+    // The delimiter's preceding LF is outside the capture; on CRLF files its CR is not.
+    parsed = parseYaml(fmText!.replace(/\r$/, ""));
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     return { ok: false, reason: `frontmatter YAML parse error: ${msg}` };
@@ -122,13 +123,47 @@ export function parseSkillFrontmatter(content: string): ParseResult {
   };
 }
 
+/** Raw scan outcomes shared by the members of one preflight (#1653), keyed by everything a scan reads. Only a caller
+ *  that names a scope gets one; every other call scans fresh. Results that depend on a member's selection are never
+ *  stored here. */
+export type ScanCache = Map<string, { value: unknown } | { error: unknown }>;
+
+// One scope at a time: the preflight's worker serves one preflight, and a new scope replaces the old one.
+let scoped: { scope: string; cache: ScanCache } | undefined;
+
+export function scanCacheFor(scope: string | undefined): ScanCache | undefined {
+  if (scope === undefined) return undefined;
+  if (scoped?.scope !== scope) scoped = { scope, cache: new Map() };
+  return scoped.cache;
+}
+
+export function releaseScanCache(scope: string): void {
+  if (scoped?.scope === scope) scoped = undefined;
+}
+
+/** Run `scan` once per key in `cache`, failures included; each caller gets its own copy of the result. */
+export function memoizeScan<T>(cache: ScanCache | undefined, key: string, scan: () => T): T {
+  if (!cache) return scan();
+  let entry = cache.get(key);
+  if (!entry) {
+    try { entry = { value: scan() }; } catch (error) { entry = { error }; }
+    cache.set(key, entry);
+  }
+  if ("error" in entry) throw entry.error;
+  return structuredClone(entry.value) as T;
+}
+
 /** Discover skills for a runtime by scanning the canonical filesystem
  *  paths and structurally validating each candidate. Returns the
  *  accepted skills as SkillResource records (id from frontmatter; path
  *  pointing at the skill directory) plus a list of rejections so the
  *  caller can surface clear errors when validation fails. */
-export function discoverSkillsForRuntime(paths: SkillDiscoveryPaths): SkillDiscoveryResult {
+export function discoverSkillsForRuntime(paths: SkillDiscoveryPaths, cache?: ScanCache): SkillDiscoveryResult {
   const scanRoots = listScanRoots(paths);
+  return memoizeScan(cache, JSON.stringify(["discovery", paths.runtime, scanRoots]), () => scanSkillRoots(scanRoots));
+}
+
+function scanSkillRoots(scanRoots: string[]): SkillDiscoveryResult {
   const skills: SkillResource[] = [];
   const rejected: SkillRejection[] = [];
   const seenIds = new Set<string>();
@@ -220,9 +255,9 @@ export function findNamedSkillsForRuntime(paths: SkillDiscoveryPaths, ids: Itera
  *  cross-runtime one. */
 function listScanRoots(paths: SkillDiscoveryPaths): string[] {
   const { runtime, homedir, cwd, specInstallDir } = paths;
-  // Managed Pi uses a seat-specific agent dir. Only discover the portable
+  // Managed Pi and OMP use seat-specific agent dirs. Only discover the portable
   // bundle pool here; never borrow a sibling runtime's project/user skills.
-  if (runtime === "pi") return specInstallDir ? [join(specInstallDir, "skills")] : [];
+  if (runtime === "pi" || runtime === "omp-tui") return specInstallDir ? [join(specInstallDir, "skills")] : [];
   const runtimeDir = runtime === "claude-code" ? ".claude" : ".agents";
   const roots: string[] = [];
 
@@ -245,7 +280,7 @@ function listScanRoots(paths: SkillDiscoveryPaths): string[] {
 }
 
 function rootToSourceKind(root: string, paths: SkillDiscoveryPaths): SourceKind {
-  if (paths.runtime === "pi") return "spec_install";
+  if (paths.runtime === "pi" || paths.runtime === "omp-tui") return "spec_install";
   const runtimeDir = paths.runtime === "claude-code" ? ".claude" : ".agents";
   const rigBundled = join(paths.cwd, runtimeDir, "skills");
   if (root === rigBundled) return "rig_bundled";

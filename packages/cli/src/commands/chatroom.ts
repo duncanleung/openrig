@@ -1,10 +1,39 @@
 import { Command } from "commander";
-import { DaemonClient, DaemonConnectionError, DaemonTimeoutError, type DaemonResponse } from "../client.js";
+import { DaemonClient, DaemonConnectionError, DaemonTimeoutError, openRigUrlEntranceProblem, readOpenRigUrlRefusalBody, openRigUrlHeaders, type DaemonResponse } from "../client.js";
+import { redirectWithHeaders } from "@openrig/daemon/host-headers";
+import { daemonFetch } from "../daemon-transport.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
 import { getDaemonStatus, getDaemonUrl , daemonStatusGuard} from "../daemon-lifecycle.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
-import { execSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
+import { reportTmuxServerLimit, tmuxServerStartCommand } from "@openrig/daemon/tmux-server-start";
+import { shellWord } from "../cross-host-executor.js";
+
+/** tmux's arguments for the session that runs `rig chatroom watch`. The watcher goes to tmux as separate arguments, so
+ *  tmux runs it without a shell and the rig name arrives as one argument; `--` keeps a name that starts with `-` from
+ *  reading as an option. tmux reads the `-s` value as a format, where `##` is one `#` and a run of `#` before `[` is a
+ *  style it keeps as written, so every other `#` is doubled and the session is `chatroom@<rig>`. Some tmux versions
+ *  still change a session name (3.5a writes `_` for `:` and `.`, and escapes a backslash or a control character such
+ *  as a newline or tab), so `-P -F` prints the name tmux used. */
+export function chatroomWatchTmuxArgs(rig: string): string[] {
+  const session = `chatroom@${rig}`.replace(/#+(\[)?/g, (run, style?: string) => style ? run : run + run);
+  return ["new-session", "-d", "-P", "-F", "#{session_name}", "-s", tmuxArg(session),
+    "rig", "chatroom", "watch", "--", tmuxArg(rig)];
+}
+
+/** The printed attach line. The target is `<session>:`, the session alone: tmux reads a `-t` target as
+ *  session:window.pane, so without the colon a name tmux kept a `.` in (tmux 3.7a and later keep it; 3.7 refuses it;
+ *  earlier versions write `_`) is read as a window and a pane. Because the argument ends in `:`, a session name's final `;`
+ *  needs no `\` here. It's quoted for a shell when it needs it, so a pasted line attaches to that exact session. */
+export function chatroomAttachHint(session: string): string {
+  return `Attach with: tmux attach -t ${shellWord(`${session}:`)}`;
+}
+
+/** tmux ends a command at an argument that ends in `;`, unless a `\` comes before it, so a final `;` gets that `\`. */
+function tmuxArg(value: string): string {
+  return value.endsWith(";") ? `${value.slice(0, -1)}\\;` : value;
+}
 
 interface RigSummary {
   id: string;
@@ -14,6 +43,9 @@ interface RigSummary {
 
 async function resolveRigId(client: DaemonClient, rigName: string): Promise<string> {
   const res = await client.get<RigSummary[]>("/api/rigs/summary");
+  if (res.status < 200 || res.status >= 300 || !Array.isArray(res.data)) {
+    throw new Error(`Cannot list rigs (HTTP ${res.status}): expected a rig list from /api/rigs/summary.`);
+  }
   const matches = res.data.filter((r) => r.name === rigName);
 
   if (matches.length === 0) {
@@ -53,6 +85,7 @@ export function chatroomCommand(depsOverride?: StatusDeps): Command {
   // chatroom send <rig> "message" [--sender <name>]
   cmd
     .command("send")
+    .description("Post a message to a rig's chat room; the sender is this seat")
     .argument("<rig>", "Rig name")
     .argument("<message>", "Message to send")
     .option("--sender <name>", "(deprecated, ignored) the sender is derived from the seat env (X-OpenRig-Session); P21 made the chat route derive it from the transport header")
@@ -91,6 +124,7 @@ export function chatroomCommand(depsOverride?: StatusDeps): Command {
   // chatroom history <rig> [--topic <name>] [--limit N] [--json]
   cmd
     .command("history")
+    .description("Print a rig's chat messages and topic markers, with filters")
     .argument("<rig>", "Rig name")
     .option("--topic <name>", "Filter by topic")
     .option("--after <id>", "Messages after this message ID")
@@ -154,6 +188,7 @@ export function chatroomCommand(depsOverride?: StatusDeps): Command {
   // chatroom watch <rig> [--tmux]
   cmd
     .command("watch")
+    .description("Print a rig's chat messages as they arrive; --tmux runs it in its own tmux session")
     .argument("<rig>", "Rig name")
     .option("--tmux", "Run watch in a dedicated tmux session")
     .action(async (rig: string, opts: { tmux?: boolean }) => {
@@ -172,9 +207,14 @@ export function chatroomCommand(depsOverride?: StatusDeps): Command {
       if (opts.tmux) {
         const sessionName = `chatroom@${rig}`;
         try {
-          execSync(`tmux new-session -d -s ${JSON.stringify(sessionName)} "rig chatroom watch ${JSON.stringify(rig)}"`, { stdio: "ignore" });
-          console.log(`Started watch in tmux session: ${sessionName}`);
-          console.log(`Attach with: tmux attach -t ${sessionName}`);
+          // The name tmux used, which differs from sessionName when tmux changed it (a `.` in a rig name, for example).
+          const command = tmuxServerStartCommand("tmux", chatroomWatchTmuxArgs(rig));
+          const result = spawnSync(command.file, command.args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+          reportTmuxServerLimit(result.stderr);
+          if (result.error || result.status !== 0) throw result.error ?? new Error("tmux session creation failed");
+          const created = result.stdout.trim() || sessionName;
+          console.log(`Started watch in tmux session: ${created}`);
+          console.log(chatroomAttachHint(created));
         } catch {
           console.error(`Failed to create tmux session '${sessionName}'. It may already exist.`);
           process.exitCode = 1;
@@ -186,12 +226,17 @@ export function chatroomCommand(depsOverride?: StatusDeps): Command {
       const url = `${client.baseUrl}/api/rigs/${encodeURIComponent(rigId)}/chat/watch`;
       try {
         await client.assertLocalOwner();
-        const res = await fetch(url, {
-          headers: { Accept: "text/event-stream" },
+        // OPENRIG_URL's entrance (a sign-in door) wants its headers here too; a redirect isn't followed, so they go nowhere else.
+        const door = openRigUrlHeaders(client.baseUrl);
+        const redirect = redirectWithHeaders(door, undefined);
+        const res = await daemonFetch(client.baseUrl)(url, {
+          headers: { ...door, Accept: "text/event-stream" }, ...(redirect ? { redirect } : {}),
         });
 
         if (!res.ok || !res.body) {
-          console.error(`Watch failed (HTTP ${res.status})`);
+          const redirected = openRigUrlEntranceProblem(door, res.status, { frontDoor: res.headers?.has("x-openrig-front-door") === true, body: await readOpenRigUrlRefusalBody(door, res) });
+          void res.body?.cancel().catch(() => {});
+          console.error(redirected ? `Watch failed: ${redirected}` : `Watch failed (HTTP ${res.status})`);
           process.exitCode = 1;
           return;
         }
@@ -235,6 +280,7 @@ export function chatroomCommand(depsOverride?: StatusDeps): Command {
   // chatroom topic <rig> <topic-name> [--body "text"]
   cmd
     .command("topic")
+    .description("Start a new topic in a rig's chat room")
     .argument("<rig>", "Rig name")
     .argument("<topic-name>", "Topic name")
     .option("--body <text>", "Optional body text")
@@ -270,6 +316,7 @@ export function chatroomCommand(depsOverride?: StatusDeps): Command {
   // chatroom wait <rig>
   cmd
     .command("wait")
+    .description("Wait for the next matching message in a rig's chat room; exits 1 when --timeout passes")
     .argument("<rig>", "Rig name")
     .option("--after <id>", "Only messages after this ID")
     .option("--topic <name>", "Filter by topic")
@@ -287,6 +334,8 @@ export function chatroomCommand(depsOverride?: StatusDeps): Command {
         return;
       }
 
+      // Include messages that arrive while discovering the daemon or resolving the rig.
+      const waitStartedAt = Date.now();
       const client = await getClient();
       if (!client) return;
 
@@ -302,12 +351,12 @@ export function chatroomCommand(depsOverride?: StatusDeps): Command {
       const timeoutMs = timeoutSeconds * 1000;
       const pollIntervalMs = 3000;
 
-      // Bootstrap cursor: use --after if provided, otherwise generate a ULID at start time
-      // as a practical time-based baseline. Messages with IDs after this point are considered new.
+      // Without --after, include every ULID in the starting millisecond: an independently
+      // generated random suffix could sort after a message that arrives in that same millisecond.
       let cursor = opts.after ?? "";
       if (!cursor) {
-        const { monotonicFactory } = await import("ulid");
-        cursor = monotonicFactory()();
+        const { encodeTime } = await import("ulid");
+        cursor = encodeTime(waitStartedAt - 1, 10) + "ZZZZZZZZZZZZZZZZ";
       }
 
       // Build filter params
@@ -382,6 +431,7 @@ export function chatroomCommand(depsOverride?: StatusDeps): Command {
   // chatroom clear <rig>
   cmd
     .command("clear")
+    .description("Delete every message in a rig's chat room")
     .argument("<rig>", "Rig name")
     .action(async (rig: string) => {
       const client = await getClient();

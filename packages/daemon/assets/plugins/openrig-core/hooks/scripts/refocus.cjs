@@ -12,6 +12,8 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { spawnSync } = require("node:child_process");
 const { recordRefocusResult } = require("./refocus-health.cjs");
+const { openRefocusState, processExists } = require("./refocus-state.cjs");
+const { boundForClaude, saveFullText } = require("./context-output.cjs");
 
 // Keep the operator's command lookup order; env-node CLI scripts can also use this hook's Node.
 const childEnv = { ...process.env, PATH: [process.env.PATH, path.dirname(process.execPath)].filter(Boolean).join(path.delimiter) };
@@ -45,10 +47,32 @@ const lookupTimeout = (reserve = 0) => SELECTED_BUDGET ? Math.min(LOOKUP_CAP_MS,
 // Normal managed restore advances on ~30 s polls with a 10 s idle wait.
 // A lost daemon stage must not suppress this occupant's refocus indefinitely.
 const MANAGED_RESTORE_HOLD_MS = 10 * 60_000;
+const DELIVERY_CLAIM_MS = 60_000;
 
+function liveDelivery(claim) {
+  if (!claim) return false;
+  const age = Date.now() - claim.at;
+  try {
+    if (Number.isSafeInteger(claim.pid) && claim.pid > 0
+      && age >= 0 && age < DELIVERY_CLAIM_MS && processExists(claim.pid)) return true;
+  } catch {}
+  process.stderr.write("refocus: prior delivery owner could not be confirmed. Attempting the pending refocus\n");
+  return false;
+}
+
+function clearPending(state) {
+  delete state.pendingOn;
+  delete state.pendingAt;
+  delete state.pendingFailure;
+  delete state.pendingRevision;
+}
+
+// "omp" is Oh My Pi, whose plugin entry (omp/index.js) runs this script at OMP's own events. Like Codex it has an exact
+// post-compaction event, so it never uses Claude's transcript-growth threshold or Claude's pasted-content envelope.
 function runtime() {
   const index = process.argv.indexOf("--runtime");
-  return index >= 0 && process.argv[index + 1] === "codex" ? "codex" : "claude";
+  const value = index >= 0 ? process.argv[index + 1] : null;
+  return value === "codex" || value === "omp" ? value : "claude";
 }
 
 function enabled(value, fallback = true) {
@@ -130,25 +154,40 @@ function readConfiguredContent(home) {
 // current work, its basis travels to the trace script, which alone decides how to render it;
 // a failed or unreadable answer is passed as UNKNOWN. Never guess a work node here: a guess
 // would silently re-point the whole trace.
-// OPR.0.7.0.12 — the work packet: the trace receives the daemon's labelled work candidates and
+// The work packet: the trace receives the daemon's labelled work candidates and
 // carries duties and notes as text. OPENRIG_REFOCUS_WORK_PACKET=1 turns it on and =0 off; unset, each
 // runtime's default below applies. A runtime defaults on only once a native run has shown the packet
 // reaching the agent and leading to the right next action; neither has yet. With it off, every path
 // below is unchanged.
-const WORK_PACKET_DEFAULT = { claude: false, codex: false };
+const WORK_PACKET_DEFAULT = { claude: false, codex: false, omp: false };
 function workPacketEnabled() {
   return enabled(process.env.OPENRIG_REFOCUS_WORK_PACKET, WORK_PACKET_DEFAULT[runtime()] === true);
 }
 
+// With nothing in progress, the trace shows the seat's held and pending rows as context. The daemon adds them to its
+// answer only on request, so ask only where the trace takes them: the packet off (its candidates carry held and next
+// work already), no explicit work node, and a work tree.
+function heldWorkWanted() {
+  return !workPacketEnabled() && !process.env.OPENRIG_REFOCUS_WORK_NODE
+    && (process.env.OPENRIG_REFOCUS_TREES || "both") !== "topology";
+}
+
+// After a compaction the one whoami lookup also asks for the seat's current workflow packets (renderWorkContext below).
+let workflowPacketsWanted = false;
+
 function readQueueWhoami(timeout = lookupTimeout()) {
   if (timeout <= MIN_LOOKUP_MS) return { unknown: "no time left in the refocus budget" };
-  const args = ["queue", "whoami", "--json", ...(workPacketEnabled() ? ["--work-candidates"] : [])];
+  const request = [
+    ...(workPacketEnabled() ? ["--work-candidates"] : heldWorkWanted() ? ["--held-work"] : []),
+    ...(workflowPacketsWanted ? ["--workflow-packets"] : []),
+  ];
+  const args = ["queue", "whoami", "--json", ...request];
   let result = spawnSync("rig", args, {
     encoding: "utf8", env: childEnv, timeout, maxBuffer: 16 * 1024 * 1024,
   });
   // A rig CLI older than this hook rejects the flag. Ask again without it, inside what is left of
-  // the budget, so the role and the strict answer still arrive (just without candidates).
-  if (args.includes("--work-candidates") && !result.error && result.status !== 0
+  // the budget, so the role and the strict answer still arrive (just without candidates or held work).
+  if (request.length > 0 && !result.error && result.status !== 0
     && /unknown option/i.test(`${result.stderr || ""}${result.stdout || ""}`)) {
     const remaining = remainingLookupBudget();
     if (remaining > 250) {
@@ -157,7 +196,10 @@ function readQueueWhoami(timeout = lookupTimeout()) {
       });
     }
   }
-  if (result.error) return { unknown: `queue whoami failed: ${result.error.message}` };
+  // A lookup that timed out (a slow daemon) says nothing about this seat's work: the trace shows it as an advisory gap (#2581).
+  if (result.error) {
+    return { unknown: `queue whoami failed: ${result.error.message}`, timedOut: result.error.code === "ETIMEDOUT" };
+  }
   if (result.status !== 0 || !result.stdout || !result.stdout.trim()) {
     return { unknown: `queue whoami exited ${result.status ?? "without a status"} with no answer` };
   }
@@ -243,6 +285,7 @@ function renderTrace() {
     "--trees", trees,
     "--depth", process.env.OPENRIG_REFOCUS_DEPTH || "light",
     "--check",
+    "--unresolved-work-advisory",
   ];
   if (process.env.OPENRIG_REFOCUS_TOPOLOGY_NODE) {
     args.push("--topology-start", process.env.OPENRIG_REFOCUS_TOPOLOGY_NODE);
@@ -274,19 +317,44 @@ function renderTrace() {
   // An explicit start always wins. Otherwise the candidates replace the strict answer: the
   // strict node ignores mission-only rows, so it could hide a second mission in flight.
   const explicitStart = Boolean(process.env.OPENRIG_REFOCUS_WORK_NODE);
+  let heldWork = null;
   if (work.start && (explicitStart || !evidence)) args.push("--work-start", work.start);
   else if (evidence) args.push("--work-candidates", "-");
-  else if (work.basis) args.push("--work-basis", work.basis);
-  else if (work.unknown) args.push("--work-unknown", work.unknown);
+  else if (work.basis) {
+    args.push("--work-basis", work.basis);
+    // With nothing in progress, the same answer carries the seat's held and pending rows (asked for with --held-work); the
+    // trace shows them as context.
+    const held = whoami?.answer?.heldAndPendingWork;
+    if (trees !== "topology" && held && typeof held === "object") {
+      heldWork = JSON.stringify(held);
+      args.push("--held-work", "-");
+    }
+  } else if (work.unknown) {
+    args.push("--work-unknown", work.unknown);
+    if (work.timedOut) args.push("--work-unknown-timed-out");
+  }
   // With an explicit start, the evidence supplies only held and next work.
   if (explicitStart && evidence) args.push("--work-candidates", "-");
+  // Catalogued project roots the daemon knows, so work in a project outside workspace.root
+  // traces to its own root instead of failing as "outside configured root" (#2693).
+  if (trees !== "topology") {
+    for (const workRoot of whoami?.answer?.workRoots ?? []) {
+      if (typeof workRoot === "string" && workRoot) args.push("--work-root", workRoot);
+    }
+    // The project the daemon selected for this seat, as work-install selects it, or why none
+    // was: the broad orientation when no typed baton names the work (#3320).
+    const workProject = whoami?.answer?.workProject;
+    if (typeof workProject?.root === "string" && workProject.root) args.push("--work-project", workProject.root);
+    else if (typeof workProject?.error === "string" && workProject.error) args.push("--work-project-unknown", workProject.error);
+  }
   const env = traceEnv(trees);
   const timeout = lookupTimeout(contentReserveMs());
+  env.OPENRIG_REFOCUS_PARENT_BUDGET_MS = String(Math.max(0, timeout - 350));
   const result = timeout <= MIN_LOOKUP_MS
     ? { error: new Error("no time left in the refocus budget"), status: null, stdout: "", stderr: "" }
     : spawnSync(process.env.PYTHON || "python3", args, {
       encoding: "utf8",
-      ...(evidence ? { input: evidence } : {}),
+      ...(evidence || heldWork ? { input: evidence || heldWork } : {}),
       env,
       timeout,
       maxBuffer: 16 * 1024 * 1024,
@@ -302,8 +370,225 @@ function renderTrace() {
     text: [trace, role].filter(Boolean).join("\n\n"),
     failed,
     failure: failed ? `trace gap: ${reason}` : null,
+    whoami,
   };
 }
+
+// --- post-compaction work context ---
+// After a compaction the refocus also carries a bounded summary of the seat's selected project install, read from
+// `rig context work-install --json` (the work-install resolver), and of its current workflow packets, read from the
+// daemon's whoami answer (the packet-bound guidance reader). Nothing here selects a project or a step: an ambiguous or
+// missing answer is named with the commands that settle it. Each part has a byte bound, so the summary sits at the front
+// of the refocus without crowding out the trace; the exact expansion commands give the complete text.
+const INSTALL_BYTES = 1_500;
+const WORKFLOW_BYTES = 3_000;
+const INTENT_CHARS = 400;
+const LINE_CHARS = 300;
+
+const oneLine = (value, max = LINE_CHARS) => {
+  const text = String(value ?? "").replace(/\s+/g, " ").trim();
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+};
+const shellWord = (value) => /^[A-Za-z0-9._\/@:=+-]+$/.test(value) ? value : `'${String(value).replace(/'/g, `'\\''`)}'`;
+const listed = (items, max, more) => items.length <= max ? items.join(", ")
+  : `${items.slice(0, max).join(", ")} and ${items.length - max} more (${more})`;
+
+// Whole lines, in order, within `bytes` (UTF-8, a newline each). When they don't all fit, the last line names how many
+// were left out and where they are, and room for it is kept, so the result never passes `bytes`.
+function withinBytes(lines, bytes, overflow) {
+  const size = (line) => Buffer.byteLength(line) + 1;
+  if (lines.reduce((sum, line) => sum + size(line), 0) <= bytes) return lines;
+  const room = bytes - size(overflow(lines.length));
+  const kept = [];
+  let used = 0;
+  for (const line of lines) {
+    if (used + size(line) > room) break;
+    kept.push(line);
+    used += size(line);
+  }
+  return [...kept, overflow(lines.length - kept.length)];
+}
+
+// The intent an author wrote for the project: its SPEC's frontmatter `intent:` (as the trace reads it), else the first
+// paragraph under an "Intent" heading.
+function readIntent(file) {
+  let text;
+  try { text = fs.readFileSync(file, "utf8").slice(0, 64 * 1024); } catch { return null; }
+  const front = text.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  if (front) {
+    const lines = front[1].split(/\r?\n/);
+    for (const [index, line] of lines.entries()) {
+      const found = line.match(/^intent:\s*(.*)$/);
+      if (!found) continue;
+      let value = found[1].trim();
+      if (/^[|>][+-]?$/.test(value)) {
+        const block = [];
+        for (const later of lines.slice(index + 1)) {
+          if (later && !/^\s/.test(later)) break;
+          block.push(later.trim());
+        }
+        value = block.filter(Boolean).join(" ");
+      } else if (value.length >= 2 && value[0] === value.at(-1) && (value[0] === "'" || value[0] === '"')) {
+        value = value.slice(1, -1);
+      }
+      if (value) return oneLine(value, INTENT_CHARS);
+    }
+  }
+  const section = text.match(/^#{1,6}\s+intent\s*\r?\n+([\s\S]*?)(?:\r?\n\s*\r?\n|\r?\n#|$)/im);
+  return section && section[1].trim() ? oneLine(section[1], INTENT_CHARS) : null;
+}
+
+function readWorkInstall() {
+  const timeout = lookupTimeout(contentReserveMs());
+  if (timeout <= MIN_LOOKUP_MS) return { unknown: "no time left in the refocus budget" };
+  // The seat's launch folder, as the daemon selects this seat's project, rather than wherever a hook happens to run.
+  const cwd = process.env.OPENRIG_SEAT_PROJECT_DIR;
+  const result = spawnSync("rig", ["context", "work-install", "--json", ...(cwd ? ["--cwd", cwd] : [])], {
+    encoding: "utf8", env: childEnv, timeout, maxBuffer: 16 * 1024 * 1024,
+  });
+  if (result.error) return { unknown: `rig context work-install failed: ${oneLine(result.error.message)}` };
+  // A refusal (several projects, an invalid manifest) is still a JSON answer, on a non-zero exit.
+  try {
+    const answer = JSON.parse(result.stdout);
+    if (answer && typeof answer === "object") return { answer };
+  } catch {}
+  return { unknown: `rig context work-install exited ${result.status ?? "without a status"}${result.stderr?.trim() ? `: ${oneLine(result.stderr)}` : " with no JSON answer"}` };
+}
+
+const SELECTED_BY = {
+  explicit: "named explicitly", single: "the only project in the catalog", rig: "this rig's catalog entry",
+  cwd: "the seat's working folder", unclaimed: "the only project no rig claims", workspace: "the uncatalogued workspace",
+};
+
+// Returns { lines } for a selected project, { none } when there is no project, or { lines, unknown } for a gap.
+function renderInstall(lookup) {
+  const harness = runtime() === "codex" ? "codex" : "claude";
+  if (lookup.unknown) return { unknown: true, lines: [`Project install: unknown (${lookup.unknown}). Run \`rig context work-install\` to see it.`] };
+  const answer = lookup.answer;
+  if (answer.error) {
+    const error = answer.error;
+    const commands = Array.isArray(error.commands) ? error.commands.filter((command) => typeof command === "string") : [];
+    if (error.code === "project_required" && commands.length > 0) {
+      return { lines: withinBytes([
+        `Project install: not selected. ${oneLine(error.message).replace(/\.$/, "")}. This summary doesn't choose one; run the one that is yours:`,
+        ...commands.map((command) => `  ${oneLine(command)}`),
+      ], INSTALL_BYTES, (left) => `  … and ${left} more: run \`rig context work-install\` to list them.`) };
+    }
+    return { unknown: true, lines: [`Project install: unavailable (${oneLine(`${error.code}: ${error.message}`)}). Run \`rig context work-install\` to see it.`] };
+  }
+  const position = answer.position;
+  if (!position || typeof position !== "object" || !Array.isArray(answer.pieces)) {
+    return { unknown: true, lines: ["Project install: unknown (rig context work-install gave an answer this hook can't read). Run `rig context work-install` to see it."] };
+  }
+  if (!position.projectId) return { none: `no project is selected (no catalog entry or project.yaml in ${position.workspaceRoot})` };
+  const project = shellWord(position.projectId);
+  const pieces = answer.pieces.filter((piece) => piece && piece.altitude === "project" && typeof piece.address === "string");
+  const intentPiece = pieces[0];
+  const intent = intentPiece?.exists ? readIntent(intentPiece.path) : null;
+  const address = (piece) => piece.address.replace(/^project:/, "");
+  const context = pieces.slice(1);
+  const present = context.filter((piece) => piece.exists).map(address);
+  const absent = context.filter((piece) => !piece.exists).map(address);
+  const worlds = [...(answer.systemWorld?.context ?? []).map((world) => ({ ...world, from: "System World" })),
+    ...(answer.worlds ?? []).map((world) => ({ ...world, from: "project" }))]
+    .filter((world) => world && typeof world.ref === "string");
+  const skills = Array.isArray(answer.skills) ? answer.skills.filter((id) => typeof id === "string") : [];
+  const warnings = Array.isArray(answer.warnings) ? answer.warnings : [];
+  const more = `rig context work-install --project ${project}`;
+  const lines = [
+    `Project install: ${position.projectId} at ${position.projectRoot} (selected by ${SELECTED_BY[position.selectedBy] ?? position.selectedBy}).`,
+    intentPiece
+      ? `  Intent (${address(intentPiece)}): ${intent ?? (intentPiece.exists ? "no readable intent: field or Intent section; read the file" : `absent: ${intentPiece.path}`)}`
+      : "  Intent: not declared.",
+    ...(context.length > 0 ? [`  Context files: ${present.length > 0 ? listed(present, 8, more) : "none present"}${absent.length > 0 ? `; absent: ${listed(absent, 4, more)}` : ""}`] : []),
+    ...(skills.length > 0 ? [`  Project skills: ${listed(skills, 12, more)}`] : []),
+    ...worlds.slice(0, 4).map((world) => {
+      const profile = world.profiles?.[harness];
+      return profile
+        ? `  World ${world.ref} (${world.from}): rig context profile ${shellWord(world.ref)} --situation post-compaction --runtime ${harness} --profile ${shellWord(profile)}`
+        : `  World ${world.ref} (${world.from}): rig context get ${shellWord(world.ref)}`;
+    }),
+    ...(worlds.length > 4 ? [`  ${worlds.length - 4} more worlds: ${more}`] : []),
+    ...(worlds.some((world) => world.profiles?.[harness])
+      ? ["  Add `--rig <rig> --seat <seat>` (from `rig whoami --json`) to a profile command whose atoms need them."] : []),
+    ...warnings.slice(0, 2).map((warning) => `  Warning: ${oneLine(warning, 200)}`),
+    `  The full install, every file's text: ${more} --deliver`,
+  ];
+  return { lines: withinBytes(lines, INSTALL_BYTES, (left) => `  … ${left} more lines: ${more}`) };
+}
+
+// A command is printed whole or not at all: a cut command could still look runnable. An acceptance-gated step's close
+// command carries quoted candidate and evidence values, so it can be long; up to this many bytes (half the workflow
+// part) it is printed exactly, and past it, or across lines, the line says where the whole command is.
+const CLOSE_COMMAND_BYTES = 1_500;
+function closeCommandLine(packet) {
+  const command = String(packet.continuation);
+  if (Buffer.byteLength(command) <= CLOSE_COMMAND_BYTES && !/[\r\n]/.test(command)) return `  Close it with: ${command}`;
+  return `  Close command: too long to show here (${Buffer.byteLength(command)} bytes). \`rig workflow show ${shellWord(packet.instanceId)}\` prints it whole as packet ${packet.packetId}'s action.`;
+}
+
+// Returns { lines } for current packets, { none } when the seat holds none, or { lines, unknown } for a gap.
+function renderWorkflow(whoami) {
+  const gap = (why) => ({ unknown: true, lines: [`Workflow packets: unknown (${why}). Check with \`rig queue whoami --json --workflow-packets\`.`] });
+  if (!whoami) return gap("the daemon was not asked");
+  if (whoami.unknown) return gap(oneLine(whoami.unknown));
+  const answer = whoami.answer?.workflowPackets;
+  if (!answer || typeof answer !== "object" || !Array.isArray(answer.packets)) return gap("the daemon's answer carried no workflow packets; it may predate them");
+  const notes = [
+    ...(Array.isArray(answer.unknowns) ? answer.unknowns.slice(0, 3).map((note) => `  Not placed: ${oneLine(note, 200)}`) : []),
+    ...(answer.rowsTruncated ? ["  This seat has more open rows than the daemon read; a packet may be missing from this list."] : []),
+  ];
+  const packets = answer.packets;
+  if (packets.length === 0) return notes.length > 0 ? { lines: ["Workflow packets: none found.", ...notes] } : { none: true };
+  const describe = (packet) => `${packet.workflow} instance ${packet.instanceId}, packet ${packet.packetId} (${packet.queueState}), step ${packet.stepId ?? "unknown"}${packet.actorRole ? ` (${packet.actorRole})` : ""}`;
+  const guidanceCommand = (packet) => packet.guidance?.expansionCommand || `rig workflow guidance ${packet.instanceId} --packet ${packet.packetId}`;
+  if (packets.length > 1 || answer.omitted > 0) {
+    const total = packets.length + (answer.omitted || 0);
+    const lines = [
+      `Workflow packets: you hold ${total} current packets. This summary doesn't choose between them; decide from current evidence which one you are on:`,
+      ...packets.flatMap((packet) => [
+        `- ${describe(packet)}${packet.objective ? `. Objective: ${oneLine(packet.objective, 200)}` : ""}`,
+        `  Guidance: ${guidanceCommand(packet)}`,
+      ]),
+      ...(answer.omitted > 0 ? [`- ${answer.omitted} more: rig queue whoami --json --workflow-packets`] : []),
+      ...notes,
+    ];
+    return { lines: withinBytes(lines, WORKFLOW_BYTES, (left) => `  … ${left} more lines: rig queue whoami --json --workflow-packets`) };
+  }
+  const packet = packets[0];
+  const guidance = packet.guidance ?? {};
+  const head = [
+    `Workflow packet: ${describe(packet)}.`,
+    `  Objective: ${packet.objective ? oneLine(packet.objective, INTENT_CHARS) : "not authored for this step"}`,
+    ...(packet.continuation ? [closeCommandLine(packet)] : []),
+  ];
+  const body = guidance.state === "unavailable"
+    ? [`  Guidance: unavailable (${oneLine(guidance.reason, 200)}). Retry: ${guidanceCommand(packet)}`]
+    : guidance.state === "unselected" || !Array.isArray(guidance.lines)
+      ? [`  Guidance: no SDLC guidance is selected for this workflow (${guidanceCommand(packet)}).`]
+      : [`  Guidance (${guidanceCommand(packet)}):`, ...guidance.lines.map((line) => `  ${line}`)];
+  const lines = [...head, ...body, ...notes];
+  return { lines: withinBytes(lines, WORKFLOW_BYTES, (left) =>
+    `  [Guidance cut here: ${left} more lines, which can hold caveats and edges. Read them all before acting: ${guidanceCommand(packet)}]`) };
+}
+
+function renderWorkContext(whoami) {
+  // Without a trace lookup (an explicit work node and only the work tree), ask the daemon here, inside the same budget.
+  if (!whoami) whoami = readQueueWhoami(lookupTimeout(contentReserveMs()));
+  const install = renderInstall(readWorkInstall());
+  const workflow = renderWorkflow(whoami);
+  // A seat with no project and no workflow packet gets one plain line.
+  if (install.none && workflow.none) {
+    return [`POST-COMPACTION CONTEXT: ${install.none}, and this seat holds no current workflow packet; \`rig context work-install\` lists the System World to re-enter.`];
+  }
+  return [
+    "POST-COMPACTION CONTEXT: your selected project's install and your current workflow work, read just now. Use them to name your goal and next step; expand with the commands given.",
+    ...(install.none ? [`Project install: ${install.none}.`] : install.lines),
+    ...(workflow.none ? ["Workflow packets: you hold no current workflow packet."] : workflow.lines),
+    "If a project, world, profile or packet is missing or ambiguous, say which and carry on with unaffected work; don't guess one.",
+  ];
+}
+// --- end post-compaction work context ---
 
 // --- seat project boundary: keep this block identical in every script that has it ---
 // A Claude started from inside a seat (its shell, its Bash tool) inherits the seat's environment, so it loads this plugin
@@ -335,6 +620,8 @@ function runsForThisSeatsProject(env = process.env) {
   try { input = JSON.parse((await readStdin()) || "{}") || {}; } catch {}
   const event = input.hook_event_name || "UserPromptSubmit";
   const harness = runtime();
+  const prepareForOmp = harness === "omp" && event === "UserPromptSubmit" && input.omp_prepare === true;
+  const acceptForOmp = harness === "omp" && event === "OmpRefocusAccepted";
 
   // The acknowledgement is never an actionable restore turn. The managed
   // marker below also holds earlier/later peer messages, not just this prompt.
@@ -359,12 +646,10 @@ function runsForThisSeatsProject(env = process.env) {
   const seat = process.env.OPENRIG_SESSION_NAME || "unknown-seat";
   const home = process.env.OPENRIG_HOME || path.join(process.env.HOME || "/tmp", ".openrig");
   const transcriptPath = input.transcript_path || input.transcriptPath || "";
-  let size = 0;
-  try { size = fs.statSync(transcriptPath).size; } catch {}
 
   const stateDir = path.join(home, "refocus");
 
-  // OPR.0.5.6.25 — state keys to the OCCUPANT, not the seat. A seat-keyed file made
+  // State keys to the OCCUPANT, not the seat. A seat-keyed file made
   // a fresh occupant inherit its predecessor's lastBytes (permanently zero growth on
   // exactly the seats that swap) and its pending delivery. Identity derives from the
   // hook family's own fields; the guarded expression never evaluates basename on an
@@ -420,91 +705,170 @@ function runsForThisSeatsProject(env = process.env) {
   } catch {}
 
   const stateFile = path.join(stateDir, `${seatKey}__${keyFor(identity)}.json`);
-  let state = null;
-  try { state = JSON.parse(fs.readFileSync(stateFile, "utf8")) || null; } catch {}
-  const persist = () => {
-    try {
-      fs.mkdirSync(stateDir, { recursive: true });
-      fs.writeFileSync(stateFile, JSON.stringify(state));
-    } catch {}
-  };
-
-  if (state === null) {
-    // First observation for this occupant: the baseline is its OWN current size —
-    // growth accumulates from here; nothing is inherited. A zero-size read means
-    // the transcript is absent/unreadable, which is instrument absence, not a
-    // baseline: record zero only when that is what was genuinely measured.
-    state = { lastBytes: size, baselineAt: new Date().toISOString() };
-    persist();
-  } else if (size > 0 && size < Number(state.lastBytes || 0)) {
-    // Shrink invalidates growth-based due state, not an exact PostCompact event
-    // awaiting its actionable restore turn.
-    if (state.pendingOn !== "PostCompact") {
-      delete state.pendingOn;
-      delete state.pendingAt;
-      delete state.pendingFailure;
-    }
-    state.lastReset = { at: new Date().toISOString(), fromBytes: Number(state.lastBytes || 0), toBytes: size };
-    state.lastBytes = size;
-    persist();
-    process.stderr.write(`refocus: transcript shrank for ${seat} — baseline reset; PostCompact pending retained if present\n`);
-  }
-
-  const lastBytes = Number(state.lastBytes || 0);
-  const grown = size > lastBytes ? size - lastBytes : 0;
+  // Only the two state transitions need exclusive access. Trace rendering and
+  // stdout run outside the guard so an arriving PostCompact can record its work.
+  const start = openRefocusState(stateFile);
+  const promptId = firstString(input.prompt_id);
   const onDemand = enabled(process.env.OPENRIG_REFOCUS_NOW, false);
-  const thresholdDue = harness === "claude" && grown >= threshold();
-  const due = onDemand
-    || event === "PostCompact"
-    || Boolean(state.pendingOn)
-    || thresholdDue;
-  if (!due) process.exit(0);
-
-  if (event !== "UserPromptSubmit") {
-    if (event === "PostCompact" && harness === "claude") {
-      // PreCompact records whether THIS compact was initiated by the enforcer.
-      // A manual /compact overwrites the marker with false; other occupants
-      // cannot hold this session. Read the early sentinel first if it survives.
-      state.managedRestorePending = false;
-      for (const suffix of [".expected.json", ".json"]) {
-        try {
-          const marker = JSON.parse(fs.readFileSync(path.join(home, "compaction", "restore-pending", seatKey + suffix), "utf8"));
-          if (marker.sessionName !== seat || (marker.sessionId ? marker.sessionId !== identity : !transcriptPath || marker.transcriptPath !== transcriptPath)) continue;
-          state.managedRestorePending = marker.managedRefocusPending === true;
-          break;
-        } catch {}
-      }
-      if (state.managedRestorePending) state.managedRestorePendingAt = new Date().toISOString();
-      else delete state.managedRestorePendingAt;
+  let state, size = 0, grown, claimed;
+  const claim = { id: crypto.randomUUID(), pid: process.pid, at: Date.now(), promptId };
+  try {
+    state = start.read();
+    if (acceptForOmp && !state) return;
+    try { size = fs.statSync(transcriptPath).size; } catch {}
+    if (state === null) {
+      // First observation for this occupant: the baseline is its OWN current size —
+      // growth accumulates from here; nothing is inherited. A zero-size read means
+      // the transcript is absent/unreadable, which is instrument absence, not a
+      // baseline: record zero only when that is what was genuinely measured.
+      state = { lastBytes: size, baselineAt: new Date().toISOString() };
+      if (start.exclusive) start.write(state);
+    } else if (size > 0 && size < Number(state.lastBytes || 0)) {
+      // Shrink invalidates growth-based due state. An exact compaction or native /refocus still needs delivery.
+      const explicitOmpRequest = harness === "omp" && state.pendingOn === "UserPromptSubmit";
+      if (state.pendingOn !== "PostCompact" && !explicitOmpRequest) clearPending(state);
+      state.lastReset = { at: new Date().toISOString(), fromBytes: Number(state.lastBytes || 0), toBytes: size };
+      state.lastBytes = size;
+      if (start.exclusive) start.write(state);
+      process.stderr.write(`refocus: transcript shrank for ${seat} — baseline reset; PostCompact pending retained if present\n`);
     }
-    // A new compaction is a fresh obligation, not a retry of the refocus before it.
-    if (event === "PostCompact") delete state.pendingFailure;
-    if (event === "PostCompact" || !state.pendingOn) state.pendingOn = event;
+
+    // An event that could not take the guard records its pending work separately.
+    // The delivery callback never writes these slots.
+    for (const kind of ["other", "compact"]) {
+      const deferred = start.readDeferred(kind);
+      if (!deferred?.pendingRevision || state.seenDeferred?.[kind] === deferred.pendingRevision) continue;
+      state.pendingRevision = deferred.pendingRevision;
+      if (kind === "compact" || !state.pendingOn) {
+        state.pendingOn = deferred.pendingOn;
+        state.pendingAt = deferred.pendingAt;
+      }
+      if (kind === "compact") {
+        delete state.pendingFailure;
+        state.managedRestorePending = deferred.managedRestorePending;
+        state.managedRestorePendingAt = deferred.managedRestorePendingAt;
+      }
+      state.seenDeferred = { ...state.seenDeferred, [kind]: deferred.pendingRevision };
+      if (start.exclusive) start.write(state);
+    }
+
+    if (acceptForOmp) {
+      // A late message from an older preparation cannot discharge a newer compaction.
+      const deliveryId = firstString(input.omp_delivery_id);
+      if (start.exclusive && deliveryId && state.pendingOn && deliveryId === state.pendingRevision) {
+        clearPending(state);
+        if (size > 0) state.lastBytes = size;
+        state.firedAt = new Date().toISOString();
+        state.firedOn = "UserPromptSubmit";
+        start.write(state);
+      }
+      return;
+    }
+
+    const lastBytes = Number(state.lastBytes || 0);
+    grown = size > lastBytes ? size - lastBytes : 0;
+    const growthThreshold = threshold();
+    const thresholdDue = harness === "claude" && grown >= growthThreshold;
+    const due = onDemand
+      || event === "PostCompact"
+      || Boolean(state.pendingOn)
+      || thresholdDue;
+    if (start.exclusive && event === "UserPromptSubmit" && promptId && state.lastPromptId === promptId) {
+      process.stderr.write("refocus: another handler already wrote refocus output for this prompt\n");
+      return;
+    }
+    if (!due) return;
+
+    if (event !== "UserPromptSubmit") {
+      if (event === "PostCompact" && harness === "claude") {
+        // PreCompact records whether THIS compact was initiated by the enforcer.
+        // A manual /compact overwrites the marker with false; other occupants
+        // cannot hold this session. Read the early sentinel first if it survives.
+        state.managedRestorePending = false;
+        for (const suffix of [".expected.json", ".json"]) {
+          try {
+            const marker = JSON.parse(fs.readFileSync(path.join(home, "compaction", "restore-pending", seatKey + suffix), "utf8"));
+            if (marker.sessionName !== seat || (marker.sessionId ? marker.sessionId !== identity : !transcriptPath || marker.transcriptPath !== transcriptPath)) continue;
+            state.managedRestorePending = marker.managedRefocusPending === true;
+            break;
+          } catch {}
+        }
+        if (state.managedRestorePending) state.managedRestorePendingAt = new Date().toISOString();
+        else delete state.managedRestorePendingAt;
+      }
+      // A new compaction is a fresh obligation, not a retry of the refocus before it.
+      const compact = event === "PostCompact";
+      if (compact) delete state.pendingFailure;
+      const newWork = compact || !state.pendingOn || onDemand
+        || (thresholdDue && size - (state.deliveryClaim?.bytes ?? lastBytes) >= growthThreshold);
+      if (newWork) state.pendingRevision = crypto.randomUUID();
+      if (compact || !state.pendingOn) state.pendingOn = event;
+      state.pendingAt ||= new Date().toISOString();
+      if ((!start.exclusive || !start.write(state)) && newWork) {
+        start.writeDeferred(compact ? "compact" : "other", {
+          pendingOn: event,
+          pendingRevision: state.pendingRevision,
+          pendingAt: state.pendingAt,
+          ...(compact ? {
+            managedRestorePending: state.managedRestorePending,
+            managedRestorePendingAt: state.managedRestorePendingAt,
+          } : {}),
+        });
+      }
+      return;
+    }
+
+    if (liveDelivery(state.deliveryClaim)) {
+      if (onDemand && promptId && state.deliveryClaim.promptId && promptId !== state.deliveryClaim.promptId) {
+        const pending = {
+          pendingOn: state.pendingOn || event,
+          pendingAt: state.pendingAt || new Date().toISOString(),
+          pendingRevision: crypto.randomUUID(),
+        };
+        Object.assign(state, pending);
+        if (!start.exclusive || !start.write(state)) start.writeDeferred("other", pending);
+      }
+      process.stderr.write("refocus: another hook is delivering. Any later pending work stays queued\n");
+      return;
+    }
+    if (harness === "claude" && state.managedRestorePending) {
+      const heldFor = Date.now() - Date.parse(state.managedRestorePendingAt);
+      // Missing/invalid timestamps from older state, or a clock moving backwards,
+      // cannot establish a live hold. No timer or extra turn is created here.
+      if (heldFor >= 0 && heldFor < MANAGED_RESTORE_HOLD_MS
+        && !prompt.startsWith("Please respond to this normal user message now by restoring this Claude session after compaction.")) return;
+      delete state.managedRestorePending;
+      delete state.managedRestorePendingAt;
+    }
+
+    state.pendingOn ||= event;
     state.pendingAt ||= new Date().toISOString();
-    persist();
-    process.exit(0);
+    if (prepareForOmp && (onDemand || !state.pendingRevision)) state.pendingRevision = crypto.randomUUID();
+    state.deliveryClaim = { ...claim, bytes: size };
+    claimed = start.exclusive && start.write(state);
+    if (prepareForOmp && !claimed) {
+      if (onDemand) start.writeDeferred("other", {
+        pendingOn: event, pendingAt: state.pendingAt, pendingRevision: state.pendingRevision,
+      });
+      return;
+    }
+  } finally {
+    start.close();
   }
 
-  if (harness === "claude" && state.managedRestorePending) {
-    const heldFor = Date.now() - Date.parse(state.managedRestorePendingAt);
-    // Missing/invalid timestamps from older state, or a clock moving backwards,
-    // cannot establish a live hold. No timer or extra turn is created here.
-    if (heldFor >= 0 && heldFor < MANAGED_RESTORE_HOLD_MS
-      && !prompt.startsWith("Please respond to this normal user message now by restoring this Claude session after compaction.")) process.exit(0);
-    delete state.managedRestorePending;
-    delete state.managedRestorePendingAt;
-    persist();
-  }
-
+  // After a compaction (not an on-demand refocus), the refocus also carries the seat's work context, on every runtime.
+  const postCompaction = !onDemand && state.pendingOn === "PostCompact";
+  workflowPacketsWanted = postCompaction;
   // Run the public trace before resolving a context ref. Besides keeping the
   // content ladder untouched, this makes `rig context get` the last resolver
   // call and preserves the existing observable ref contract.
   const rendered = renderTrace();
   const trace = rendered.text;
+  const workContext = postCompaction ? [...renderWorkContext(rendered.whoami), ""] : [];
   const configured = readConfiguredContent(home);
   const failed = rendered.failed || Boolean(configured.failure);
   // A post-compaction refocus still pending after a failed attempt is a retry of it, not a second compaction.
-  const why = onDemand
+  const why = onDemand || (prepareForOmp && state.pendingOn === "UserPromptSubmit")
     ? "on demand"
     : state.pendingOn === "PostCompact"
       ? state.pendingFailure
@@ -537,42 +901,88 @@ function runsForThisSeatsProject(env = process.env) {
     }
   }
 
+  // After a compaction, the work context goes at the front, so a ref failure or a shortened output keeps it.
   const payload = (configured.failure
-    ? [...body, "", trace]
+    ? [...workContext, ...body, "", trace]
     : [
-        `REFOCUS (${why}). Answer briefly, out loud, before your next move:`,
+        `REFOCUS (${why}). Use these checks to guide your next action without reciting the checklist. Report relevant findings, progress or blockers as usual.`,
         "",
+        ...workContext,
         trace,
         "",
         ...body,
       ]).join("\n");
+  let additionalContext = payload;
+  let contextOutput;
+  if (runtime() === "codex") {
+    // Keep the handler declaration unchanged; Codex's default is 2,500 tokens, ceil(UTF-8 bytes / 4).
+    const limitTokens = 2_500;
+    const bytes = Buffer.from(payload);
+    contextOutput = { status: "full", limitTokens, originalBytes: bytes.length, outputBytes: bytes.length, omittedBytes: 0 };
+    if (bytes.length > limitTokens * 4) {
+      const { fullPath } = saveFullText(stateFile, payload);
+      const location = fullPath ? `Full text saved to: ${fullPath}` : "Full text could not be saved.";
+      // Reserve the notice before taking the prefix; streaming decode drops an incomplete final UTF-8 character.
+      const prefix = new TextDecoder().decode(bytes.subarray(0, Math.max(0, limitTokens * 4 - Buffer.byteLength(location) - 256)), { stream: true });
+      const prefixBytes = Buffer.byteLength(prefix);
+      const omittedBytes = bytes.length - prefixBytes;
+      additionalContext = `${prefix}\n\n[REFOCUS SHORTENED: omitted ${omittedBytes} trailing UTF-8 bytes from the assembled trace, role and standing instructions. ${location}]`;
+      contextOutput = { status: "shortened", limitTokens, originalBytes: bytes.length, outputBytes: Buffer.byteLength(additionalContext), prefixBytes, omittedBytes, fullPath };
+    }
+  } else if (harness === "claude") {
+    // Claude Code swaps a longer field for a file path and a short preview it doesn't ask Claude to read. Keep the
+    // whole field within its cap: the notice and the saved file's path first, then as much of the refocus as fits.
+    const bounded = boundForClaude(payload, {
+      base: stateFile,
+      notice: ({ originalChars, location, saved }) => `[REFOCUS SHORTENED: this refocus (${originalChars} characters) is too long to pass to Claude whole through a hook, so only its beginning follows. ${location}${saved ? " Read that file before your next action: it holds the complete trace, role and standing instructions." : ""}]`,
+    });
+    additionalContext = bounded.text;
+    contextOutput = bounded.output;
+  }
   const output = JSON.stringify({
+    ...(prepareForOmp ? { ompRevision: state.pendingRevision, ompComplete: !failed } : {}),
     hookSpecificOutput: {
       hookEventName: "UserPromptSubmit",
-      additionalContext: payload,
+      additionalContext,
     },
   });
+  // Reserve the existing completion guard before emitting. Acquiring it only in
+  // the stdout callback can leave a delivered revision pending when it is busy.
+  const finish = claimed ? openRefocusState(stateFile) : null;
+  if (finish && !finish.exclusive) {
+    process.stderr.write("refocus: completion state is busy; the refocus remains pending\n");
+    return;
+  }
   process.stdout.write(output, (error) => {
-    // The report gets its own window after the attempt's lookups, however long they actually took (default lookups keep
-    // their fixed caps, so a default attempt can run past its 4.5 s budget).
-    recordRefocusResult({ home, seat, identity, failed: failed || Boolean(error), env: childEnv,
-      deadlineMs: Math.max(BUDGET_MS, Math.floor(process.uptime() * 1_000)) + REPORT_MS });
-    if (failed || error) {
-      state.pendingOn ||= event;
-      state.pendingAt ||= new Date().toISOString();
-      const failure = rendered.failure
-        || (configured.failure ? `content ref ${configured.contentRef}: ${configured.failure}` : null)
-        || `the refocus could not be written: ${String(error?.message ?? error).replace(/\s+/g, " ").trim()}`;
-      state.pendingFailure = failure.length > PENDING_FAILURE_MAX ? `${failure.slice(0, PENDING_FAILURE_MAX - 1)}…` : failure;
-      persist();
-      return;
+    try {
+      if (!finish) return;
+      const latest = finish.read();
+      if (latest?.deliveryClaim?.id !== claim.id) return;
+      delete latest.deliveryClaim;
+      if (!error && promptId && !prepareForOmp) latest.lastPromptId = promptId;
+      const samePending = latest.pendingRevision === state.pendingRevision;
+      if (failed || error) {
+        if (samePending) {
+          const failure = rendered.failure
+            || (configured.failure ? `content ref ${configured.contentRef}: ${configured.failure}` : null)
+            || `the refocus could not be written: ${String(error?.message ?? error).replace(/\s+/g, " ").trim()}`;
+          latest.pendingFailure = failure.length > PENDING_FAILURE_MAX ? `${failure.slice(0, PENDING_FAILURE_MAX - 1)}…` : failure;
+        }
+      } else if (!prepareForOmp) {
+        if (size > 0 && latest.lastReset?.at === state.lastReset?.at) latest.lastBytes = size;
+        latest.firedAt = new Date().toISOString();
+        latest.firedOn = event;
+        // Writer completion, not a model-context receipt. A shortened output names its omitted tail and full-text file.
+        if (contextOutput) latest.contextOutput = contextOutput;
+        else delete latest.contextOutput;
+        if (samePending) clearPending(latest);
+      }
+      finish.write(latest);
+    } finally {
+      finish?.close();
+      // Report after releasing the completion guard; the daemon lookup must not hold it.
+      recordRefocusResult({ home, seat, identity, failed: failed || Boolean(error), env: childEnv,
+        deadlineMs: Math.max(BUDGET_MS, Math.floor(process.uptime() * 1_000)) + REPORT_MS });
     }
-    if (size > 0) state.lastBytes = size;
-    state.firedAt = new Date().toISOString();
-    state.firedOn = event;
-    delete state.pendingOn;
-    delete state.pendingAt;
-    delete state.pendingFailure;
-    persist();
   });
 })();

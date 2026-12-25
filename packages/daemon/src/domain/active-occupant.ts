@@ -7,7 +7,7 @@
 // R2's HOLD was exactly the drift this module removes: reporting surfaces
 // selecting historical rows the execution path would never resume.
 //
-// FOUR-WAY OCCUPANT TRUTH (repair ruling qitem-20260829080039-c47a571e):
+// FOUR-WAY OCCUPANT TRUTH (repair ruling):
 // the ONLY case where legacy inference may run is the WHOLE relation map
 // being absent (a pre-convention snapshot). A PRESENT map is the authority —
 // a null value, a missing node key, or a dangling id each fails LOUDLY; the
@@ -98,22 +98,33 @@ export function resolveActiveSnapshotSession<T extends OccupantCandidateRow>(
 /** A seat with no occupant (none) whose history still carries a resume token. Execution and the
  *  plan preview both stop such a seat for a decision rather than fresh-priming it: it HAD a session,
  *  and which earlier conversation to resume is not theirs to guess. Shared so the two cannot drift.
- *  The seat's newest row (ids are ULIDs) carries its current restore policy: under anything but
+ *  The declaration, else the seat's newest row (ids are ULIDs), supplies the restore policy: under anything but
  *  resume_if_possible it starts fresh as before. Otherwise returns a row with a recorded token, or null. */
 export function absentSeatResumeHistory<T extends { id: string; nodeId: string; resumeType: string | null; resumeToken: string | null; restorePolicy?: string | null }>(
   sessions: T[],
   nodeId: string,
+  declaredRestorePolicy?: string | null,
 ): T | null {
   const rows = sessions.filter((session) => session.nodeId === nodeId);
   const newest = rows.reduce<T | null>((latest, row) => (!latest || row.id > latest.id ? row : latest), null);
-  if (!newest || (newest.restorePolicy ?? "resume_if_possible") !== "resume_if_possible") return null;
+  if (!newest || (declaredRestorePolicy ?? newest.restorePolicy ?? "resume_if_possible") !== "resume_if_possible") return null;
   return rows.find((session) => !!session.resumeToken?.trim() && !!session.resumeType && session.resumeType !== "none") ?? null;
+}
+
+/** The seat argument of the one-seat commands below, quoted for a shell. */
+function seatArgument(logicalId: string, rigName: string): string {
+  return `'${`${logicalId}@${rigName}`.replace(/'/g, `'"'"'`)}'`;
 }
 
 /** The one-seat command that starts a seat fresh, quoted for a shell. Restore reasons name it rather than a whole-rig
  *  `rig up --existing --fresh`, which is refused while sibling seats run, the state a partial restore leaves. */
 export function freshSeatLaunchCommand(logicalId: string, rigName: string): string {
-  return `rig seat launch '${`${logicalId}@${rigName}`.replace(/'/g, `'"'"'`)}' --fresh --reason "<why>"`;
+  return `rig seat launch ${seatArgument(logicalId, rigName)} --fresh --reason "<why>"`;
+}
+
+/** The one-seat stop a restore reason names before that fresh launch, when the seat's own tmux session is still there. */
+export function seatStopCommand(logicalId: string, rigName: string): string {
+  return `rig seat stop ${seatArgument(logicalId, rigName)} --reason "<why>"`;
 }
 
 /** The stop-for-decision explanation for such a seat, worded once for apply and preview. */

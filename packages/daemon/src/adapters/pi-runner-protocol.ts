@@ -18,6 +18,14 @@
 
 import nodePath from "node:path";
 import { shellQuote } from "./shell-quote.js";
+import { renderWindowsLaunchArgv } from "./windows-launch.js";
+import { SEAT_ENV_KEYS_VAR, SEAT_PROXY_CA_ENV_VARS, parseSeatEnvKeys } from "../domain/seat-env.js";
+/** Run-local managed channel input, shared wire only; native execution remains in each runner. */
+export interface PiManagedRequest {
+  version: 1; runId: string; requestId: string; sequence: number; kind: "input" | "wake" | "cancel";
+  payload: { text?: string; question?: string; target?: { runId: string; nativeTurnId: string } };
+}
+
 export type RunnerRuntime = "pi" | "omp";
 
 // ── Seat state layout ────────────────────────────────────────────────────────
@@ -50,9 +58,35 @@ export const PI_RUNNER_ERROR_MARKER = "[pi-runner] ERROR";
 
 // ── Runner-state sidecar ─────────────────────────────────────────────────────
 
+export interface PiCompactionRecord {
+  /** The OpenRig manual-compaction attempt this run answers. Present only for a
+   *  requested run: the runner stamps the id carried by `/openrig-compact <id>`.
+   *  Automatic runs carry none, so an earlier result never answers a new request. */
+  readonly attemptId?: string;
+  readonly requestId?: string;
+  readonly reason?: string;
+  readonly startedAt?: string;
+  readonly endedAt?: string;
+  readonly result?: { readonly summary?: string; readonly firstKeptEntryId?: string; readonly tokensBefore?: number; readonly estimatedTokensAfter?: number } | null;
+  readonly aborted?: boolean;
+  readonly willRetry?: boolean;
+  readonly errorMessage?: string;
+}
+
 export interface PiRunnerState {
+  /** The latest run, automatic (threshold/overflow) or requested. */
+  compaction?: PiCompactionRecord;
+  /** The last attempt-stamped record, kept BESIDE `compaction`: a later
+   *  automatic run replaces `compaction` without erasing a completed request. */
+  requestedCompaction?: PiCompactionRecord;
+  /** The attempt the newest `/openrig-compact <id>` input named, written before
+   *  the native compact RPC is sent. It survives a daemon restart, so the newest
+   *  request reads uncertain instead of falling back to an older completion. */
+  pendingCompaction?: { readonly attemptId: string; readonly requestedAt: string };
   ready: boolean;
-  /** Launch-attempt scope (guard fold, code-review qitem-20260707011908):
+  /** This live runner's read-only recovery endpoint; absent on older runners. */
+  recovery?: { port: number; pid: number; childPid: number };
+  /** Launch-attempt scope (guard fold, code-review):
    *  the adapter mints a launchId per attempt, pre-writes a pending sidecar
    *  carrying it, and passes --launch-id to the runner; the runner stamps it
    *  into every sidecar write. Readiness/resume polls IGNORE any state whose
@@ -74,8 +108,8 @@ export interface PiRunnerState {
 /** The launch-scoped pending record every writer uses when resetting the
  *  sidecar for a new attempt. It deliberately CARRIES the prior lastEntryId:
  *  the durable catch-up cursor (FR-5) must survive the stale-artifact reset —
- *  erasing it broke get_entries-since on resume (guard re-verdict,
- *  qitem-20260707013815). Everything else from the prior record is exactly
+ *  erasing it broke get_entries-since on resume (guard re-verdict).
+ *  Everything else from the prior record is exactly
  *  the stale state the reset exists to scope away. */
 export function buildPendingRunnerState(
   launchId: string,
@@ -174,7 +208,19 @@ export const OMP_PROVIDER_EXTRA_ENV_VARS: Record<string, readonly string[]> = {
 };
 
 // Baseline process needs. No host credential families or shell customization.
-export const PI_ENV_BASELINE_VARS = ["PATH", "HOME", "USER", "LOGNAME", "TERM", "LANG", "LC_ALL", "SHELL", "TMPDIR"] as const;
+// SSH_AUTH_SOCK lets Pi's shell tools run git over SSH (#1159): the path isn't key material, but the socket lets the
+// agent use the keys loaded in ssh-agent. Proxy and CA variables let agents behind private CAs or proxies reach their
+// providers and tools.
+export const PI_ENV_BASELINE_VARS = [
+  "PATH", "HOME", "USER", "LOGNAME", "SSH_AUTH_SOCK", "TERM", "LANG", "LC_ALL", "SHELL", "TMPDIR",
+  ...SEAT_PROXY_CA_ENV_VARS,
+] as const;
+
+export const WINDOWS_PROCESS_ENV_VARS = ["SystemRoot", "WINDIR", "ComSpec", "PATHEXT", "TEMP", "TMP"] as const;
+
+const PI_FIXED_ENV_KEYS: ReadonlySet<string> = new Set([
+  "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR",
+]);
 
 // NodeLauncher supplies identity and instance routing on both fresh and resumed
 // seats. Pi's shell tools inherit this child env: dropping these values makes
@@ -196,13 +242,24 @@ export function providerFromModel(model: string | undefined): string | null {
 }
 
 /** Build the deny-by-default env for the pi child process (BR-3). `source` is
- *  the runner's own env; only allowlisted names cross the boundary. */
+ *  the runner's own env; only allowlisted names and seat-declared `env:` names
+ *  listed in OPENRIG_SEAT_ENV_KEYS cross the boundary. */
 export function buildPiChildEnv(
   source: Record<string, string | undefined>,
-  opts: { agentDir: string; sessionsDir: string; model?: string; runtime?: RunnerRuntime; sessionName?: string; nodeId?: string; openrigHome?: string; openrigUrl?: string },
+  opts: { agentDir: string; sessionsDir: string; model?: string; runtime?: RunnerRuntime | string; sessionName?: string; nodeId?: string; openrigHome?: string; openrigUrl?: string; platform?: NodeJS.Platform },
 ): Record<string, string> {
   const env: Record<string, string> = {};
-  for (const name of [...PI_ENV_BASELINE_VARS, ...PI_ENV_OPENRIG_VARS]) {
+  const windows = (opts.platform ?? process.platform) === "win32";
+  const windowsOmp = windows && opts.runtime === "omp";
+  // A native Windows child needs the system's process locations (not credentials) to start and reach the network.
+  // Pi keeps the operator's home, as HOME gives it on POSIX; Windows programs read it from USERPROFILE.
+  for (const name of [...PI_ENV_BASELINE_VARS, ...PI_ENV_OPENRIG_VARS, ...(windows ? WINDOWS_PROCESS_ENV_VARS : []),
+    ...(windows && !windowsOmp ? ["USERPROFILE"] : [])]) {
+    const value = source[name];
+    if (value !== undefined) env[name] = value;
+  }
+  for (const name of parseSeatEnvKeys(source[SEAT_ENV_KEYS_VAR])) {
+    if (PI_FIXED_ENV_KEYS.has(name) || (opts.runtime === "omp" && name === "HOME")) continue;
     const value = source[name];
     if (value !== undefined) env[name] = value;
   }
@@ -225,6 +282,8 @@ export function buildPiChildEnv(
     // and ~/.env. Project cwd/.env remains an OMP discovery surface. The
     // runner resolves the OMP binary before this HOME applies.
     env.HOME = nodePath.dirname(opts.agentDir);
+    // Windows programs find the home folder through USERPROFILE, not HOME.
+    if (windowsOmp) env.USERPROFILE = env.HOME;
     // OMP seats also pin their managed identity and daemon locator from the
     // runner's own arguments (never the hook token, which belongs to the
     // runner's POST client).
@@ -239,9 +298,18 @@ export function buildPiChildEnv(
 
 // ── Command construction ─────────────────────────────────────────────────────
 
+/** Carries the daemon's PATH to the runner. A pane's login shell can reorder PATH (macOS path_helper puts
+ *  /etc/paths.d first), so without it the runner could start a different binary from the one the daemon checked.
+ *  Not in the child allowlist: the runtime's own tools keep the pane's PATH. */
+export const PI_RUNNER_LAUNCH_PATH_ENV = "OPENRIG_LAUNCH_PATH";
+
 export interface PiRunnerLaunchOpts {
+  /** Explicit prepared account, never inferred from the shell environment. */
+  accountHome?: string;
   /** Explicit runtime; omitted keeps the original Pi command byte-for-byte. */
-  runtime?: RunnerRuntime;
+  runtime?: RunnerRuntime | string;
+  /** Custom executable to spawn inside the runner (e.g. for Pi-fork community harnesses). */
+  command?: string;
   /** Absolute path to the compiled runner entry (daemon dist). */
   runnerEntryPath: string;
   /** The seat's canonical session name (identity + sidecar key). */
@@ -254,7 +322,7 @@ export interface PiRunnerLaunchOpts {
   model?: string;
   /** Explicit posture; OMP maps it to --approval-mode, Pi to resource trust. */
   trust: "approve" | "no-approve";
-  /** Pi only: the seat's resolved effort, sent as Pi's own `--thinking <level>` (wins over a model `:level` suffix). */
+  /** The seat's resolved effort, sent as `--thinking <level>` (wins over a model `:level` suffix). */
   thinking?: string;
   /** Exact session file to resume (FR-6). Mutually exclusive with forkRef. */
   sessionFile?: string;
@@ -266,6 +334,10 @@ export interface PiRunnerLaunchOpts {
   forkRef?: string;
   /** Launch-attempt scope stamped into every runner sidecar write. */
   launchId: string;
+  /** Pi only: resolved launch_wrapper argv (wrapper[0] resolved to an absolute path by the daemon). */
+  launchWrapper?: readonly string[];
+  /** The daemon's PATH, which its `<runtime> --version` probe used. The runner looks the runtime up there first. */
+  launchPath?: string;
 }
 
 /** The shape `rig seat set-effort` accepts for an effort level. */
@@ -281,35 +353,73 @@ export function piThinkingValue(thinking: string | null | undefined): string | u
 /** The command typed into the seat's tmux pane. The runner owns everything
  *  past this boundary (pi spawn, env allowlist, RPC, mirror, sidecar). */
 export function buildPiRunnerCommand(opts: PiRunnerLaunchOpts): string {
-  const parts = [
+  return [
+    // env execs node, so the runner's process line still starts with "node <entry>" (the identity checks read it).
+    ...(opts.launchPath ? ["env", shellQuote(`${PI_RUNNER_LAUNCH_PATH_ENV}=${opts.launchPath}`)] : []),
     "node",
-    shellQuote(opts.runnerEntryPath),
-    "--session-name", shellQuote(opts.sessionName),
-    "--state-root", shellQuote(opts.stateRoot),
-    "--cwd", shellQuote(opts.cwd),
-    "--launch-id", shellQuote(opts.launchId),
+    ...piRunnerWords(opts, shellQuote),
+  ].join(" ");
+}
+
+/** The same runner invocation as argv, for a native Windows launch that starts `nodeExecutable` directly
+ *  (windows-launch.ts). The launch PATH is a child environment assignment, as `env` gives it on POSIX. */
+export function buildWindowsPiRunnerLaunch(opts: PiRunnerLaunchOpts, nodeExecutable: string): string {
+  return renderWindowsLaunchArgv([nodeExecutable, ...piRunnerWords(opts, (word) => word)],
+    opts.launchPath ? { [PI_RUNNER_LAUNCH_PATH_ENV]: opts.launchPath } : {});
+}
+
+/** The same runner invocation in the literal word form the Windows seat launch environment decodes
+ *  (seat-launch-environment.ts): a leading launch PATH assignment, then `nodeExecutable` and its arguments.
+ *  It is never typed into a pane; the environment renders it as a structured native launch. */
+export function buildWindowsPiRunnerCommand(opts: PiRunnerLaunchOpts, nodeExecutable: string): string {
+  return [
+    ...(opts.launchPath ? [shellQuote(`${PI_RUNNER_LAUNCH_PATH_ENV}=${opts.launchPath}`)] : []),
+    shellQuote(nodeExecutable),
+    ...piRunnerWords(opts, shellQuote),
+  ].join(" ");
+}
+
+/** The runner entry and its arguments. `quote` applies to values; flags are literal words. */
+function piRunnerWords(opts: PiRunnerLaunchOpts, quote: (value: string) => string): string[] {
+  const parts = [
+    quote(opts.runnerEntryPath),
+    "--session-name", quote(opts.sessionName),
+    "--state-root", quote(opts.stateRoot),
+    "--cwd", quote(opts.cwd),
+    "--launch-id", quote(opts.launchId),
     ...(opts.runtime === "omp"
       ? ["--runtime", "omp", "--approval-mode", opts.trust === "approve" ? "yolo" : "always-ask"]
-      : [`--${opts.trust}`]),
+      : (opts.runtime && opts.runtime !== "pi"
+        ? ["--runtime", quote(opts.runtime), `--${opts.trust}`]
+        : [`--${opts.trust}`])),
   ];
-  if (opts.model?.trim()) {
-    parts.push("--model", shellQuote(opts.model.trim()));
+  if (opts.command) {
+    parts.push("--command", quote(opts.command));
   }
-  const thinking = opts.runtime === "omp" ? undefined : piThinkingValue(opts.thinking);
+  if (opts.model?.trim()) {
+    parts.push("--model", quote(opts.model.trim()));
+  }
+  const thinking = piThinkingValue(opts.thinking);
   if (thinking) {
-    parts.push("--thinking", shellQuote(thinking));
+    parts.push("--thinking", quote(thinking));
   }
   if (opts.sessionFile) {
-    parts.push("--session", shellQuote(opts.sessionFile));
+    parts.push("--session", quote(opts.sessionFile));
   }
   if (opts.forkRef) {
-    parts.push("--fork", shellQuote(opts.forkRef));
+    parts.push("--fork", quote(opts.forkRef));
   }
   if (opts.usageFacts && opts.runtime !== "omp") {
     parts.push("--usage-facts");
     if (opts.openRouterCharge) parts.push("--openrouter-charge");
   }
-  return parts.join(" ");
+  if (opts.accountHome && opts.runtime !== "omp") parts.push("--account-home", quote(opts.accountHome));
+  if (opts.launchWrapper?.length && opts.runtime !== "omp") {
+    for (const arg of opts.launchWrapper) {
+      parts.push("--launch-wrapper-arg", quote(arg));
+    }
+  }
+  return parts;
 }
 
 /** Argv for the `pi` child the RUNNER spawns (argv-style, no shell). The
@@ -319,12 +429,12 @@ export function buildPiChildArgs(opts: {
   sessionsDir: string;
   sessionName: string;
   model?: string;
-  /** Pi only: forwarded as `--thinking` when it has set-effort's shape; Pi warns on a level it does not know. */
+  /** Forwarded as `--thinking` when it has set-effort's shape; Pi warns on a level it does not know. */
   thinking?: string;
   trust: "approve" | "no-approve";
   sessionFile?: string;
   forkRef?: string;
-  runtime?: RunnerRuntime;
+  runtime?: RunnerRuntime | string;
 }): string[] {
   const args = [
     "--mode", "rpc",
@@ -336,7 +446,7 @@ export function buildPiChildArgs(opts: {
   if (opts.model?.trim()) {
     args.push("--model", opts.model.trim());
   }
-  const thinking = opts.runtime === "omp" ? undefined : piThinkingValue(opts.thinking);
+  const thinking = piThinkingValue(opts.thinking);
   if (thinking) {
     args.push("--thinking", thinking);
   }

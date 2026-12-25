@@ -33,7 +33,7 @@ import { coreSchema } from "../src/db/migrations/001_core_schema.js";
 import { eventsSchema } from "../src/db/migrations/003_events.js";
 import { streamItemsSchema } from "../src/db/migrations/023_stream_items.js";
 import { queueItemsSchema } from "../src/db/migrations/024_queue_items.js";
-import { SliceIndexer, parseFrontmatter } from "../src/domain/slices/slice-indexer.js";
+import { SliceIndexer, parseFrontmatter, sliceStatusBucket } from "../src/domain/slices/slice-indexer.js";
 
 function makeTempDirs(): { slicesRoot: string; dogfoodRoot: string } {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "slice-indexer-test-"));
@@ -159,6 +159,31 @@ describe("PL-slice-story-view-v0 SliceIndexer", () => {
       expect(indexer.get("capture-product-ideas")?.slicePath).toBe(
         path.join(missionsRoot, "idea-ledger", "slices", "capture-product-ideas"),
       );
+    });
+
+    it("filters the requested mission before deduplicating a same-named slice", () => {
+      const missionsRoot = path.join(cleanup, "qualified-missions");
+      for (const mission of ["mission-one", "mission-two"]) {
+        writeSlice(path.join(missionsRoot, mission, "slices"), "same-name", {
+          "SPEC.md": `# ${mission}\n`,
+        });
+      }
+      const traversedMissions = fs.readdirSync(missionsRoot);
+      expect(traversedMissions).toHaveLength(2);
+      const requestedMission = traversedMissions[1]!;
+      const expectedPath = path.join(missionsRoot, requestedMission, "slices", "same-name");
+      const indexer = new SliceIndexer({
+        slicesRoot: missionsRoot,
+        dogfoodEvidenceRoot: null,
+        db,
+        missionId: requestedMission,
+      });
+
+      expect(indexer.list().map(({ name, missionId, slicePath }) => [name, missionId, slicePath])).toEqual([
+        ["same-name", requestedMission, expectedPath],
+      ]);
+      expect(indexer.get("same-name")?.slicePath).toBe(expectedPath);
+      expect(fs.readFileSync(path.join(expectedPath, "SPEC.md"), "utf8")).toBe(`# ${requestedMission}\n`);
     });
 
     it("can index legacy flat slices and mission-aware slices from compatibility roots", () => {
@@ -523,6 +548,153 @@ describe("PL-slice-story-view-v0 SliceIndexer", () => {
       const indexer = new SliceIndexer({ slicesRoot, dogfoodEvidenceRoot: null, db });
       expect(indexer.get("x")!.proofPacket).toBeNull();
     });
+
+    const packetPrefixSeparators = [
+      { label: "hyphen", separator: "-" },
+      { label: "dot", separator: "." },
+      { label: "underscore", separator: "_" },
+    ] as const;
+
+    it.each(packetPrefixSeparators)(
+      "qualified lookup selects an older slice packet over a newer sibling packet whose only matching token is in the mission prefix ($label separator)",
+      ({ separator }) => {
+        const missionsRoot = path.join(cleanup, "missions");
+        writeSlice(path.join(missionsRoot, "a-first", "slices"), "first", { "SPEC.md": "# a-first/first\n" });
+        writeSlice(path.join(missionsRoot, "a-first", "slices"), "second", { "SPEC.md": "# a-first/second\n" });
+
+        const correctDir = path.join(dogfoodRoot, `a-first${separator}first`);
+        fs.mkdirSync(path.join(correctDir, "screenshots"), { recursive: true });
+        fs.writeFileSync(path.join(correctDir, "correct-first.md"), "# correct proof for slice first\n");
+        fs.writeFileSync(path.join(correctDir, "screenshots", "first.png"), "FIRST-PNG\n");
+        fs.utimesSync(correctDir, 1600000010, 1600000010);
+
+        const wrongSiblingDir = path.join(dogfoodRoot, `a-first${separator}second`);
+        fs.mkdirSync(path.join(wrongSiblingDir, "screenshots"), { recursive: true });
+        fs.writeFileSync(path.join(wrongSiblingDir, "wrong-second.md"), "# wrong sibling proof for slice second\n");
+        fs.writeFileSync(path.join(wrongSiblingDir, "screenshots", "second.png"), "SECOND-PNG\n");
+        fs.utimesSync(wrongSiblingDir, 1600000020, 1600000020);
+
+        const indexer = new SliceIndexer({
+          slicesRoot: missionsRoot,
+          dogfoodEvidenceRoot: dogfoodRoot,
+          db,
+          missionId: "a-first",
+        });
+        const byName = new Map(indexer.list().map((entry) => [entry.name, entry.hasProofPacket]));
+        const firstRecord = indexer.get("first")!;
+        const secondRecord = indexer.get("second")!;
+
+        expect({
+          listHasProof: {
+            first: byName.get("first"),
+            second: byName.get("second"),
+          },
+          firstProofDir: firstRecord.proofPacket?.dirName,
+          firstMarkdownFiles: firstRecord.proofPacket?.markdownFiles,
+          firstScreenshots: firstRecord.proofPacket?.screenshots,
+          firstMarkdownBody: firstRecord.proofPacket?.markdownFiles[0]
+            ? fs.readFileSync(path.join(firstRecord.proofPacket.absPath, firstRecord.proofPacket.markdownFiles[0]), "utf8")
+            : null,
+          secondProofDir: secondRecord.proofPacket?.dirName,
+        }).toEqual({
+          listHasProof: {
+            first: true,
+            second: true,
+          },
+          firstProofDir: `a-first${separator}first`,
+          firstMarkdownFiles: ["correct-first.md"],
+          firstScreenshots: ["screenshots/first.png"],
+          firstMarkdownBody: "# correct proof for slice first\n",
+          secondProofDir: `a-first${separator}second`,
+        });
+      },
+    );
+
+    it.each(packetPrefixSeparators)(
+      "qualified lookup returns no proof packet when only a newer sibling packet shares the mission-prefix token ($label separator)",
+      ({ separator }) => {
+        const missionsRoot = path.join(cleanup, "missions");
+        writeSlice(path.join(missionsRoot, "a-first", "slices"), "first", { "SPEC.md": "# a-first/first\n" });
+        writeSlice(path.join(missionsRoot, "a-first", "slices"), "second", { "SPEC.md": "# a-first/second\n" });
+
+        const wrongSiblingDir = path.join(dogfoodRoot, `a-first${separator}second`);
+        fs.mkdirSync(path.join(wrongSiblingDir, "screenshots"), { recursive: true });
+        fs.writeFileSync(path.join(wrongSiblingDir, "wrong-second.md"), "# wrong sibling proof for slice second\n");
+        fs.writeFileSync(path.join(wrongSiblingDir, "screenshots", "second.png"), "SECOND-PNG\n");
+        fs.utimesSync(wrongSiblingDir, 1600000020, 1600000020);
+
+        const indexer = new SliceIndexer({
+          slicesRoot: missionsRoot,
+          dogfoodEvidenceRoot: dogfoodRoot,
+          db,
+          missionId: "a-first",
+        });
+        const byName = new Map(indexer.list().map((entry) => [entry.name, entry.hasProofPacket]));
+
+        expect({
+          listHasProof: {
+            first: byName.get("first"),
+            second: byName.get("second"),
+          },
+          firstProofPacket: indexer.get("first")!.proofPacket,
+          secondProofDir: indexer.get("second")!.proofPacket?.dirName,
+        }).toEqual({
+          listHasProof: {
+            first: false,
+            second: true,
+          },
+          firstProofPacket: null,
+          secondProofDir: `a-first${separator}second`,
+        });
+      },
+    );
+
+    it("preserves qualified -vN suffix stripping, same-mission overlapping-slice latest-mtime tie-break, and unqualified whole-name matching", () => {
+      const missionsRoot = path.join(cleanup, "missions");
+      writeSlice(path.join(missionsRoot, "a-first", "slices"), "first-v1", { "SPEC.md": "# a-first/first-v1\n" });
+      const olderQualified = path.join(dogfoodRoot, "a-first-first-20260101");
+      const newerOverlappingQualified = path.join(dogfoodRoot, "a-first-first-extra-20260601");
+      fs.mkdirSync(olderQualified, { recursive: true });
+      fs.mkdirSync(newerOverlappingQualified, { recursive: true });
+      fs.writeFileSync(path.join(olderQualified, "older.md"), "# older\n");
+      fs.writeFileSync(path.join(newerOverlappingQualified, "newer.md"), "# newer\n");
+      fs.utimesSync(olderQualified, 1600000010, 1600000010);
+      fs.utimesSync(newerOverlappingQualified, 1600000020, 1600000020);
+
+      const qualifiedIndexer = new SliceIndexer({
+        slicesRoot: missionsRoot,
+        dogfoodEvidenceRoot: dogfoodRoot,
+        db,
+        missionId: "a-first",
+      });
+      expect({
+        qualifiedDir: qualifiedIndexer.get("first-v1")!.proofPacket?.dirName,
+        qualifiedDocs: qualifiedIndexer.get("first-v1")!.proofPacket?.markdownFiles,
+      }).toEqual({
+        qualifiedDir: "a-first-first-extra-20260601",
+        qualifiedDocs: ["newer.md"],
+      });
+
+      const legacyDogfoodRoot = path.join(cleanup, "legacy-dogfood");
+      writeSlice(slicesRoot, "first", { "README.md": "---\n---\n" });
+      const legacyPacket = path.join(legacyDogfoodRoot, "a-first-legacy-only");
+      fs.mkdirSync(legacyPacket, { recursive: true });
+      fs.writeFileSync(path.join(legacyPacket, "legacy.md"), "# legacy\n");
+      fs.utimesSync(legacyPacket, 1600000030, 1600000030);
+
+      const unqualifiedIndexer = new SliceIndexer({
+        slicesRoot,
+        dogfoodEvidenceRoot: legacyDogfoodRoot,
+        db,
+      });
+      expect({
+        unqualifiedDir: unqualifiedIndexer.get("first")!.proofPacket?.dirName,
+        unqualifiedDocs: unqualifiedIndexer.get("first")!.proofPacket?.markdownFiles,
+      }).toEqual({
+        unqualifiedDir: "a-first-legacy-only",
+        unqualifiedDocs: ["legacy.md"],
+      });
+    });
   });
 
   describe("cache invalidation", () => {
@@ -536,6 +708,70 @@ describe("PL-slice-story-view-v0 SliceIndexer", () => {
       expect(indexer.list()).toHaveLength(1);
       indexer.invalidate();
       expect(indexer.list()).toHaveLength(2);
+    });
+
+
+    it.each(["listing", "slice aliases", "mission aliases"] as const)(
+      "keeps a plain %s key and its walk on the same root snapshot",
+      (kind) => {
+        const rootA = path.join(cleanup, "target-a");
+        const rootB = path.join(cleanup, "target-b");
+        for (const [root, suffix, status] of [[rootA, "A", "active"], [rootB, "B", "blocked"]] as const) {
+          writeSlice(root, "m", {
+            "README.md": "---\nid: M." + suffix + "\n---\n# Mission",
+            "slices/s/README.md": "---\nid: S." + suffix + "\nstatus: " + status + "\n---\n# Slice",
+          });
+        }
+        const link = path.join(cleanup, "root-link");
+        fs.symlinkSync(rootA, link, "dir");
+        const indexer = new SliceIndexer({ slicesRoot: link, dogfoodEvidenceRoot: null, db });
+        const capturedA = indexer.captureConfiguredRoots();
+        const read = () => kind === "listing" ? indexer.list().map((s) => s.status)
+          : kind === "slice aliases" ? indexer.sliceTagKeys("s") : indexer.missionTagKeys("m");
+        const expected = (suffix: "A" | "B") => kind === "listing" ? [suffix === "A" ? "active" : "blocked"]
+          : kind === "slice aliases" ? ["s", "S." + suffix] : ["m", "M." + suffix];
+        // Repoint immediately after key construction, before the walk; no timing race in the test.
+        const internals = indexer as unknown as { rootsCacheKey(): string };
+        const key = internals.rootsCacheKey.bind(indexer);
+        const spy = vi.spyOn(internals, "rootsCacheKey").mockImplementationOnce(() => {
+          const value = key();
+          fs.unlinkSync(link);
+          fs.symlinkSync(rootB, link, "dir");
+          return value;
+        });
+        try {
+          expect(read()).toEqual(expected("A"));
+          expect(indexer.withCapturedRoots(capturedA, read)).toEqual(expected("A"));
+          if (kind === "listing") {
+            expect(indexer.withCapturedRoots(capturedA, () => indexer.physicalPathFor(path.join(link, "m/slices/s"))))
+              .toBe(path.join(rootA, "m/slices/s"));
+          }
+          expect(read()).toEqual(expected("B"));
+          if (kind === "listing") {
+            expect(indexer.physicalPathFor(path.join(link, "m/slices/s"))).toBe(path.join(rootB, "m/slices/s"));
+          }
+        } finally {
+          spy.mockRestore();
+        }
+      },
+    );
+
+    // /api/slices builds its listing inside a captured-roots operation and /api/missions/:id calls list() directly.
+    // With a cache key per kind of caller, each route rebuilt the listing the other had just cached, so opening a
+    // mission view and the slices view in turn paid a full rebuild every time.
+    it("a plain list() and a captured-roots list() share one cached listing while the roots are the same", () => {
+      writeSlice(slicesRoot, "x", { "README.md": "---\n---\n# X" });
+      const indexer = new SliceIndexer({ slicesRoot, dogfoodEvidenceRoot: null, db });
+      const captured = () => indexer.withCapturedRoots(indexer.captureConfiguredRoots(), () => indexer.list());
+      const first = captured();
+      expect(first).toHaveLength(1);
+      writeSlice(slicesRoot, "y", { "README.md": "---\n---\n# Y" });
+      // Served from the listing the captured read cached, not rebuilt: still 1.
+      expect(indexer.list()).toBe(first);
+      expect(captured()).toBe(first);
+      indexer.invalidate();
+      expect(indexer.list()).toHaveLength(2);
+      expect(captured()).toHaveLength(2);
     });
   });
 
@@ -1409,5 +1645,48 @@ describe("qitem-18110994 — membership build integrity + scoping", () => {
     expect(standalone, "narrowing reads must not move the eligibility verdict").toEqual(fullScope);
     expect(standalone.sort(), "own-name + explicit-rail retained; mission/default rail excluded")
       .toEqual(["q-by-name", "q-by-rail"]);
+  });
+});
+
+describe("#2727 in-place slice closure bucketing", () => {
+  let db: Database.Database;
+  let tmpRoot: string;
+
+  beforeEach(() => {
+    db = createDb();
+    migrate(db, [coreSchema, eventsSchema, streamItemsSchema, queueItemsSchema]);
+    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "slice-indexer-2727-"));
+  });
+
+  afterEach(() => {
+    db.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("maps only the closed-<reason> words to closed, keeps done/shipped/promoted/bare-closed in done, and leaves bare wontfix/deferred/superseded/stale reading active", () => {
+    for (const word of ["closed-deferred", "closed-superseded", "closed-wontfix", "closed-stale"]) {
+      expect(sliceStatusBucket(word), word).toBe("closed");
+    }
+    for (const word of ["done", "shipped", "shipped-to-release-0.7", "promoted", "closed", "phase-a-closed-locally-promoted"]) {
+      expect(sliceStatusBucket(word), word).toBe("done");
+    }
+    for (const word of ["deferred", "superseded", "wontfix", "stale"]) {
+      expect(sliceStatusBucket(word), word).toBe("active");
+    }
+  });
+
+  it("indexes in-place non-delivery closed slices as closed rather than done or active", () => {
+    const slicesDir = path.join(tmpRoot, "missions", "m1", "slices");
+    writeSlice(slicesDir, "01-delivered", { "SPEC.md": "---\nstatus: done\n---\n# Delivered\n" });
+    writeSlice(slicesDir, "02-deferred", { "SPEC.md": "---\nstatus: closed-deferred\n---\n# Deferred\n" });
+    writeSlice(slicesDir, "03-superseded", { "SPEC.md": "---\nstatus: closed-superseded\n---\n# Superseded\n" });
+    writeSlice(slicesDir, "04-active", { "SPEC.md": "---\nstatus: active\n---\n# Active\n" });
+
+    const indexer = new SliceIndexer({ slicesRoot: path.join(tmpRoot, "missions"), dogfoodEvidenceRoot: null, db });
+    const byName = new Map(indexer.list().map((s) => [s.name, s]));
+    expect(byName.get("01-delivered")?.status).toBe("done");
+    expect(byName.get("02-deferred")?.status).toBe("closed");
+    expect(byName.get("03-superseded")?.status).toBe("closed");
+    expect(byName.get("04-active")?.status).toBe("active");
   });
 });

@@ -1,11 +1,19 @@
 import { describe, expect, it } from "vitest";
 import { CONFIG_CATEGORIES, configCategory, configEntries, configDetailLines, configListLines,
   configValue, configSourceLines, type ConfigRead, type ConfigEntry } from "../src/config/config-model.js";
+import { columns } from "../src/visual-layout.js";
 import { SETTINGS_VALID_KEYS } from "../../daemon/src/domain/user-settings/settings-store.js";
 const entry = (key: string, overrides: Partial<ConfigEntry> = {}): ConfigEntry => ({
   key, group: "general", value: true, defaultValue: false, source: "file", visibility: "shown",
   reason: null, scope: "Displayed daemon instance", application: "Running application unverified.", ...overrides,
 });
+it("keeps the source column aligned after wide Settings values", () => {
+  const rows = configListLines(["ab", "漢字漢字漢字漢字"].map(value => entry("sample", { value })), 48);
+  const sourceColumn = (i: number) => columns(rows[i]!.text.split(" file")[0]!);
+  expect(sourceColumn(1)).toBe(sourceColumn(0));
+  expect(rows[1]!.text).toContain("…");
+});
+
 const makeRead = (entries: ConfigEntry[]): ConfigRead => ({ observedAt: "2026-09-09T00:00:00Z", home: "/fixture",
   sources: [{ id: "general", state: "available", path: "/fixture/config.json", detail: "Environment > file > default." }],
   entries, exclusions: ["Credentials withheld."], readOnly: true });
@@ -18,6 +26,7 @@ describe("CONFIG presentation core (shared navigation not yet integrated)", () =
     expect(read.entries.every((e) => CONFIG_CATEGORIES.some((c) => c.id === configCategory(e)))).toBe(true);
     expect(configEntries(read, "all")).toHaveLength(read.entries.length);
     expect(configEntries(read, "all", "retry interval").map((e) => e.key)).toEqual(["queue.wake_retry_interval_seconds"]);
+    expect(configEntries(read, "all", "event history").map((e) => e.key)).toEqual(["retention.events_days"]);
     expect(configEntries(read, "all", "future.owner_setting")).toHaveLength(1);
     expect(configEntries(read, "slack").map((e) => e.key)).toEqual(["slack.enabled"]);
     expect(configEntries(read, "context").some((e) => e.group === "health")).toBe(true);

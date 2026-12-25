@@ -16,6 +16,7 @@ import { makeQueuePorts } from "../gateway/slack/queue-access.js";
 import type { OwnerNotificationLevel } from "../queue-transition-log.js";
 import { OUTBOUND_OP } from "../gateway/slack/outbound-driver.js";
 import { DispatchBuffer } from "../gateway/dispatch-buffer.js";
+import { resolveDefaultPerson } from "../gateway/participants.js";
 import type { Policy, PolicyJob, PolicyEvaluation } from "./types.js";
 import { quietHoldFor } from "../gateway/human-quiet-windows.js";
 import { WatchdogJobsRepository } from "../watchdog-jobs-repository.js";
@@ -26,6 +27,7 @@ export const DELIVERY_DIGEST_FLUSH_POLICY = "delivery-digest-flush";
 interface RegistrySurfaceLike {
   loadHumanRegistry: (home: string) => {
     ok: boolean;
+    noHumans?: true;
     entities?: Array<{ entityId: string; address: string }>;
   };
 }
@@ -40,10 +42,21 @@ export interface RunDeliveryDigestFlushInput {
   now?: Date;
 }
 
-export async function runDeliveryDigestFlush(input: RunDeliveryDigestFlushInput): Promise<{ dispatched: number; members: number }> {
+export interface DeliveryDigestFlushResult {
+  dispatched: number;
+  members: number;
+  /** Why nothing was dispatched; present only when `dispatched` is 0. */
+  idleReason?: string;
+}
+
+export async function runDeliveryDigestFlush(input: RunDeliveryDigestFlushInput): Promise<DeliveryDigestFlushResult> {
   const reg = input.registry.loadHumanRegistry(input.home);
-  if (!reg.ok || !reg.entities || reg.entities.length === 0) return { dispatched: 0, members: 0 };
-  const human = reg.entities[0]!;
+  if (!reg.ok && reg.noHumans) return { dispatched: 0, members: 0, idleReason: "no person is registered" };
+  if (!reg.ok || !reg.entities) return { dispatched: 0, members: 0, idleReason: "the human registry can't be read" };
+  if (reg.entities.length === 0) return { dispatched: 0, members: 0, idleReason: "no person is registered" };
+  // Asks and updates below go to their own recipients; the digest of notices goes to the default person.
+  const defaultPerson = resolveDefaultPerson(reg.entities, input.home);
+  const human = defaultPerson.person;
 
   const ports = makeQueuePorts(input.queueRepo, {
     loadHumanRegistry: () => reg,
@@ -83,22 +96,34 @@ export async function runDeliveryDigestFlush(input: RunDeliveryDigestFlushInput)
   });
   // Quiet hours re-checked at flush time, per ask, for its actual recipient: an ask put in the digest before its
   // recipient's quiet began is held under that recipient's window, not posted. Everything else flushes as before.
+  // Quiet hours that can't be read aren't a quiet window: the ask flushes, and the digest post, which reads them again,
+  // says so if they still can't be read.
   const now = input.now ?? new Date();
   let jobsRepo: WatchdogJobsRepository | undefined;
   const selected = candidates.filter((item) => {
     const recipient = (item.destinationSession ?? "").split("@")[0] ?? "";
-    const quiet = recipient ? quietHoldFor(input.queueRepo.db, recipient, now) : null;
+    let quiet: ReturnType<typeof quietHoldFor>;
+    try {
+      quiet = recipient ? quietHoldFor(input.queueRepo.db, recipient, now) : null;
+    } catch {
+      return true;
+    }
     if (!quiet) return true;
     jobsRepo ??= new WatchdogJobsRepository(input.queueRepo.db);
     holdForQuiet({ queueRepo: input.queueRepo, jobsRepo, qitemId: item.qitemId, entityId: recipient,
       hold: { ...quiet, notificationKey: item.notificationKey ?? item.qitemId } });
     return false;
   });
-  if (selected.length === 0) return { dispatched: 0, members: 0 };
+  if (selected.length === 0) {
+    const held = candidates.length;
+    return { dispatched: 0, members: 0,
+      idleReason: held > 0 ? `${held} item(s) held for quiet hours` : "nothing to flush" };
+  }
   // The selected timing remains the existing digest policy. At that time a
   // human request/update needs its OWN complete brief and reply identity, not a
   // summary-only member receipt. Ordinary system notices retain aggregation.
   let completeDispatched = 0;
+  let dispatchError: string | undefined;
   const members = [] as typeof selected;
   for (const item of selected) {
     if (item.ownerNotificationKind !== "human-required" && item.ownerNotificationKind !== "human-update" && !item.humanDetail) {
@@ -108,8 +133,19 @@ export async function runDeliveryDigestFlush(input: RunDeliveryDigestFlushInput)
     const id = createHash("sha256").update(input.window + "|" + (item.notificationKey ?? item.qitemId)).digest("hex").slice(0, 32);
     const result = input.dispatch(OUTBOUND_OP, item.destinationSession!, { ...item, deliveryDigestPost: true }, { decisionId: `digest:complete:${id}` });
     if (result.ok) completeDispatched++;
+    else dispatchError ??= result.error;
   }
-  if (!members.length) return { dispatched: completeDispatched, members: selected.length };
+  const failed = (error: string | undefined) => `digest dispatch failed: ${error ?? "unknown error"}`;
+  if (!members.length) {
+    return completeDispatched > 0 ? { dispatched: completeDispatched, members: selected.length }
+      : { dispatched: 0, members: selected.length, idleReason: failed(dispatchError) };
+  }
+  // Several people and none chosen: the notices wait (they stay selectable) rather than going to whoever sorts first.
+  if (!human) {
+    return completeDispatched > 0 ? { dispatched: completeDispatched, members: selected.length }
+      : { dispatched: 0, members: selected.length,
+        idleReason: `${members.length} notice(s) wait: ${defaultPerson.reason ?? "no default person"}` };
+  }
 
   const memberReceipts = members.map((m) => ({
     qitemId: m.qitemId,
@@ -133,7 +169,9 @@ export async function runDeliveryDigestFlush(input: RunDeliveryDigestFlushInput)
     memberReceipts,
   };
   const res = input.dispatch(OUTBOUND_OP, human.address, payload, { decisionId: `digest:${digestId}` });
-  return { dispatched: completeDispatched + (res.ok ? 1 : 0), members: selected.length };
+  const dispatched = completeDispatched + (res.ok ? 1 : 0);
+  if (dispatched > 0) return { dispatched, members: selected.length };
+  return { dispatched: 0, members: selected.length, idleReason: failed(res.error) };
 }
 
 /** Watchdog-engine policy wrapper — the repeating window flush (digests recur;
@@ -150,7 +188,7 @@ export function makeDeliveryDigestFlushPolicy(deps: {
       const window = ((job.context as { window?: string }).window === "daily" ? "daily" : "4h") as "4h" | "daily";
       const r = await runDeliveryDigestFlush({ ...deps, window });
       if (r.dispatched > 0) return { action: "skip", reason: `digest dispatched (${r.members} items)` };
-      return { action: "skip", reason: "nothing to flush" };
+      return { action: "skip", reason: r.idleReason ?? "nothing to flush" };
     },
   } as Policy;
 }

@@ -139,6 +139,11 @@ export interface ComposerInput {
   columns: number;
   /** How many columns short of `columns` the harness may wrap its text: a row boundary at a width in that range is a wrap. */
   wrapSlack?: number;
+  /** Conservative visible capacity of the recognized Codex fullscreen composer. */
+  pasteViewport?: { columns: number; rows: number };
+  cursor?: ComposerSnapshot["cursor"];
+  unknownReason?: string;
+  suggestionRows?: string[];
   frame?: string;
   pasteMatchesExpected?: boolean;
   cursorAtEnd: boolean;
@@ -147,7 +152,9 @@ export interface ComposerInput {
   ghost?: { line: number; offset: number; continuationRows: number };
 }
 
-export const COMPOSER_COLLAPSED_PASTE_PATTERN = /^\[Pasted text #\d+ \+(\d+) lines\]$/;
+// Claude Code adds the line count only when the paste has line breaks: a single line over its collapse threshold
+// (800 characters in 2.1.326) shows as `[Pasted text #N]` (#2429).
+export const COMPOSER_COLLAPSED_PASTE_PATTERN = /^\[Pasted text #\d+(?: \+(\d+) lines)?\]$/;
 
 /** Preserve characters and spaces within rows. Only a real line break, a full
  * terminal row, or a word that cannot fit may explain a rendered row boundary.
@@ -177,11 +184,54 @@ export function composerContainsOwnedText(input: ComposerInput, expected: string
   return false;
 }
 
-/** An opaque label may be remembered only immediately after this lease pasted
- * the text. Subsequent submission requires that same complete label and cursor.
+/** Conservative uncertainty before a protected Codex paste, never Enter authority.
+ * Codex 0.164 collapses >1000 code points to [Pasted Content N chars], which
+ * the current ownership reader cannot own. Only a strictly shorter logical
+ * line has an exact one-row charge. Wrapped lines use a conservative pair bound
+ * over all native semantic breaks, plus an insertion row; this can retain prose
+ * that fits natively, without recreating UAX#14 or weakening Enter ownership.
+ */
+export function composerPasteUncertainty(input: ComposerInput, text: string): "controls" | "long" | "viewport" | null {
+  const viewport = input.pasteViewport;
+  if (!viewport) return null;
+  const normalized = text.replace(/\r\n/g, "\n");
+  const lines = normalized.split("\n");
+  if (lines.some(line => /[\x00-\x1f\x7f-\x9f]/.test(line))) return "controls";
+  // rust-v0.164.0 chat_composer/paste_input.rs:184-192 (Unicode scalar count).
+  if ([...normalized].length > 1000) return "long";
+  if (viewport.columns < 1 || viewport.rows < 1) return "viewport";
+  let rows = 0;
+  for (const line of lines) {
+    const cells = [...line].reduce((sum, ch) => sum + (ch >= " " && ch <= "~" ? 1 : 2), 0);
+    // A native semantic fragment may move whole, even across an apparent space.
+    // Bound the entire line rather than assuming character or ASCII-space breaks.
+    // Equality is not the one-row fast path: a full line needs an insertion row.
+    rows += cells < viewport.columns ? 1 : Math.ceil(2 * cells / viewport.columns) + 1;
+    if (rows > viewport.rows) return "viewport";
+  }
+  return null;
+}
+
+/** Recognize this lease's paste immediately after pasting or before its Enter
+ * in the original composer. A later lease cannot acquire ownership from a label.
  */
 export function ownCollapsedPaste(input: ComposerInput, expected: string): string | null {
-  if (input.collapsedPaste && input.cursorAtEnd && input.pasteMatchesExpected) return input.collapsedPaste;
+  if (input.collapsedPaste && input.cursorAtEnd && input.pasteMatchesExpected && !foreignCountlessLabel(input.collapsedPaste, expected)) return input.collapsedPaste;
   const match = input.collapsedPaste && input.cursorAtEnd ? COMPOSER_COLLAPSED_PASTE_PATTERN.exec(input.collapsedPaste) : null;
-  return match && Number(match[1]) === expected.split("\n").length - 1 ? input.collapsedPaste : null;
+  return match && Number(match[1] ?? 0) === expected.split("\n").length - 1 ? input.collapsedPaste : null;
+}
+
+/** A label without a line count (`[Pasted text #K]`) beside other text is a person's single-line paste: ours collapses
+ * to the bare label, which `ownCollapsedPaste` reads on its own, and an inline paste draws none, so matching our head
+ * beside it proves nothing (#2429). Beside other text, only a label our own text spells out, as many times as it does,
+ * is ours; whitespace is ignored, since a wrap may split the label. */
+function foreignCountlessLabel(drawn: string, expected: string): boolean {
+  const labels = (text: string): string[] => text.replace(/\s+/g, "").match(/\[Pastedtext#\d+\]/g) ?? [];
+  const ours = labels(expected);
+  return labels(drawn).some(label => {
+    const at = ours.indexOf(label);
+    if (at < 0) return true;
+    ours.splice(at, 1);
+    return false;
+  });
 }

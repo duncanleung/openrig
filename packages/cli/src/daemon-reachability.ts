@@ -31,8 +31,8 @@ export function blockedConnectionGuidance(
   const blocked = `This machine blocked the connection (${code}), so the daemon may still be running.`;
   if (env.CODEX_SANDBOX_NETWORK_DISABLED === "1") {
     return {
-      consequence: `${blocked} This shell runs in a Codex sandbox with network access off, which blocks the local OpenRig daemon (#275). The seat cannot change its own sandbox.`,
-      action: `Do not start another daemon. Tell the user this seat cannot reach OpenRig from its sandbox; whether it gets network access is their choice. See ${guide}.`,
+      consequence: `${blocked} This shell runs in a Codex sandbox with network access off, which blocks the local OpenRig daemon (#275). This session can't lift its own sandbox; only the user can, for one command or for the session.`,
+      action: `Do not start another daemon. Tell the user this session cannot reach OpenRig from its sandbox; whether it runs this outside the sandbox or gets network access is their choice. See ${guide}.`,
     };
   }
   return {
@@ -48,7 +48,8 @@ export function blockedConnectionGuidance(
  *  itself. Pure: `exists` is injected. */
 export function resolveOfflineHelpPath(baseDir: string, exists: (p: string) => boolean): string | undefined {
   const bundled = path.resolve(baseDir, "../daemon/docs/reference/help.md");
-  const installed = path.resolve(baseDir).split(path.sep).includes("node_modules");
+  const installed = path.resolve(baseDir).split(path.sep)
+    .some(part => (process.platform === "win32" ? part.toLowerCase() : part) === "node_modules");
   const candidates = installed ? [bundled] : [path.resolve(baseDir, "../../../docs/reference/help.md"), bundled];
   return candidates.find((candidate) => exists(candidate));
 }
@@ -58,25 +59,27 @@ export function getOfflineHelpPath(): string | undefined {
 }
 
 /** Whether a command should make its real request: false only when the daemon is confirmed down
- *  (stopped, a stale record, or a refused health probe, meaning nothing is listening), when this
+ *  (stopped, a stale record, or a refused health probe, meaning nothing is listening, including one under a
+ *  pending start, whose `startPending` is set only on a refused probe), when this
  *  machine blocked the health probe, or when a live sibling home suggests the request would reach
  *  another home's daemon. A daemon that is alive but busy (its health check slow, failing or
  *  reporting a starved loop) gets the request, under its normal timeout. */
 export function daemonMayAnswer(status: DaemonStatus): boolean {
   if (status.state === "stopped" || status.state === "stale") return false;
-  if (status.probeErrorCode === "ECONNREFUSED") return false;
+  if (status.probeErrorCode === "ECONNREFUSED" || status.startPending || status.pidUnseen) return false;
   if (status.siblingHint || isBlockedConnectionCode(status.probeErrorCode)) return false;
   return true;
 }
 
 /** Whether `rig up` or `rig start` should start a local daemon. Yes for one confirmed down (stopped, or a
  *  stale record). For an unverified status, as before this check existed, when another home's daemon is
- *  live (an independent home elsewhere, this one's own endpoint possibly free) or the probe was blocked;
+ *  live (an independent home elsewhere, this one's own endpoint possibly free);
  *  preflight and the start's own state and listener checks then decide. Not for an explicit HOME-MOVED
  *  marker, and not for a daemon of this home that is alive but too busy to answer (it gets the request). */
 export function shouldAutoStartDaemon(status: DaemonStatus): boolean {
   if (status.state === "stopped" || status.state === "stale") return true;
   if (status.state !== "unverified") return false;
+  if (isBlockedConnectionCode(status.probeErrorCode)) return !status.explicitRemote && !status.siblingHint?.moved;
   if (status.siblingHint) return !status.siblingHint.moved;
-  return isBlockedConnectionCode(status.probeErrorCode);
+  return false;
 }

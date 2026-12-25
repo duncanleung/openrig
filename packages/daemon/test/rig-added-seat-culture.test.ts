@@ -12,6 +12,8 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { StartupOrchestrator } from "../src/domain/startup-orchestrator.js";
 import { PodRigInstantiator } from "../src/domain/rigspec-instantiator.js";
+import { RigSpecExporter } from "../src/domain/rigspec-exporter.js";
+import { RigSpecCodec } from "../src/domain/rigspec-codec.js";
 import { RigExpansionService } from "../src/domain/rig-expansion-service.js";
 import { ClaudeCodeAdapter, type ClaudeAdapterFsOps } from "../src/adapters/claude-code-adapter.js";
 import type { AgentResolverFsOps } from "../src/domain/agent-resolver.js";
@@ -41,7 +43,8 @@ function mockTmux(): TmuxAdapter {
     capturePaneContent: vi.fn(async () => "Claude Code\n>"),
     listSessions: vi.fn(async () => []),
     listWindows: vi.fn(async () => []),
-    listPanes: vi.fn(async () => []),
+    listPanes: vi.fn(async () => [{ id: "%1", index: 0, cwd: "/project", width: 80, height: 24, active: true }]),
+    getPanePid: vi.fn(async () => 4242),
   } as unknown as TmuxAdapter;
 }
 
@@ -264,6 +267,22 @@ describe("a seat added to a running rig gets the rig's culture and startup layer
     expect(f.rigFile("dev.late", "RIG-NOTES.md")).toBeUndefined();
     f.db.close();
   });
+
+  // #2454: the spec the layering sees carries only the rig layers there are, never a key whose value is undefined.
+  it("carries only the layers there are: no culture_file or startup key without a value (#2454)", () => {
+    const f = fixture();
+    const inst = f.inst as unknown as {
+      rigStartupLayers(spec: object, root: string, rigId: string): { root: string; cultureFile?: string };
+      withRigStartupLayers(spec: object, layers: { root: string; cultureFile?: string }): Record<string, unknown>;
+    };
+    const spec = { version: "0.2", name: "rig-a", pods: [], edges: [] };
+    const none = inst.withRigStartupLayers(spec, inst.rigStartupLayers(spec, f.rigRoot, "no-stored-layers"));
+    expect(Object.keys(none)).toEqual(Object.keys(spec));
+    const cultureOnly = inst.withRigStartupLayers(spec, { root: f.rigRoot, cultureFile: "CULTURE.md" });
+    expect(cultureOnly).toEqual({ ...spec, cultureFile: "CULTURE.md" });
+    expect(Object.hasOwn(cultureOnly, "startup")).toBe(false);
+    f.db.close();
+  });
 });
 
 describe("a seat added to an existing pod also gets that pod's startup files, and the add stops when a required inherited file is gone", () => {
@@ -278,6 +297,47 @@ describe("a seat added to an existing pod also gets that pod's startup files, an
     const { f } = await podRig();
     expect(f.rigFile("dev.impl", "DEV-NOTES.md")?.absolutePath).toBe(nodePath.join(f.rigRoot, "DEV-NOTES.md"));
     f.db.close();
+  });
+
+  it("exported pod startup files resolve from the exported spec's folder on re-import", async () => {
+    const { f, rigId } = await podRig();
+    try {
+      const exporter = new RigSpecExporter({
+        rigRepo: f.rigRepo, podRepo: new PodRepository(f.db), sessionRegistry: new SessionRegistry(f.db),
+      });
+      const spec = exporter.exportRig(rigId) as import("../src/domain/types.js").RigSpec;
+      spec.name = "exported-culture-rig";
+      for (const pod of spec.pods) {
+        for (const member of pod.members) member.cwd = f.cwd(`exported-${pod.id}-${member.id}`);
+      }
+      for (const file of ["CULTURE.md", "RIG-NOTES.md", "DEV-NOTES.md", "OPS-NOTES.md"]) {
+        fs.copyFileSync(nodePath.join(f.rigRoot, file), nodePath.join(f.otherRoot, file));
+      }
+      const output = nodePath.join(f.otherRoot, "rig.yaml");
+      fs.writeFileSync(output, RigSpecCodec.serialize(spec));
+      const imported = await f.inst.instantiate(fs.readFileSync(output, "utf-8"), nodePath.dirname(output));
+      expect(imported.ok, JSON.stringify(imported)).toBe(true);
+      if (!imported.ok) return;
+      const recreated = f.rigRepo.getRig(imported.result.rigId)!;
+
+      for (const [logicalId, file, expected, other] of [
+        ["dev.impl", "DEV-NOTES.md", DEV_POD_TEXT, OPS_POD_TEXT],
+        ["ops.runner", "OPS-NOTES.md", OPS_POD_TEXT, DEV_POD_TEXT],
+      ] as const) {
+        const node = recreated.nodes.find((node) => node.logicalId === logicalId)!;
+        const row = f.db.prepare("SELECT resolved_files_json FROM node_startup_context WHERE node_id = ?")
+          .get(node.id) as { resolved_files_json: string };
+        const files = JSON.parse(row.resolved_files_json) as Array<{ path: string; absolutePath: string }>;
+        const delivered = files.find((entry) => entry.path === file);
+        expect(delivered?.absolutePath).toBe(nodePath.join(nodePath.dirname(output), file));
+        expect(fs.readFileSync(delivered!.absolutePath, "utf-8")).toContain(expected);
+        const guidance = f.claudeMd(node.cwd!);
+        expect(guidance).toContain(expected);
+        expect(guidance).not.toContain(other);
+      }
+    } finally {
+      f.db.close();
+    }
   });
 
   it("add-member into the pod: the added seat gets the pod's file, resolved against the rig's root, after the rig layers", async () => {

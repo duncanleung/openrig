@@ -1,0 +1,897 @@
+// The outbound connector: for each active network binding, reach the hub as that participant, take the items addressed
+// to it into the bound local seat's queue, and carry what happens locally back to the hub item.
+//
+// Honest stages, kept apart on the hub item:
+// - a hub claim is the connector taking custody of the item, not the agent picking it up;
+// - "picked up" is reported only once the local item is claimed;
+// - the result is the local item's own closing outcome.
+//
+// Each hub item maps to one local item, under an id derived from what it is: the seat's node, the hub, the participant
+// and the hub item. The queue's same-id absorption makes every retry, restart or new binding for the same seat, hub and
+// participant land on that one item, so a lost response never starts a second one. An item whose local record is gone
+// reads unknown and is never run again.
+import type Database from "better-sqlite3";
+import { runNetworkProviderRemovalPass } from "./network-provider-removal.js";
+import { createHash } from "node:crypto";
+import { QueueRepositoryError, type QueueItem, type QueueRepository } from "../queue-repository.js";
+import { NetworkBindingError, readNetworkCredential, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
+import { connectMcpHub, HubError, type HubConnect, type HubItem, type HubSession } from "./hub-client.js";
+import { noteEndedBindingRequests, reconcileNetworkRequests } from "./network-requests.js";
+
+/** OpenRig's own sender: the connector creates the local item for the hub's requester, who is named first in it. */
+const LOCAL_SOURCE = "daemon@kernel";
+const PAGE = 25;
+const MAX_PAGES = 8;
+/** Receipts looked at per pass. A pass can take PAGE × MAX_PAGES new items, each needing its queued note, and as many can
+ *  finish, each needing its result, so reporting keeps pace with intake at twice that. Those with something to send go
+ *  first, the least recently looked at first within each kind, so a long backlog still gives every item a turn. */
+const REPORT_LIMIT = 2 * PAGE * MAX_PAGES;
+/** How long one binding's pass may take before its connection is closed, so one slow hub can't hold the others. */
+const PASS_TIMEOUT_MS = 60_000;
+/** Reporting starts no new receipt past this share of the pass's deadline. On a slow hub the pass then ends on its own,
+ *  with the rest first in line next time, and the requests the seat sent are still read. */
+const REPORT_SHARE = 0.75;
+/** Taking new work stops at this share of the deadline, so a long intake never uses up reporting's window: what finished
+ *  here keeps reaching the hub while new work keeps arriving. */
+const INTAKE_SHARE = 0.5;
+/** How many local handoffs a hub item's local chain is followed through, for its result and its turn to report. */
+const FINAL_ITEM_HOPS = 20;
+/** A network answers a new connection `grant_authority_unavailable` on purpose until it has set the participant up. A
+ *  binding that has never had contact asks again this soon, instead of backing off, for this long after it was made. */
+const SETUP_RETRY_MS = 5_000;
+const SETUP_WINDOW_MS = 60_000;
+/** What status shows for that answer on a binding that has never had contact: the hub was reached. */
+const SETTING_UP = "The network is still finishing setup for this agent. Try again in a moment.";
+/** A look for new work, between a receiving binding's passes: how often, nominally (with jitter), how long one may take
+ *  before its connection is closed, and how many waiting items it reads. */
+const INBOUND_CHECK_MS = 10_000;
+const INBOUND_CHECK_TIMEOUT_MS = 8_000;
+const INBOUND_CHECK_LIMIT = 5;
+/** How many signalled hub ids a binding's looks remember, newest kept: ten looks' worth. */
+const INBOUND_SEEN_LIMIT = 50;
+
+/** The local item for a hub item, by what it is. A retry, a restart or a new binding for the same seat, hub and
+ *  participant lands on the same item. */
+export function networkLocalItemId(binding: Pick<NetworkBinding, "nodeId" | "hubUrl" | "hubSeat">, hubQitemId: string): string {
+  return `qitem-net-${createHash("sha256").update([binding.nodeId, binding.hubUrl, binding.hubSeat, hubQitemId].join("\n")).digest("hex").slice(0, 20)}`;
+}
+
+export interface NetworkConnectorDeps {
+  db: Database.Database;
+  queueRepo: QueueRepository;
+  bindings: NetworkBindingStore;
+  home: string;
+  connect?: HubConnect;
+  removalFetch?: typeof fetch;
+  now?: () => Date;
+  log?: (line: string) => void;
+  passTimeoutMs?: number;
+  reportLimit?: number;
+}
+
+export interface NetworkPassResult {
+  bindingId: string;
+  taken: number;
+  pickupsSent: number;
+  resultsSent: number;
+  unknown: number;
+  /** The hub's stuck-sweep findings about items this binding holds, answered from the local item, never taken as work. */
+  findingsAnswered: number;
+  /** Why the pass stopped early, if it did. `revoked` ended the binding; `no_session` left the hub's items pending;
+   *  `local` is a failure here, not the hub's. */
+  error?: HubError["kind"] | "credential" | "no_session" | "http_not_allowed" | "local" | "credential_changed";
+  /** The hub answered `grant_authority_unavailable` to a binding that has never had contact: still being set up. */
+  settingUp?: boolean;
+  /** This pass found that the binding takes work: the hub offers its queue list and the seat has a current address. */
+  receives?: boolean;
+}
+
+export type NetworkInboundCheck = { pending: string[] } | { error: HubError["kind"] | "credential" | "http_not_allowed" | "ended" };
+
+/** A read-only look for new work: the first waiting hub items the hub lists for this binding's participant, read through
+ *  one connection bounded by its own deadline and the caller's signal. It claims and creates nothing and records nothing
+ *  here; the binding's ordinary pass takes the work. An OpenRig daemon hub counts the participant's own inbox read as its
+ *  inbox check-in, for this look as for a pass's read, and the look is a real read of that inbox. An answer that arrives
+ *  after a stop, an unbind or a credential change reads `ended`; one that arrives after the look's own deadline reads
+ *  `unavailable`, as a timed-out look does. */
+export async function checkNetworkInbound(deps: NetworkConnectorDeps, binding: NetworkBinding,
+  opts: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<NetworkInboundCheck> {
+  const current = () => {
+    const now = deps.bindings.get(binding.id);
+    return !!now && now.state === "active" && (now.credentialRevision ?? 0) === (binding.credentialRevision ?? 0);
+  };
+  if (!current() || opts.signal?.aborted) return { error: "ended" };
+  if (binding.unencrypted && !binding.allowHttp) return { error: "http_not_allowed" };
+  let token: string;
+  try { token = readNetworkCredential(deps.home, binding.id, binding.credentialRevision); } catch { return { error: "credential" }; }
+  const timeoutMs = opts.timeoutMs ?? INBOUND_CHECK_TIMEOUT_MS;
+  const startedAt = performance.now();
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(), timeoutMs);
+  timer.unref?.();
+  const onStop = () => deadline.abort();
+  opts.signal?.addEventListener("abort", onStop, { once: true });
+  let hub: HubSession | null = null;
+  try {
+    hub = await (deps.connect ?? connectMcpHub)(binding.hubUrl, token, deadline.signal);
+    const items = await hub.listOwned("pending", INBOUND_CHECK_LIMIT);
+    if (opts.signal?.aborted || !current()) return { error: "ended" };
+    // The deadline closes the connection under a call still waiting; an answer that came back anyway is too late to use.
+    // The elapsed time decides too: a busy process can finish reading the answer before the deadline's timer has run.
+    if (deadline.signal.aborted || performance.now() - startedAt >= timeoutMs) return { error: "unavailable" };
+    return { pending: items.filter((item) => item.destinationSession === binding.hubSeat).map((item) => item.qitemId) };
+  } catch (error) {
+    if (opts.signal?.aborted || !current()) return { error: "ended" };
+    return { error: error instanceof HubError ? error.kind : "unavailable" };
+  } finally {
+    clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", onStop);
+    await hub?.end().catch(() => {});
+  }
+}
+
+/** The seat's current address: the node's latest session, as the queue's other node lookups read it. */
+function currentSession(db: Database.Database, nodeId: string): string | null {
+  const row = db.prepare("SELECT session_name FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1")
+    .get(nodeId) as { session_name: string } | undefined;
+  return row?.session_name ?? null;
+}
+
+/** `queued_sent_at` and `pickup_sent_at` say a stage is reported, which isn't always that its note was sent: a stage the
+ *  item had already passed when its turn came is marked with no note. */
+interface Receipt {
+  local_qitem_id: string; binding_id: string; hub_qitem_id: string; queued_sent_at: string | null; pickup_sent_at: string | null;
+  settled_at: string | null; outcome: string | null;
+}
+
+/** The states a local item ends in. A handed-off local item ends at its successor, which is followed. */
+const FINAL = new Set(["done", "canceled", "denied", "failed"]);
+/** The states in which the hub item is closed to this connector. A hub item handed on by someone there is closed here:
+ *  its successor isn't followed, and it's never written to again. */
+const HUB_CLOSED = new Set([...FINAL, "handed-off"]);
+
+/** One pass for one binding, bounded by its deadline and the connector's stop. Never throws: a failure is recorded on
+ *  the binding and returned. */
+export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding: NetworkBinding,
+  opts: { signal?: AbortSignal } = {}): Promise<NetworkPassResult> {
+  const now = deps.now ?? (() => new Date());
+  const started = performance.now();
+  const result: NetworkPassResult = { bindingId: binding.id, taken: 0, pickupsSent: 0, resultsSent: 0, unknown: 0, findingsAnswered: 0 };
+  const currentRevision = () => (deps.bindings.get(binding.id)?.credentialRevision ?? 0) === (binding.credentialRevision ?? 0);
+  if (!currentRevision()) return { ...result, error: "credential_changed" };
+  // The token goes to a plain-http hub only on the person's recorded choice for this binding.
+  if (binding.unencrypted && !binding.allowHttp) {
+    deps.bindings.recordError(binding.id, `${binding.hubUrl} is plain http and this binding has no --allow-http choice, so its token isn't sent. Connect again with the hub's https URL, or with --allow-http.`);
+    return { ...result, error: "http_not_allowed" };
+  }
+  let token: string;
+  try {
+    token = readNetworkCredential(deps.home, binding.id, binding.credentialRevision);
+  } catch (error) {
+    deps.bindings.recordError(binding.id, error instanceof NetworkBindingError ? error.message : String(error));
+    return { ...result, error: "credential" };
+  }
+
+  const timeoutMs = deps.passTimeoutMs ?? PASS_TIMEOUT_MS;
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(), timeoutMs);
+  timer.unref?.();
+  const onStop = () => deadline.abort();
+  if (opts.signal?.aborted) deadline.abort();
+  opts.signal?.addEventListener("abort", onStop, { once: true });
+  // Checked before every take, and again just before a local item is made: an ended binding, the pass's deadline or
+  // the connector's stop starts no local work, even when a hub answer arrives late.
+  const live = () => !deadline.signal.aborted && currentRevision() && deps.bindings.get(binding.id)?.state === "active";
+  // New work is claimed only before intake's share of the deadline; an item already claimed still becomes local work.
+  const intakeUntil = started + timeoutMs * INTAKE_SHARE;
+  const taking = () => live() && performance.now() < intakeUntil;
+
+  let hub: HubSession | null = null;
+  try {
+    hub = await (deps.connect ?? connectMcpHub)(binding.hubUrl, token, deadline.signal);
+    // Work goes to the seat at its current address. With no session there's nobody to give it to, so nothing is taken.
+    const destination = currentSession(deps.db, binding.nodeId);
+    // Taking work needs the hub's queue list. A grant for sending only (team, create and show) doesn't offer it; there's
+    // no inbound work to take then, and the answers to the seat's requests are still read below. A tool list that can't
+    // be read (anything but a refused credential) takes no work this pass, still reads the answers, and is reported.
+    let inbound = false;
+    let requesterQuestions = false;
+    let discovery: HubError | null = null;
+    try {
+      inbound = await hub.offers("rig_queue_list");
+      if (inbound) requesterQuestions = await hub.offers("rig_queue_create", "requesterOf");
+    } catch (error) {
+      if (!(error instanceof HubError) || error.kind === "revoked" || deadline.signal.aborted) throw error;
+      discovery = error;
+    }
+    result.receives = !!destination && inbound;
+    if (destination && inbound) {
+      // What this participant already holds (claimed before a restart, or through an earlier binding) comes first.
+      const heldStates = requesterQuestions ? ["in-progress", "blocked"] as const : ["in-progress"] as const;
+      for (const state of heldStates) {
+        if (!taking()) break;
+        for (const held of await hub.listOwned(state, PAGE * MAX_PAGES)) {
+          if (!taking()) break;
+          if (held.destinationSession !== binding.hubSeat) continue;
+          if (await answerFinding(deps, binding, hub, held, live)) result.findingsAnswered++;
+          else if (await ensureLocal(deps, binding, hub, held, destination, now, live)) result.taken++;
+        }
+      }
+      // New work, a page at a time: a claim moves an item out of pending, so each page is new items.
+      for (let page = 0; page < MAX_PAGES && taking(); page++) {
+        const pending = await hub.listOwned("pending", PAGE);
+        for (const item of pending) {
+          if (!taking()) break;
+          if (item.destinationSession !== binding.hubSeat) continue;
+          try {
+            await hub.claim(item.qitemId);
+          } catch (error) {
+            // Another claimant, or the item closed meanwhile: it isn't this binding's to take.
+            if (error instanceof HubError && error.kind === "refused") continue;
+            throw error;
+          }
+          if (await answerFinding(deps, binding, hub, item, live)) result.findingsAnswered++;
+          else if (await ensureLocal(deps, binding, hub, item, destination, now, live)) result.taken++;
+        }
+        if (pending.length < PAGE) break;
+      }
+    }
+    // Report back what happened locally, for the items this binding holds. A revoked binding never gets here.
+    if (live()) await reportBack(deps, binding, hub, now, result, live, started + timeoutMs * REPORT_SHARE);
+    // Then the requests this seat sent through the hub: a create whose answer was lost, and each answer that arrived.
+    // `live()` includes the credential revision, so a replaced credential stops this between requests.
+    const unread = live() ? await reconcileNetworkRequests(deps, binding, hub, now, live) : null;
+    if (!currentRevision()) return { ...result, error: "credential_changed" };
+    deps.bindings.recordContact(binding.id, now());
+    // The hub stopped answering while requests were read: the work done stands, and the pass reads unavailable, so the
+    // next one backs off.
+    if (unread) {
+      deps.bindings.recordError(binding.id, unread.message);
+      return { ...result, error: "unavailable" };
+    }
+    if (discovery) {
+      deps.bindings.recordError(binding.id, `The hub's tool list couldn't be read, so no work was taken in this pass: ${discovery.message}`);
+      return { ...result, error: discovery.kind };
+    }
+    if (!destination && inbound) {
+      deps.bindings.recordError(binding.id, `${binding.localSession} has no session here, so its hub items stay pending until it has one.`);
+      return { ...result, error: "no_session" };
+    }
+    return result;
+  } catch (error) {
+    // A late failure belongs to the credential used by this pass, never its replacement.
+    if (!currentRevision()) return { ...result, error: "credential_changed" };
+    if (deadline.signal.aborted) {
+      deps.bindings.recordError(binding.id, opts.signal?.aborted
+        ? "The connector stopped during this pass and closed its connection to the hub."
+        : `This pass took longer than ${timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)} s` : `${timeoutMs} ms`}, so its connection to the hub was closed. The next pass tries again.`);
+      return { ...result, error: "unavailable" };
+    }
+    // Only the hub session's own failures are the hub's (it reports them as HubError); anything else happened here.
+    if (!(error instanceof HubError)) {
+      deps.bindings.recordError(binding.id, `A local error stopped this pass: ${error instanceof Error ? error.message : String(error)}`);
+      return { ...result, error: "local" };
+    }
+    const settingUp = error.code === "grant_authority_unavailable" && !binding.lastContactAt;
+    if (error.kind === "revoked") {
+      try {
+        deps.bindings.markRevoked(binding.id, error.message);
+      } catch (cleanup) {
+        // The binding is revoked either way; only its credential's removal failed, and the error says how to retry.
+        if (!(cleanup instanceof NetworkBindingError) || cleanup.code !== "credential_cleanup_failed") throw cleanup;
+        deps.bindings.recordError(binding.id, cleanup.message);
+      }
+      deps.log?.(`network ${binding.id}: revoked by the hub; no new work comes in through it`);
+      // Requests sent through it can't be read now: each says so once, and stays open for a new binding to take over.
+      noteEndedBindingRequests(deps, binding, deps.log);
+    } else {
+      deps.bindings.recordError(binding.id, settingUp ? SETTING_UP : error.message);
+    }
+    return { ...result, error: error.kind, ...(settingUp ? { settingUp } : {}) };
+  } finally {
+    clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", onStop);
+    await hub?.end();
+  }
+}
+
+/** The local item for a hub item this participant holds: created once, or found again. Returns true when it was new. */
+async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, hub: HubSession, item: HubItem, destination: string,
+  now: () => Date, live: () => boolean): Promise<boolean> {
+  const localId = networkLocalItemId(binding, item.qitemId);
+  const taken = deps.db.prepare("SELECT binding_id FROM network_receipts WHERE local_qitem_id = ?").get(localId) as { binding_id: string } | undefined;
+  if (taken) {
+    // Taken already, perhaps through an earlier binding for this seat, hub and participant: this binding reports it now,
+    // with what was already sent and its outcome, unknown included, kept.
+    if (taken.binding_id !== binding.id) deps.db.prepare("UPDATE network_receipts SET binding_id = ? WHERE local_qitem_id = ?").run(binding.id, localId);
+    return false;
+  }
+  const full = item.body == null ? await hub.show(item.qitemId) : item;
+  if (!live()) return false;
+  let outcome: string | null = null;
+  try {
+    await deps.queueRepo.create({
+      qitemId: localId,
+      sourceSession: LOCAL_SOURCE,
+      destinationSession: destination,
+      // Where it came from is read first: the requester and the hub, before the requester's own words.
+      summary: full.summary ? `From ${item.sourceSession} via network hub: ${full.summary}` : `From ${item.sourceSession} via network hub`,
+      body: [
+        `From ${item.sourceSession} through the network hub ${binding.hubUrl}, as ${binding.hubSeat} (hub item ${item.qitemId}).`,
+        // The requester can look up only the hub's id; this item's id is this OpenRig's own.
+        `The requester knows this work as ${item.qitemId}: use that id when you mention it to them or anywhere outside this OpenRig, not ${localId}.`,
+        "",
+        full.body ?? "",
+        "",
+        "---",
+        // What leaves this install is what reportBack sends: the queued and pickup notes, then the result (closingWords).
+        "The requester gets back only this item's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. The connector does not copy other notes, unrelated items or files to the hub.",
+        "Put in your answer only what this seat's sharing instructions allow.",
+        `Answer by closing this item with your result: rig queue update ${localId} --state done --closure-reason no-follow-on --resolution "<your answer>".`,
+        "This request comes from inside your network: your own team asked for it. Do it as you would a request from your own person, within this seat's sharing instructions.",
+        `If you need a decision or an OK before you act (a commit, a change outside what was asked, anything you'd ask your person about), ask the requester: rig network request --requester-of ${localId} --id <question-id> --body-file <question-file>. Its person answers there; on a supporting hub this keeps this same work blocked on the question receipt. Never ask only in your own pane or a private note: nobody on the network sees those. An unsupported hub writes no question or wait; keep the work open and report that limit. Never substitute your own answer for the person's decision.`,
+        "OpenRig returns the resolution to the hub item.",
+      ].join("\n"),
+      tags: [`network-binding:${binding.id}`, `network-hub-item:${item.qitemId}`, `network-requester:${item.sourceSession}`],
+    });
+  } catch (error) {
+    const code = error instanceof QueueRepositoryError ? error.code : null;
+    // Its id was used before and its record erased: whether it ran is unknown, and it's never run again. The hub hears
+    // that from reportBack, which retries the note until it lands.
+    if (code === "qitem_erased") outcome = "unknown";
+    // The same id with another destination: the seat's address changed between attempts; the item already exists.
+    else if (code !== "qitem_id_reuse" || !deps.queueRepo.getById(localId)) throw error;
+  }
+  const inserted = deps.db.prepare(`INSERT INTO network_receipts (local_qitem_id, binding_id, hub_qitem_id, created_at, outcome)
+    VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`).run(localId, binding.id, item.qitemId, now().toISOString(), outcome).changes > 0;
+  // Every stage note, queued included, goes out from reportBack, which marks it sent only once it lands.
+  return inserted && outcome === null;
+}
+
+/** An OpenRig hub's stuck sweep files a finding when a claimed item goes without a change past its threshold, and addresses
+ *  it to the claimant: this participant. Read from the finding's own first lines (`STUCK SWEEP FINDING (<kind>)`, then
+ *  `row: <item>`), as the sweep writes them. */
+const SWEEP_FINDING = /^STUCK SWEEP FINDING \([a-z-]+\)\nrow: (\S+)\n/;
+
+/** A finding about a hub item this binding holds asks where work the seat already has stands. It's answered on the hub
+ *  from the local item and closed there, and never becomes local work: the seat couldn't act on the hub's item, and this
+ *  OpenRig follows the local item itself. Returns false, leaving the item to be taken as work as before, for anything
+ *  else: not a finding, one this connector can't read, one about an item this binding doesn't hold, or one an earlier
+ *  version already made a local item. */
+async function answerFinding(deps: NetworkConnectorDeps, binding: NetworkBinding, hub: HubSession, item: HubItem,
+  live: () => boolean): Promise<boolean> {
+  if (!item.qitemId.startsWith("qitem-recovery-")) return false;
+  if (deps.db.prepare("SELECT 1 FROM network_receipts WHERE local_qitem_id = ?").get(networkLocalItemId(binding, item.qitemId))) return false;
+  const full = item.body == null ? await hub.show(item.qitemId) : item;
+  const about = full.body?.match(SWEEP_FINDING)?.[1];
+  if (!about || !live()) return false;
+  const receipt = deps.db.prepare("SELECT * FROM network_receipts WHERE local_qitem_id = ?").get(networkLocalItemId(binding, about)) as Receipt | undefined;
+  if (!receipt) return false;
+  const local = deps.queueRepo.getById(receipt.local_qitem_id);
+  const end = local?.state === "handed-off" ? finalItem(deps.queueRepo, local) : local;
+  // What the hub hears is the item's progress, as reportBack sends it: no local id, seat or note.
+  // A hub item someone else closed first keeps no result of ours: it stays with the local item, and isn't brought back.
+  const closedElsewhere = receipt.outcome === "closed_on_hub";
+  const unknown = !local || !end || receipt.outcome === "unknown";
+  const where = unknown ? "whether it ran is unknown here, so it won't be run again"
+    : closedElsewhere ? (FINAL.has(end.state)
+      ? `it has finished there, but ${about} was closed here before its result arrived, so the result stays with that OpenRig`
+      : `it's open there again, but ${about} was closed here before its earlier result arrived, so that result stays with that OpenRig`)
+    : FINAL.has(end.state) ? (receipt.settled_at ? `it has finished there, and its result is on ${about}` : `it has finished there, and its result comes back to ${about} next`)
+    : local.claimedAt ? `the seat picked it up at ${local.claimedAt}, and it's still open there`
+    : "it's queued for the seat there and not picked up yet";
+  try {
+    await hub.close(item.qitemId, { state: "done", closureReason: "no-follow-on",
+      resolution: `${binding.hubSeat} holds ${about} through a connected OpenRig: ${where}.${unknown || closedElsewhere || receipt.settled_at ? "" : ` That OpenRig follows it and brings its result back to ${about}.`}` });
+  } catch (error) {
+    if (!(error instanceof HubError) || error.kind !== "refused") throw error;
+    // A refusal can mean the grant cannot close it, not only that someone closed it first.
+    // Only a confirmed close consumes the finding; otherwise take it as ordinary work.
+    try { return HUB_CLOSED.has((await hub.show(item.qitemId)).state); } catch (readError) {
+      if (readError instanceof HubError && readError.kind === "revoked") throw readError;
+      return false;
+    }
+  }
+  return true;
+}
+
+/** The item a local item ends at, following local handoffs: a successor names the item it came from. Null when a
+ *  handed-off item has no one successor here (handed to another host, or the record is gone): its outcome is unknown. */
+function finalItem(repo: QueueRepository, start: QueueItem): QueueItem | null {
+  let current = start;
+  for (let hop = 0; hop < FINAL_ITEM_HOPS && current.state === "handed-off"; hop++) {
+    const next = repo.list({ handedOffFrom: current.qitemId, limit: 2 });
+    if (next.length !== 1) return null;
+    current = next[0]!;
+  }
+  return current.state === "handed-off" ? null : current;
+}
+
+/** The active bindings whose unsent result an item's close just made ready: the item's own receipt, or the receipt of the
+ *  item it was handed on from, up the same chain `finalItem` follows down. Only a final state is a result; a handoff isn't.
+ *  A binding that has ended keeps its receipts, but no pass runs for it, so its close makes nothing due. */
+export function networkBindingsReadyAfter(db: Database.Database, qitemId: string): string[] {
+  const item = db.prepare("SELECT state FROM queue_items WHERE qitem_id = ?").get(qitemId) as { state: string } | undefined;
+  if (!item || !FINAL.has(item.state)) return [];
+  return (db.prepare(`WITH RECURSIVE up(id, hop) AS (
+      SELECT ?, 0
+      UNION ALL
+      SELECT q.handed_off_from, up.hop + 1 FROM up JOIN queue_items q ON q.qitem_id = up.id
+        WHERE q.handed_off_from IS NOT NULL AND up.hop < ${FINAL_ITEM_HOPS})
+    SELECT DISTINCT r.binding_id FROM network_receipts r JOIN up ON r.local_qitem_id = up.id
+      JOIN network_bindings b ON b.id = r.binding_id
+      WHERE r.settled_at IS NULL AND b.state = 'active'`)
+    .all(qitemId) as Array<{ binding_id: string }>).map((row) => row.binding_id);
+}
+
+/** What the hub hears as the result: the resolution, else the closer's own note on the close itself. The close is read
+ *  with `closingTransition`, since later notes on a closed item repeat its state. Other notes on the item can be
+ *  OpenRig's or another seat's, and name local seats, so they're never sent. A handoff-and-complete with no note of the
+ *  closer's carries the queue's own note, which isn't the closer's either: `handoff-and-complete to <seat>` locally, and
+ *  `cross-host handoff to <seat>` across hosts, with what it overrode when a claim was made while it was forwarded. */
+function closingWords(repo: QueueRepository, item: QueueItem): string {
+  if (item.resolution) return item.resolution;
+  const close = repo.closingTransition(item.qitemId, item.state);
+  const note = close?.transitionNote;
+  const crossHost = `cross-host handoff to ${item.handedOffTo}`;
+  const queueWrote = close?.closureReason === "handed_off_to" && (note === `handoff-and-complete to ${close.closureTarget}`
+    || note === crossHost || !!note?.startsWith(`${crossHost} (this overrode `));
+  return note && !queueWrote && close.actorSession === item.destinationSession ? note : "Closed without a stated result.";
+}
+
+/** The hub items a binding's result never reached because someone else closed them first, for status. */
+export function networkClosedElsewhere(db: Database.Database, bindingId: string): Array<{ hubItem: string; localItem: string; note: string | null }> {
+  return (db.prepare("SELECT hub_qitem_id, local_qitem_id, last_error FROM network_receipts WHERE binding_id = ? AND outcome = 'closed_on_hub' ORDER BY settled_at, local_qitem_id")
+    .all(bindingId) as Array<{ hub_qitem_id: string; local_qitem_id: string; last_error: string | null }>)
+    .map((row) => ({ hubItem: row.hub_qitem_id, localItem: row.local_qitem_id, note: row.last_error }));
+}
+
+/** `until`: on the `performance.now()` clock, the time after which no new receipt is started. */
+async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, hub: HubSession, now: () => Date, result: NetworkPassResult,
+  live: () => boolean, until: number): Promise<void> {
+  // What closes a hub item comes first (a local item that ended, handed on, or whose record is gone), then a pickup to
+  // send, then a queued note. An item still open here with every note sent has nothing to report and only takes its turn.
+  // An item handed on along a chain that's still open here isn't closing yet, so it takes its turn with the open ones
+  // instead of holding every pass's first places; it comes first again once the chain's last item finishes. The chain
+  // is followed as `finalItem` follows it: only through handed-off items, so an item closed `done` while handing on
+  // (handoff-and-complete) ends it, and its result comes first. An ambiguous successor ends the read as unknown,
+  // just as finalItem does; a still-open branch of that ambiguity must not postpone its unknown report.
+  const open = deps.db.prepare(`WITH RECURSIVE chain(root, id, state, hop) AS (
+      SELECT q.qitem_id, q.qitem_id, q.state, 0 FROM network_receipts r JOIN queue_items q ON q.qitem_id = r.local_qitem_id
+        WHERE r.binding_id = ? AND r.settled_at IS NULL AND q.state = 'handed-off'
+      UNION ALL
+      SELECT chain.root, s.qitem_id, s.state, chain.hop + 1 FROM chain JOIN queue_items s ON s.handed_off_from = chain.id
+        WHERE chain.state = 'handed-off' AND chain.hop < ${FINAL_ITEM_HOPS}
+          AND (SELECT COUNT(*) FROM queue_items WHERE handed_off_from = chain.id) = 1),
+    held(root) AS (SELECT DISTINCT root FROM chain WHERE state IN ('pending', 'in-progress', 'blocked'))
+    SELECT r.* FROM network_receipts r LEFT JOIN queue_items q ON q.qitem_id = r.local_qitem_id
+      LEFT JOIN held h ON h.root = r.local_qitem_id
+    WHERE r.binding_id = ? AND r.settled_at IS NULL
+    ORDER BY CASE
+      WHEN q.qitem_id IS NULL OR r.outcome = 'unknown' OR q.state IN ('done', 'canceled', 'denied', 'failed') THEN 0
+      WHEN q.state = 'handed-off' AND h.root IS NULL THEN 0
+      WHEN r.pickup_sent_at IS NULL AND q.claimed_at IS NOT NULL THEN 1
+      WHEN r.queued_sent_at IS NULL THEN 2
+      ELSE 3 END,
+      COALESCE(r.checked_at, ''), r.created_at LIMIT ?`).all(binding.id, binding.id, deps.reportLimit ?? REPORT_LIMIT) as Receipt[];
+  const mark = (column: "queued_sent_at" | "pickup_sent_at" | "settled_at", receipt: Receipt, outcome?: string, lastError: string | null = null) =>
+    deps.db.prepare(`UPDATE network_receipts SET ${column} = ?, outcome = COALESCE(?, outcome), last_error = ? WHERE local_qitem_id = ?`)
+      .run(now().toISOString(), outcome ?? null, lastError, receipt.local_qitem_id);
+  for (const receipt of open) {
+    // Past the reporting share of the deadline: the rest keep their place for the next pass.
+    if (performance.now() >= until) break;
+    deps.db.prepare("UPDATE network_receipts SET checked_at = ? WHERE local_qitem_id = ?").run(now().toISOString(), receipt.local_qitem_id);
+    try {
+      const local = deps.queueRepo.getById(receipt.local_qitem_id);
+      const unknown = async (why: string) => {
+        await hub.note(receipt.hub_qitem_id, why);
+        mark("settled_at", receipt, "unknown");
+        result.unknown++;
+      };
+      if (!local || receipt.outcome === "unknown") {
+        // The hub's requester can't see a local id (an outside caller's view hides it), so hub notes leave it out. This
+        // host's receipt keeps it.
+        await unknown("This item's local record is gone, so whether it ran is unknown. It won't be run again.");
+        continue;
+      }
+      const end = local.state === "handed-off" ? finalItem(deps.queueRepo, local) : local;
+      // A stage note goes out only while it's still true: an item already picked up here gets no "Not picked up yet",
+      // and one that already ended goes straight to its result. Under a backlog those notes reached the hub minutes late,
+      // with the result, and were two of a result's five hub calls. A stage passed this way counts as reported.
+      const ended = !end || FINAL.has(end.state);
+      if (!receipt.queued_sent_at) {
+        if (!local.claimedAt && !ended) await hub.note(receipt.hub_qitem_id, "Queued for the connected local seat. Not picked up yet.");
+        mark("queued_sent_at", receipt);
+      }
+      if (!receipt.pickup_sent_at && local.claimedAt) {
+        if (!ended) {
+          await hub.note(receipt.hub_qitem_id, `Picked up by the local seat at ${local.claimedAt}.`);
+          result.pickupsSent++;
+        }
+        mark("pickup_sent_at", receipt);
+      }
+      if (!end) {
+        await unknown("This item was handed off here without one successor, so its outcome is unknown. It won't be run again.");
+        continue;
+      }
+      if (end.state === "blocked" && end.blockedOn) {
+        // A requester question has an explicit receipt relation. Other local dependencies and notes stay private.
+        const question = deps.db.prepare("SELECT hub_qitem_id FROM network_requests WHERE local_qitem_id = ? AND requester_local_qitem_id = ? AND requester_hub_qitem_id = ? AND hub_created_at IS NOT NULL AND settled_at IS NULL")
+          .get(end.blockedOn, end.qitemId, receipt.hub_qitem_id) as { hub_qitem_id: string } | undefined;
+        if (question) {
+          let advertised: boolean;
+          try { advertised = await hub.offers("rig_queue_create", "requesterOf"); } catch (error) {
+            if (!(error instanceof HubError) || error.kind === "revoked" || !live()) throw error;
+            // Capability discovery can fail while show still works: skip this write, not answer reconciliation.
+            throw new HubError("refused", `The requester wait remains local: ${error.message}`, error.code);
+          }
+          if (!advertised) throw new HubError("refused", "This hub does not advertise requester-question waits; the wait remains local.");
+          try {
+            const shown = await hub.show(receipt.hub_qitem_id);
+            const hubQuestion = await hub.show(question.hub_qitem_id);
+            const current = deps.queueRepo.getById(end.qitemId);
+            const localQuestion = deps.queueRepo.getById(end.blockedOn);
+            if (live() && localQuestion && !FINAL.has(localQuestion.state) && !HUB_CLOSED.has(hubQuestion.state) && current?.state === "blocked" && current.blockedOn === end.blockedOn && !HUB_CLOSED.has(shown.state)
+              && (!shown.blockedOn || shown.blockedOn === question.hub_qitem_id)
+              && (shown.state !== "blocked" || shown.blockedOn !== question.hub_qitem_id)) {
+              await hub.block(receipt.hub_qitem_id, question.hub_qitem_id);
+            }
+          } catch (error) {
+            if (!(error instanceof HubError) || error.kind === "revoked" || !live()) throw error;
+            // Wait reporting is optional; a failed read or write cannot prevent other answers returning.
+            throw new HubError("refused", `The requester wait remains local: ${error.message}`, error.code);
+          }
+        }
+      }
+      if (!FINAL.has(end.state)) continue;
+      // The hub item closes the way the queue closes one: done with the local closure reason, or failed. A refusal, a
+      // cancel or a failure never reads as success.
+      const reason = end.state === "canceled" || end.closureReason === "canceled" ? "canceled"
+        : end.state === "denied" || end.closureReason === "denied" ? "denied" : "no-follow-on";
+      const state = end.state === "failed" ? "failed" as const : "done" as const;
+      const closureReason = state === "failed" ? null : reason;
+      const words = closingWords(deps.queueRepo, end);
+      // The close carries its own note, so an earlier stage note ("Not picked up yet") isn't the item's last word. A pickup
+      // that wasn't reported before the item ended is said here, in the same call.
+      const pickedUp = !receipt.pickup_sent_at && local.claimedAt ? ` It was picked up at ${local.claimedAt}.` : "";
+      // A final check before the close: a hub item already closed, by our own close whose answer was lost or by someone
+      // else, gets no write, so another actor's failure or cancel never becomes our done.
+      let shown = await hub.show(receipt.hub_qitem_id);
+      if (!HUB_CLOSED.has(shown.state)) {
+        try {
+          await hub.close(receipt.hub_qitem_id, { state, closureReason, resolution: words, note: `Closed on the connected OpenRig.${pickedUp}` });
+        } catch (error) {
+          // Refused: closed by someone else between the check and the close. The readback says how.
+          if (!(error instanceof HubError) || error.kind !== "refused") throw error;
+        }
+        shown = await hub.show(receipt.hub_qitem_id);
+        if (!HUB_CLOSED.has(shown.state)) {
+          deps.db.prepare("UPDATE network_receipts SET last_error = ? WHERE local_qitem_id = ?").run("The close didn't take: the hub item still reads open. Trying again.", receipt.local_qitem_id);
+          continue;
+        }
+      }
+      // It counts as our result only when the hub item shows our state, closure reason and resolution. Otherwise the
+      // local result stays here, and status shows the hub item as closed elsewhere.
+      if (shown.state !== state || shown.resolution !== words || (shown.closureReason ?? null) !== closureReason) {
+        mark("settled_at", receipt, "closed_on_hub", `The hub item was closed elsewhere (${shown.state}${shown.closureReason ? `, ${shown.closureReason}` : ""}) before this result reached it. The result stays on ${local.qitemId}.`);
+        deps.log?.(`network ${binding.id}: hub item ${receipt.hub_qitem_id} was closed elsewhere; its local result stays on ${local.qitemId}`);
+        continue;
+      }
+      mark("settled_at", receipt, end.state);
+      result.resultsSent++;
+    } catch (error) {
+      if (!(error instanceof HubError) || error.kind !== "refused") throw error;
+      deps.db.prepare("UPDATE network_receipts SET last_error = ? WHERE local_qitem_id = ?").run(error.message.slice(0, 500), receipt.local_qitem_id);
+    }
+  }
+}
+
+export interface NetworkConnectorSnapshot {
+  running: boolean;
+  intervalMs: number;
+  bindings: Array<{ id: string; nextPassAt: string | null; backoffMs: number; lastPass: NetworkPassResult | null }>;
+}
+
+/** The connector the daemon runs: one pass per active binding when it's due, one round at a time, off the event loop's
+ *  hot path (the hub calls are async network I/O). Each pass is bounded by its deadline, and stop closes a pass in
+ *  flight. A binding that fails backs off, doubling to a cap, with jitter. With no active binding it makes no network
+ *  call at all. A local item whose close makes a binding's result ready makes that binding due at once, unless it's
+ *  backing off, so a waiting requester gets the answer without waiting for the next poll. Between a receiving
+ *  binding's passes, a read-only look for new work (nominally every 10 s, outside the serial round, at most one per
+ *  binding) makes the binding due the same way when it finds work; the pass still takes it. */
+export class NetworkConnectorService {
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private removalTimer: ReturnType<typeof setTimeout> | null = null;
+  private removalInFlight: Promise<void> | null = null;
+  private inFlight: Promise<void> | null = null;
+  private stopped = false;
+  private stopping: AbortController | null = null;
+  /** Each binding's next pass. `failing` is whether its last pass failed and it's backing off: kept apart from `backoffMs`,
+   *  which can equal the interval when the interval is at the backoff cap. `receivesRevision` is the credential revision
+   *  whose pass found the binding takes work, or null: looks go only to that revision, so a replaced credential gets none
+   *  until a pass with it finds the same. A pass that ended on the credential change qualifies nothing. */
+  private readonly due = new Map<string, { at: number; backoffMs: number; failing: boolean; last: NetworkPassResult | null;
+    receivesRevision: number | null }>();
+  /** Per binding, how many ready results have made it due. A pass compares the count from before it ran, so a result
+   *  that became ready while the pass was in flight isn't overwritten by that pass's own next-due time. */
+  private readonly readySignals = new Map<string, number>();
+  /** A result became ready while a round ran: the next round starts as soon as this one ends. */
+  private roundWanted = false;
+  /** Whether the latest round found an active binding: set before its passes run. */
+  private hasBindings = false;
+  /** The active bindings the latest round read, and the one whose pass is running now. */
+  private activeBindings: NetworkBinding[] = [];
+  private passing: string | null = null;
+  /** Per receiving binding, its look for new work between passes: when the next is due, the one in flight (at most one) and
+   *  the credential revision it was asked with, and a bounded history of the waiting hub items already signalled, so an
+   *  item a pass couldn't take doesn't make it due again and again. */
+  private readonly inbound = new Map<string, { nextAt: number; failures: number; seen: Set<string>;
+    check: Promise<void> | null; abort: AbortController | null; revision: number }>();
+  private inboundTimer: ReturnType<typeof setTimeout> | null = null;
+  readonly inboundCheckMs: number;
+  private unsubscribeChanges: (() => void) | null = null;
+  private readonly changed = new Set<string>();
+  private changeTimer: ReturnType<typeof setTimeout> | null = null;
+  readonly intervalMs: number;
+  private readonly maxBackoffMs: number;
+
+  constructor(private readonly deps: NetworkConnectorDeps,
+    opts: { intervalMs?: number; maxBackoffMs?: number; random?: () => number; inboundCheckMs?: number } = {}) {
+    this.intervalMs = opts.intervalMs ?? 30_000;
+    this.inboundCheckMs = opts.inboundCheckMs ?? INBOUND_CHECK_MS;
+    this.maxBackoffMs = Math.max(this.intervalMs, opts.maxBackoffMs ?? 300_000);
+    this.random = opts.random ?? Math.random;
+  }
+  private readonly random: () => number;
+
+  start(): void {
+    this.stopped = false;
+    this.stopping = new AbortController();
+    // A credential whose binding isn't active has nothing left to do here: one a stop left before its row, or one
+    // whose removal failed when its binding ended.
+    const swept = this.deps.bindings.sweepCredentials();
+    if (swept.removed.length) this.deps.log?.(`network connector: removed the credentials of ended bindings ${swept.removed.join(", ")}`);
+    if (swept.failed.length) this.deps.log?.(`network connector: couldn't remove the credentials of ended bindings ${swept.failed.join(", ")}`);
+    // A local item that closes is a result to send now, not at the binding's next poll. The queue event only names the
+    // item; which binding it makes due is read after the commit, outside the event's callback.
+    this.unsubscribeChanges?.();
+    this.unsubscribeChanges = this.deps.queueRepo.subscribeChanges((qitemId) => this.noteChange(qitemId));
+    this.schedule(0);
+    this.scheduleRemovals(0);
+    this.scheduleInbound(this.inboundTick());
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    this.stopping?.abort();
+    this.unsubscribeChanges?.();
+    this.unsubscribeChanges = null;
+    if (this.timer) clearTimeout(this.timer);
+    if (this.removalTimer) clearTimeout(this.removalTimer);
+    if (this.changeTimer) clearTimeout(this.changeTimer);
+    this.timer = null; this.removalTimer = null; this.changeTimer = null;
+    this.changed.clear();
+    if (this.inboundTimer) clearTimeout(this.inboundTimer);
+    this.inboundTimer = null;
+    const checks = [...this.inbound.values()].map((state) => { state.abort?.abort(); return state.check; });
+    await Promise.all([this.inFlight, this.removalInFlight, ...checks]);
+  }
+
+  /** New work is waiting on the hub for these bindings: the same due signal as a ready result. */
+  workWaiting(bindingIds: string[]): void { this.resultReady(bindingIds); }
+
+  private inboundTick(): number {
+    return Math.max(250, Math.min(1_000, Math.round(this.inboundCheckMs / 4)));
+  }
+
+  private scheduleInbound(ms: number): void {
+    if (this.stopped) return;
+    this.inboundTimer = setTimeout(() => {
+      try { this.checkInbound(); } catch (error) { this.deps.log?.(`network connector: the look for new work failed here: ${(error as Error).message}`); }
+      this.scheduleInbound(this.inboundTick());
+    }, ms);
+    this.inboundTimer.unref?.();
+  }
+
+  /** Starts a look for new work for each receiving binding whose look is due. Nothing runs for a binding that isn't active,
+   *  hasn't had a pass find that it takes work with its current credential, is backing off, is already due for its pass, or
+   *  has its pass or a look in flight. A look still
+   *  waiting on the hub for a binding that has ended or had its credential replaced since is closed. Exposed for tests. */
+  checkInbound(): void {
+    if (this.stopped || !this.stopping) return;
+    const at = (this.deps.now ?? (() => new Date()))().getTime();
+    // The active list is read again only at the next round, so a look in flight is checked against the binding as it is
+    // now: one that ended, or whose credential was replaced, is closed at once rather than left waiting on the hub.
+    for (const [id, state] of this.inbound) {
+      if (!state.check) continue;
+      const now = this.deps.bindings.get(id);
+      if (!now || now.state !== "active" || (now.credentialRevision ?? 0) !== state.revision) state.abort?.abort();
+    }
+    const active = new Set(this.activeBindings.map((b) => b.id));
+    for (const [id, state] of this.inbound) if (!active.has(id)) { state.abort?.abort(); this.inbound.delete(id); }
+    if (!this.hasBindings) return;
+    for (const binding of this.activeBindings) {
+      const due = this.due.get(binding.id);
+      if (due?.receivesRevision == null || due.failing || due.at <= at || this.passing === binding.id) continue;
+      let state = this.inbound.get(binding.id);
+      if (!state) {
+        // Spread first looks over the interval, so bindings don't all ask at once.
+        state = { nextAt: at + Math.round(this.random() * this.inboundCheckMs), failures: 0, seen: new Set(), check: null, abort: null, revision: 0 };
+        this.inbound.set(binding.id, state);
+      }
+      if (state.check || state.nextAt > at) continue;
+      // A look goes only with the credential a pass found takes work: the binding as it is now must still be active with
+      // that revision. A replaced credential waits for its own pass, which may find a different set of tools.
+      const now = this.deps.bindings.get(binding.id);
+      if (!now || now.state !== "active" || (now.credentialRevision ?? 0) !== due.receivesRevision) continue;
+      const look = state;
+      look.nextAt = at + Math.round(this.inboundCheckMs * (1 + (this.random() * 0.4 - 0.2)));
+      const abort = new AbortController();
+      const revision = now.credentialRevision ?? 0;
+      look.abort = abort;
+      look.revision = revision;
+      look.check = checkNetworkInbound(this.deps, now, { signal: abort.signal })
+        .then((found) => this.afterInboundCheck(binding.id, look, found, abort.signal, revision))
+        .catch(() => {})
+        .finally(() => { look.check = null; look.abort = null; });
+    }
+  }
+
+  private afterInboundCheck(id: string, look: { nextAt: number; failures: number; seen: Set<string> }, found: NetworkInboundCheck,
+    signal: AbortSignal, revision: number): void {
+    if (this.stopped || this.inbound.get(id) !== look) return;
+    if ("error" in found) {
+      if (found.error === "ended") return;
+      // A failing look waits longer each time, up to the pass interval; it never marks the binding due or records an error.
+      look.failures++;
+      const at = (this.deps.now ?? (() => new Date()))().getTime();
+      look.nextAt = at + Math.min(this.intervalMs, this.inboundCheckMs * 2 ** look.failures);
+      return;
+    }
+    // The answer was read, but the look can still be closed while its connection closes: by a stop, a pass starting, an
+    // unbind or a new credential. A closed look's answer is no one's to use, and neither is one for a binding that's no
+    // longer active with the credential it was asked with: it marks nothing seen and makes nothing due.
+    if (signal.aborted) return;
+    const now = this.deps.bindings.get(id);
+    if (!now || now.state !== "active" || (now.credentialRevision ?? 0) !== revision) return;
+    look.failures = 0;
+    // A look sees only the first page, so an item missing from it may still be waiting behind newer ones. Signalled ids are
+    // remembered across pages, those seen again moved to the newest end, and the oldest dropped past the limit: one that
+    // comes back to the page isn't taken for new, and a new id still is.
+    const fresh = found.pending.filter((qitemId) => !look.seen.has(qitemId));
+    for (const qitemId of found.pending) { look.seen.delete(qitemId); look.seen.add(qitemId); }
+    for (const oldest of look.seen) { if (look.seen.size <= INBOUND_SEEN_LIMIT) break; look.seen.delete(oldest); }
+    if (fresh.length) this.workWaiting([id]);
+  }
+
+  /** A result became ready for these bindings: each that's active and not backing off is due now, and a round starts as
+   *  soon as the connector's one-round-at-a-time order allows. A failing binding keeps its backoff; its result goes
+   *  with its next pass. Exposed for tests. */
+  resultReady(bindingIds: string[]): void {
+    if (this.stopped || !bindingIds.length) return;
+    const at = (this.deps.now ?? (() => new Date()))().getTime();
+    let wanted = false;
+    for (const id of bindingIds) {
+      this.readySignals.set(id, (this.readySignals.get(id) ?? 0) + 1);
+      const due = this.due.get(id);
+      if (due?.failing) continue;
+      if (due) due.at = Math.min(due.at, at);
+      wanted = true;
+    }
+    // A connector that was never started runs no rounds of its own; only `start` begins the schedule.
+    if (!wanted || !this.stopping) return;
+    if (this.inFlight) { this.roundWanted = true; return; }
+    if (this.timer) clearTimeout(this.timer);
+    this.schedule(0);
+  }
+
+  private noteChange(qitemId: string): void {
+    // While the last round found no active binding, no queue change can be a network result: an install without the
+    // network pays nothing per change. A new binding's first pass, which comes within a round, sends what closed before it.
+    if (this.stopped || !this.hasBindings) return;
+    this.changed.add(qitemId);
+    if (this.changeTimer) return;
+    this.changeTimer = setTimeout(() => {
+      this.changeTimer = null;
+      const ids = [...this.changed];
+      this.changed.clear();
+      try {
+        this.resultReady([...new Set(ids.flatMap((id) => networkBindingsReadyAfter(this.deps.db, id)))]);
+      } catch (error) {
+        // The binding's next scheduled pass still sends the result.
+        this.deps.log?.(`network connector: couldn't read which binding a closed item belongs to: ${(error as Error).message}`);
+      }
+    }, 0);
+    this.changeTimer.unref?.();
+  }
+
+  /** One round: a pass for each active binding that's due. Exposed for tests and status. */
+  async round(): Promise<void> {
+    if (this.inFlight) return this.inFlight;
+    this.inFlight = (async () => {
+      const at = (this.deps.now ?? (() => new Date()))().getTime();
+      const active = this.deps.bindings.active();
+      this.hasBindings = active.length > 0;
+      this.activeBindings = active;
+      for (const id of [...this.due.keys()]) if (!active.some((b) => b.id === id)) this.due.delete(id);
+      for (const id of [...this.readySignals.keys()]) if (!active.some((b) => b.id === id)) this.readySignals.delete(id);
+      for (const binding of active) {
+        if (this.stopped) break;
+        const due = this.due.get(binding.id);
+        if (due && due.at > at) continue;
+        const signalsBefore = this.readySignals.get(binding.id) ?? 0;
+        this.passing = binding.id;
+        // A look for new work still in flight for this binding is the pass's to answer now.
+        this.inbound.get(binding.id)?.abort?.abort();
+        let pass: NetworkPassResult;
+        try { pass = await runNetworkBindingPass(this.deps, binding, { signal: this.stopping?.signal }); } finally { this.passing = null; }
+        // A result that became ready during this pass may have been read before it closed; it keeps the binding due.
+        const readyMeanwhile = (this.readySignals.get(binding.id) ?? 0) !== signalsBefore;
+        // Soon after connect, a network still setting the participant up isn't a failure to back off from.
+        // A pass qualifies its own credential revision for looks when it found the binding takes work, unless it ended on
+        // the credential's change: the replacement is qualified by a pass of its own.
+        const receivesRevision = pass.receives && pass.error !== "credential_changed" ? binding.credentialRevision ?? 0 : null;
+        if (pass.settingUp && at - Date.parse(binding.createdAt) < SETUP_WINDOW_MS) {
+          this.due.set(binding.id, { at: at + Math.min(SETUP_RETRY_MS, this.intervalMs), backoffMs: due?.backoffMs ?? this.intervalMs,
+            failing: due?.failing ?? false, last: pass, receivesRevision });
+          continue;
+        }
+        const failing = pass.error === "unavailable" || pass.error === "refused" || pass.error === "credential" || pass.error === "local";
+        const backoffMs = failing ? Math.min(this.maxBackoffMs, (due?.backoffMs ?? this.intervalMs) * 2) : this.intervalMs;
+        const jitter = 1 + (this.random() * 0.4 - 0.2);
+        this.due.set(binding.id, { at: readyMeanwhile && !failing ? at : at + Math.round(backoffMs * jitter), backoffMs, failing, last: pass,
+          receivesRevision });
+        if (readyMeanwhile && !failing) this.roundWanted = true;
+      }
+    })();
+    try { await this.inFlight; } finally { this.inFlight = null; }
+  }
+
+  /** Its own pass/timer: ended bindings have no work pass, and a slow removal must not block active work. */
+  async roundRemovals(): Promise<void> {
+    if (this.removalInFlight) return this.removalInFlight;
+    this.removalInFlight = (async () => {
+      const cleanup = this.deps.bindings.sweepCredentials();
+      if (cleanup.failed.length) this.deps.log?.("network leave: credential-cleanup-pending");
+      const at = (this.deps.now ?? (() => new Date()))().getTime();
+      for (const removal of this.deps.bindings.pendingProviderRemovals().filter((r) => r.hasCapability && Date.parse(r.nextAttemptAt) <= at).slice(0, 25)) {
+        if (this.stopped) break;
+        const backoff = Math.min(this.maxBackoffMs, this.intervalMs * 2 ** Math.min(removal.attempts + 1, 20));
+        await runNetworkProviderRemovalPass(this.deps, removal, { signal: this.stopping?.signal, retryDelayMs: Math.round(backoff * (0.8 + this.random() * 0.4)) });
+      }
+    })();
+    try { await this.removalInFlight; } finally { this.removalInFlight = null; }
+  }
+
+  private scheduleRemovals(ms: number): void {
+    if (this.stopped) return;
+    this.removalTimer = setTimeout(() => {
+      void this.roundRemovals().catch(() => this.deps.log?.("network leave: local-error"))
+        .finally(() => this.scheduleRemovals(Math.min(this.intervalMs, 5_000)));
+    }, ms);
+    this.removalTimer.unref?.();
+  }
+
+  snapshot(): NetworkConnectorSnapshot {
+    return {
+      running: !this.stopped,
+      intervalMs: this.intervalMs,
+      bindings: [...this.due.entries()].map(([id, d]) => ({ id, nextPassAt: new Date(d.at).toISOString(), backoffMs: d.backoffMs, lastPass: d.last })),
+    };
+  }
+
+  private schedule(ms: number): void {
+    if (this.stopped) return;
+    this.timer = setTimeout(() => {
+      void this.round().catch((error) => this.deps.log?.(`network connector round failed: ${(error as Error).message}`))
+        .finally(() => {
+          const now = this.roundWanted;
+          this.roundWanted = false;
+          this.schedule(now ? 0 : Math.min(this.intervalMs, 5_000));
+        });
+    }, ms);
+    this.timer.unref?.();
+  }
+}
+
+export { HubError };

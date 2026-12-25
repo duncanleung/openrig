@@ -16,6 +16,7 @@ import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
 import { CheckpointStore } from "../src/domain/checkpoint-store.js";
 import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import { RestoreOrchestrator } from "../src/domain/restore-orchestrator.js";
+import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
 import { ClaudeCodeAdapter, type ClaudeAdapterFsOps } from "../src/adapters/claude-code-adapter.js";
 import type { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import type { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
@@ -39,7 +40,8 @@ function mockTmux() {
     capturePaneContent: vi.fn(async () => "Claude Code\n>"),
     listSessions: vi.fn(async () => []),
     listWindows: vi.fn(async () => []),
-    listPanes: vi.fn(async () => []),
+    listPanes: vi.fn(async () => [{ id: "%1", index: 0, cwd: "/project", width: 80, height: 24, active: true }]),
+    getPanePid: vi.fn(async () => 4242),
   };
 }
 
@@ -166,6 +168,29 @@ describe("env: reaches the seats from a rig spec", () => {
     f.db.close();
   });
 
+  it("a runtime home that isn't an absolute path doesn't reach the seat's terminal; an absolute one does", async () => {
+    const f = fixture();
+    f.yaml = f.yaml
+      .replace("          MEMBER_ONLY: member\n", "          MEMBER_ONLY: member\n          CLAUDE_CONFIG_DIR: relative-claude\n")
+      .replace("  RIG_ONLY: rig\n", "  RIG_ONLY: rig\n  CODEX_HOME: /homes/rig-codex\n");
+    await launch(f);
+    expect(envOf(f, "dev-impl")).not.toHaveProperty("CLAUDE_CONFIG_DIR", "relative-claude");
+    expect(envOf(f, "dev-impl").OPENRIG_SEAT_ENV_KEYS?.split(",")).not.toContain("CLAUDE_CONFIG_DIR");
+    expect(envOf(f, "dev-impl")).toMatchObject({ MEMBER_ONLY: "member", CODEX_HOME: "/homes/rig-codex" });
+    expect(envOf(f, "dev-plain")).toMatchObject({ CODEX_HOME: "/homes/rig-codex" });
+    f.db.close();
+  });
+
+  it("a one-off CODEX_HOME or CLAUDE_CONFIG_DIR isn't applied; other one-off values are", async () => {
+    const f = fixture();
+    await launch(f, { env: { CODEX_HOME: "/homes/one-off", CLAUDE_CONFIG_DIR: "/homes/one-off-claude", EXTRA: "1" } });
+    expect(envOf(f, "dev-impl")).toMatchObject({ EXTRA: "1" });
+    expect(envOf(f, "dev-impl")).not.toHaveProperty("CODEX_HOME", "/homes/one-off");
+    expect(envOf(f, "dev-impl")).not.toHaveProperty("CLAUDE_CONFIG_DIR", "/homes/one-off-claude");
+    expect(envOf(f, "dev-impl").OPENRIG_SEAT_ENV_KEYS?.split(",")).not.toContain("CODEX_HOME");
+    f.db.close();
+  });
+
   it("rig up --env wins over the spec for this launch", async () => {
     const f = fixture();
     await launch(f, { env: { SHARED: "from-flag", EXTRA: "1" } });
@@ -233,6 +258,45 @@ describe("env: survives restore", () => {
     expect(envOf(s2, "dev-impl")).toMatchObject({ SHARED: "from-member", RIG_ONLY: "rig", MEMBER_ONLY: "member" });
     expect(envOf(s2, "dev-impl")).not.toHaveProperty("EXTRA");
     expect(envOf(s2, "dev-plain")).toMatchObject({ SHARED: "from-rig", RIG_ONLY: "rig" });
+    db2.close();
+  });
+
+  it("a restore from a snapshot taken before rig seat set-env launches the seat with the saved edit (#4273)", async () => {
+    const f = fixture();
+    const rigId = await launch(f);
+    for (const node of f.rigRepo.getRig(rigId)!.nodes) {
+      const session = f.sessionRegistry.getSessionsForRig(rigId).find((s) => s.nodeId === node.id)!;
+      f.sessionRegistry.updateStatus(session.id, "running");
+      f.db.prepare("UPDATE sessions SET resume_type = NULL, resume_token = NULL WHERE node_id = ?").run(node.id);
+    }
+    const snapshotRepo = new SnapshotRepository(f.db);
+    const checkpointStore = new CheckpointStore(f.db);
+    const snap = new SnapshotCapture({ db: f.db, rigRepo: f.rigRepo, sessionRegistry: f.sessionRegistry, eventBus: f.eventBus, snapshotRepo, checkpointStore })
+      .captureSnapshot(rigId, "manual");
+    const lifecycle = new SeatLifecycleService({ db: f.db, rigRepo: f.rigRepo, sessionRegistry: f.sessionRegistry, eventBus: f.eventBus,
+      tmuxAdapter: { probeSession: async () => ({ state: "present" }) } as unknown as TmuxAdapter });
+    expect(await lifecycle.setEnv({ seatRef: "dev.impl", assignments: ["ADDED=later"], unset: ["SHARED"], reason: "after the snapshot" }))
+      .toMatchObject({ ok: true, changed: true });
+    for (const session of f.sessionRegistry.getSessionsForRig(rigId)) f.sessionRegistry.updateStatus(session.id, "exited");
+    f.db.close();
+
+    const db2 = createDb(f.dbFile);
+    const s2 = wire(db2, f.home);
+    const snapshotRepo2 = new SnapshotRepository(db2);
+    const checkpointStore2 = new CheckpointStore(db2);
+    const orch = new RestoreOrchestrator({
+      db: db2, rigRepo: s2.rigRepo, sessionRegistry: s2.sessionRegistry, eventBus: s2.eventBus,
+      snapshotRepo: snapshotRepo2, checkpointStore: checkpointStore2,
+      snapshotCapture: new SnapshotCapture({ db: db2, rigRepo: s2.rigRepo, sessionRegistry: s2.sessionRegistry, eventBus: s2.eventBus, snapshotRepo: snapshotRepo2, checkpointStore: checkpointStore2 }),
+      nodeLauncher: s2.nodeLauncher, tmuxAdapter: s2.tmux as unknown as TmuxAdapter,
+      claudeResume: { canResume: vi.fn(() => false), resume: vi.fn() } as unknown as ClaudeResumeAdapter,
+      codexResume: { canResume: vi.fn(() => false), resume: vi.fn() } as unknown as CodexResumeAdapter,
+    });
+    const restored = await orch.restore(snap.id, { adapters: { "claude-code": s2.claude }, freshLogicalIds: ["dev.impl", "dev.plain"] } as never);
+    expect(restored, JSON.stringify(restored)).toMatchObject({ ok: true });
+
+    expect(envOf(s2, "dev-impl")).toMatchObject({ SHARED: "from-rig", RIG_ONLY: "rig", MEMBER_ONLY: "member", ADDED: "later" });
+    expect(envOf(s2, "dev-plain")).not.toHaveProperty("ADDED");
     db2.close();
   });
 });

@@ -106,10 +106,28 @@ describe.each(runtimes)("legacy $runtime restore with a shell label", (runtime) 
     if (runtime.runtime === "claude-code") expect(launched?.resume_launch_token).toBe(TOKEN);
   });
 
+  it.skipIf(runtime.runtime !== "codex")("keeps the launch when an idle shell is observed before the launch wrapper appears", async () => {
+    let n = 0;
+    const { result, launched, binding, snapshotToken, killed } = await legacyRestore(runtime, "zsh", () => {
+      n++;
+      return n <= 2 ? idleShell : launchWrapper;
+    });
+    expect(result.status).toBe("attention_required");
+    expect(result.error).toContain("isn't a proven idle shell");
+    expect(killed).toBe(false);
+    expect(launched?.status).toBe("running");
+    expect(binding?.tmuxSession).toBe(launched?.session_name);
+    expect(snapshotToken).toBe(TOKEN);
+  });
+
   it("still rolls back a proven, stable idle shell as a return to the shell", async () => {
     const { result, launched, killed } = await legacyRestore(runtime, "zsh", () => idleShell);
     expect(result.status).toBe("awaiting-decision");
     expect(result.error).toContain("resume attempted but failed");
+    // An older Claude Code can report a saved conversation as not found; the update line is Claude's alone.
+    if (runtime.runtime === "claude-code") expect(result.error).toContain("no session is running. If this Claude Code may be older than the one that saved the conversation, update it and retry the restore. Otherwise check the harness state manually");
+    else expect(result.error).toContain("no session is running. Check the harness state manually");
+    expect(result.error).toContain("which starts a new conversation and leaves the saved one unused: ");
     expect(killed).toBe(true);
     expect(launched?.status).toBe("superseded");
   });

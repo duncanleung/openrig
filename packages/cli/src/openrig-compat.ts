@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { readPlatformEnv } from "@openrig/daemon/windows-launch";
 
 const warnedKeys = new Set<string>();
 
@@ -30,14 +31,21 @@ export function isFixtureScopedHome(home: string): boolean {
   // 2. Temp-path QA-fixture convention: an `openrig-qa*` home under a
   //    system temp root.
   const tempRoots = [tmpdir(), "/tmp", "/private/tmp", "/var/folders"];
+  const pathKey = (value: string): string => process.platform === "win32"
+    ? value.replace(/\\/g, "/").toLowerCase()
+    : value;
+  const homeKey = pathKey(home);
   const underTemp = tempRoots.some(
-    (root) => home === root || home.startsWith(root.endsWith("/") ? root : `${root}/`),
+    (root) => {
+      const key = pathKey(root);
+      return homeKey === key || homeKey.startsWith(key.endsWith("/") ? key : `${key}/`);
+    },
   );
-  return underTemp && /(^|\/)openrig-qa[^/]*/.test(home);
+  return underTemp && /(^|\/)openrig-qa[^/]*/.test(homeKey);
 }
 
-export function getOpenRigHome(): string {
-  const configured = readOpenRigEnv("OPENRIG_HOME", "RIGGED_HOME");
+export function getOpenRigHome(env: NodeJS.ProcessEnv = process.env): string {
+  const configured = readOpenRigEnv("OPENRIG_HOME", "RIGGED_HOME", env);
   if (configured !== undefined) return configured;
   return join(homedir(), ".openrig");
 }
@@ -55,12 +63,12 @@ function warnOnce(key: string, message: string): void {
   console.warn(message);
 }
 
-export function readOpenRigEnv(primary: string, legacy?: string): string | undefined {
-  const primaryValue = process.env[primary];
+export function readOpenRigEnv(primary: string, legacy?: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const primaryValue = readPlatformEnv(env, primary);
   if (primaryValue !== undefined && primaryValue !== "") return primaryValue;
 
   if (legacy) {
-    const legacyValue = process.env[legacy];
+    const legacyValue = readPlatformEnv(env, legacy);
     if (legacyValue !== undefined && legacyValue !== "") {
       warnOnce(`env:${legacy}`, `Warning: ${legacy} is deprecated; use ${primary} instead.`);
       return legacyValue;
@@ -68,6 +76,23 @@ export function readOpenRigEnv(primary: string, legacy?: string): string | undef
   }
 
   return undefined;
+}
+
+/** An explicit daemon URL with trailing slashes removed, so `http://h:7433/` addresses the
+ *  same daemon as `http://h:7433`. A URL with a query or fragment is returned exactly as
+ *  written, and so is a value that would strip down to no host (such as `/`), which stays
+ *  an explicit (if invalid) target. */
+export function normalizeOpenRigUrl(raw: string): string {
+  if (/[?#]/.test(raw)) return raw;
+  const stripped = raw.replace(/\/+$/, "");
+  return /:\/\/[^/]/.test(stripped) ? stripped : raw;
+}
+
+/** OPENRIG_URL (legacy RIGGED_URL), normalized by normalizeOpenRigUrl. `env` defaults to
+ *  process.env; callers with an injected environment pass theirs. */
+export function readOpenRigUrl(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const raw = readOpenRigEnv("OPENRIG_URL", "RIGGED_URL", env);
+  return raw === undefined ? undefined : normalizeOpenRigUrl(raw);
 }
 
 export function getPreferredOpenRigHome(): string {

@@ -23,7 +23,10 @@ export function availableTabs(state: ViewState, snap: FleetSnapshot): ViewTab[] 
 
 function resourceNames(resource: ResourceKind, snap: FleetSnapshot): string[] {
   if (resource === "spec") return snap.specs.map((s) => s.name);
-  if (resource === "host") return snap.hosts.map((h) => h.name);
+  if (resource === "host") {
+    const names = new Set(snap.hosts.map((h) => h.name));
+    return snap.hosts.map((h) => h.pullReceiver && h.id && !names.has(h.id) ? h.id : h.name);
+  }
   const entries: Array<{ name: string; qualified: string }> = [];
   for (const h of snap.hosts) for (const r of h.rigs) {
     if (resource === "rig") entries.push({ name: r.name, qualified: `${h.name}/${r.name}` });
@@ -32,7 +35,9 @@ function resourceNames(resource: ResourceKind, snap: FleetSnapshot): string[] {
       if (resource === "agent") for (const a of p.agents) entries.push({ name: a.name, qualified: `${h.name}/${r.name}/${p.name}/${a.name}` });
     }
   }
-  return entries.map((entry) => entries.filter((e) => e.name === entry.name).length > 1 ? entry.qualified : entry.name);
+  const counts = new Map<string, number>();
+  for (const { name } of entries) counts.set(name, (counts.get(name) ?? 0) + 1);
+  return entries.map(({ name, qualified }) => counts.get(name)! > 1 ? qualified : name);
 }
 
 function workflowArgs(ctx: CompletionContext, packets: boolean): string[] {
@@ -91,9 +96,14 @@ export const COMMAND_REGISTRY: readonly CommandEntry[] = [
   { name: "launch-host", aliases: [], args: "<host|local>", description: "choose a launch host; no argument restores rig up's selected host", context: "standard", sample: "launch-host local", build: host => ({ type: "launch-host", host }) },
   { name: "terminals", aliases: [], args: "", description: "browse Saved and Derived terminal views; preview before explicit Open", context: "standard", sample: "terminals", build: () => ({ type: "jump", section: "terminals" }) },
   { name: "terminal-preview", aliases: [], args: "<view>", description: "passively preview a saved:id or rig:name terminal view", context: "standard", sample: "terminal-preview rig:example", build: view => view ? ({ type: "terminal-preview", view }) : ({ type: "error", message: "terminal-preview needs a view" }) },
-  { name: "terminal", aliases: [], args: "<view>", description: "open a rig:name, pod:rig/pod, mission:id, slice:id or saved:id view in a new terminal (Herdr or plain tmux)", context: "standard", sample: "terminal rig:example",
+  { name: "terminal", aliases: [], args: "<view>", description: "open a rig:name, pod:rig/pod, mission:id, slice:id or saved:id view in a new terminal (Rex, Herdr or plain tmux)", context: "standard", sample: "terminal rig:example",
     complete: ({ snapshot }) => snapshot.hosts.flatMap((h) => h.rigs.map((r) => `rig:${r.name}`)),
     build: view => view ? ({ type: "act", act: "open-terminal", view }) : ({ type: "error", message: "terminal needs a view, for example rig:<name>" }) },
+  { name: "reply", aliases: [], args: "<your words>", description: "answer or resolve the open Feed request in your own words, as the primary user (it records whose ask it was); it goes back to the asker", context: "standard", sample: "reply Ship it on Friday",
+    build: text => text.trim() ? ({ type: "attention-reply", text }) : ({ type: "error", message: "reply needs your answer, for example reply Ship it on Friday" }) },
+  { name: "whose", aliases: [], args: "<person|all|default>", description: "choose whose queue the Feed shows: one person's, everyone's, or the default person's; you still act as the primary user", context: "standard", sample: "whose default",
+    complete: () => ["default", "all"],
+    build: view => view ? ({ type: "attention-view", view }) : ({ type: "error", message: 'whose needs a person, "all" or "default"' }) },
   { name: "attention", aliases: ["needs", "feed"], args: "", description: "inspect human requests and outcome/health updates", context: "standard", sample: "attention", build: () => ({ type: "jump", section: "needs" }) },
   { name: "read", aliases: [], args: "<root>/<path>[#heading]", description: "read a current file within an explicitly configured root", context: "standard", sample: "read workspace/README.md", complete: ({ snapshot }) => (snapshot.fileRoots ?? []).map((root) => `${root.name}/`), build: (value) => {
     const slash = value.indexOf("/");
@@ -114,6 +124,7 @@ export const COMMAND_REGISTRY: readonly CommandEntry[] = [
   { name: "connections", aliases: [], args: "", description: "System Connections: gateway, recipients and routes", context: "standard", sample: "connections", build: () => ({ type: "jump", section: "connections" }) },
   { name: "back", aliases: [], args: "", description: "return to the previous view, selection and scroll", context: "standard", sample: "back", build: () => ({ type: "back" }) },
   { name: "projects", aliases: [], args: "", description: "choose a project from the workspace catalog", context: "standard", sample: "projects", build: () => ({ type: "jump", section: "scopes" }) },
+  { name: "fleet", aliases: [], args: "", description: "Projects on every registered host, each row attributed to its origin host (read-only)", context: "standard", sample: "fleet", build: () => ({ type: "jump", section: "fleet" }) },
   { name: "project", aliases: [], args: "<id>", description: "select an exact catalog project", context: "standard", sample: "project example", complete: ({ snapshot }) => (snapshot.projects?.projects ?? []).map(p => p.id), build: id => id ? { type: "project-select", id } : { type: "error", message: "project needs a catalog ID" } },
   { name: "source", aliases: [], args: "", description: "read the selected project, mission or slice source", context: "standard", sample: "source", build: () => ({ type: "project-source" }) },
   { name: "mission", aliases: [], args: "<name>", description: "open a mission's work and workflows", context: "standard", sample: "mission release-demo", complete: ({ snapshot }) => (snapshot.scopes ?? []).map((m) => m.mission), build: (name) => name ? { type: "scopes-mission-open", mission: name } : { type: "error", message: "mission needs a name" } },

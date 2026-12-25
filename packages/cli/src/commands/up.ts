@@ -11,12 +11,16 @@ import { getDaemonStatus, getDaemonUrl, startDaemon, type LifecycleDeps, daemonS
 import { shouldAutoStartDaemon } from "../daemon-reachability.js";
 import { prepareDaemonAutoStart } from "../daemon-auto-start.js";
 import { freshSeatCommand, launchFreshSeat } from "../fresh-seat-command.js";
+import { launchStatusRunning } from "./launch.js";
 import type { StartOptions } from "../daemon-lifecycle.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
+import type { RemoteOpResult } from "../remote-host-ops.js";
 import { formatThreePart, type ThreePartRejection } from "./workflow-errors.js";
 
 const LONG_RUNNING_UP_TIMEOUT_MS = 120_000;
+// Larger delays overflow Node's timer and become a one-millisecond timeout.
+const MAX_UP_TIMEOUT_MS = 2_147_483_647;
 
 type StructuredUpError = {
   fact?: unknown;
@@ -159,6 +163,24 @@ snapshot, resuming seats where their harness allows; it refuses while any of its
 whose rig name already exists starts a new team in place of the stopped one, which
 is archived, and refuses if the old one may still be running. To bring a stopped
 team back with its conversations, run rig up <rig-name> --existing, not the spec.
+
+After a restore, rig up exits 0 only when the rig came back whole (rigResult
+fully_restored). It exits 1 when it didn't (partially_restored, failed or
+not_attempted), including when every seat is running but some started fresh
+without their conversation, or came back with a guidance or restore gap. With
+--json, read rigResult and each node's status, noConversation, guidanceGaps and
+restoreGaps to tell these apart: a seat with a gap keeps its own status, such as
+resumed, and a fresh seat marked noConversation (a terminal seat) lost nothing.
+A refused request exits 1 for a conflict (HTTP 409, such as a rig still running
+or a restore not attempted) and 2 for any other refusal (400, 404 or 500, such
+as no rig by that name or a failed boot).
+
+The CLI waits ${LONG_RUNNING_UP_TIMEOUT_MS / 1000} seconds for the daemon's answer by default. A restore can wait for
+seats one at a time; choose a budget for the whole operation with --timeout,
+for example: rig up my-rig --existing --timeout 900
+This changes only the caller's wait, including with --host or --plan. It does
+not change per-seat readiness waits, cancel the operation or retry it. If the
+wait expires, check rig ps before deciding what to do next.
 `);
   const getDepsF = () => depsOverride ?? { lifecycleDeps: realDeps(), clientFactory: (url: string) => new DaemonClient(url) };
 
@@ -168,8 +190,9 @@ team back with its conversations, run rig up <rig-name> --existing, not the spec
     .option("--no-non-interruptive", "Turn off this rig's saved warning-acceptance choice (stop an existing rig with rig down first)")
     .option("--plan", "Plan mode — preview without executing")
     .option("--yes", "Auto-approve trusted actions")
+    .option("--timeout <seconds>", "Positive whole seconds to wait for the daemon's whole launch, restore or plan; timing out does not cancel it", String(LONG_RUNNING_UP_TIMEOUT_MS / 1000))
     .option("--cwd <path>", "Override launch working directory for all members for this run only")
-    .option("--env <KEY=VALUE>", "Set a launch environment variable on every seat for this run only; repeatable. Not saved: a later restore uses the spec's env: block. Values are visible to local processes, so never pass secrets", (v: string, all: string[]) => [...all, v], [] as string[])
+    .option("--env <KEY=VALUE>", "Set a launch environment variable on every seat for this run only; repeatable. Not saved: a later restore uses the saved env: (rig seat set-env changes a seat's). Values are visible to local processes, so never pass secrets", (v: string, all: string[]) => [...all, v], [] as string[])
     .option("--name <rig>", "Launch the spec as a rig with this name instead of its name: field; the rig keeps it for --existing, snapshots and restore. The spec file is not changed")
     .option("--target <root>", "Install target for a .rigbundle (default: current directory). A v2 bundle is materialized there and relative member cwds resolve against it; --cwd still overrides launch cwd")
     .option("--preset <name>", "For a GitHub bundle link, choose a declared configuration")
@@ -178,7 +201,14 @@ team back with its conversations, run rig up <rig-name> --existing, not the spec
     .option("--fresh <seats...>", "Deliberately fresh-prime the named seats (logical ids) instead of resuming their original sessions (operation B; reported as fresh-primed)")
     .option("--json", "JSON output for agents")
     .option("--host <id>", "Run on a remote host declared in ~/.openrig/hosts.yaml")
-    .action(async (source: string, opts: { nonInterruptive?: boolean; plan?: boolean; yes?: boolean; cwd?: string; env?: string[]; name?: string; target?: string; existing?: boolean; fresh?: string[]; json?: boolean; host?: string; preset?: string; seat?: string[] }) => {
+    .action(async (source: string, opts: { nonInterruptive?: boolean; plan?: boolean; yes?: boolean; timeout?: string; cwd?: string; env?: string[]; name?: string; target?: string; existing?: boolean; fresh?: string[]; json?: boolean; host?: string; preset?: string; seat?: string[] }) => {
+      const timeoutSeconds = Number(opts.timeout ?? LONG_RUNNING_UP_TIMEOUT_MS / 1000);
+      const timeoutMs = timeoutSeconds * 1000;
+      if (!Number.isSafeInteger(timeoutSeconds) || timeoutSeconds <= 0 || timeoutMs > MAX_UP_TIMEOUT_MS) {
+        console.error(`--timeout must be positive whole seconds, at most ${Math.floor(MAX_UP_TIMEOUT_MS / 1000)}.`);
+        process.exitCode = 1;
+        return;
+      }
       // OPR.0.4.6.MH1 FR-2: selected-host routing — explicit --host wins;
       // else the persisted selection feeds the SHIPPED --host path; no
       // selection = today exactly. Topology
@@ -196,7 +226,13 @@ team back with its conversations, run rig up <rig-name> --existing, not the spec
           return;
         }
         const eq = assignment.indexOf("=");
-        envOverride[assignment.slice(0, eq)] = assignment.slice(eq + 1);
+        const name = assignment.slice(0, eq);
+        // A seat's Claude or Codex home comes from env: in the spec, which restore, handover and status all read.
+        if (name === "CLAUDE_CONFIG_DIR" || name === "CODEX_HOME") {
+          console.error(`--env ${name} isn't applied: a seat's runtime home comes from env: in its rig spec (member or rig), so a restore, a handover and rig seat status all agree. Declare it there.`);
+          continue;
+        }
+        envOverride[name] = assignment.slice(eq + 1);
       }
       const envOverrideBody = Object.keys(envOverride).length > 0 ? envOverride : undefined;
       if (envOverrideBody && sourceLooksLikeTopology(source)) {
@@ -237,7 +273,7 @@ team back with its conversations, run rig up <rig-name> --existing, not the spec
               cwdOverride: opts.cwd ? nodePath.resolve(opts.cwd) : undefined,
               envOverride: envOverrideBody,
               cliVersion: getCliVersion(),
-            }, { timeoutMs: LONG_RUNNING_UP_TIMEOUT_MS });
+            }, { timeoutMs });
           } catch {
             throw new Error(`Bundle install outcome is unknown. Archive retained at ${imported.bundlePath}; check rig ps and rig bundle history before retrying.`);
           }
@@ -274,7 +310,8 @@ team back with its conversations, run rig up <rig-name> --existing, not the spec
         }
         // The remote daemon restores a bare rig name from its own spec, so there is no launch for --env.
         if (envOverrideBody && !source.includes("/") && !/\.(ya?ml|rigbundle|rigtopology)$/i.test(source)) {
-          console.error("--env applies to a new launch from a rig spec or bundle. A restore keeps the rig's own env: block; to change it, edit env: in the spec and launch again.");
+          console.error("--env applies to a new launch from a rig spec or bundle. A restore keeps each seat's saved env:. "
+            + `On host ${JSON.stringify(opts.host)}, run rig seat set-env <seat> KEY=VALUE --reason <text> against that host's daemon.`);
           process.exitCode = 1;
           return;
         }
@@ -300,7 +337,9 @@ team back with its conversations, run rig up <rig-name> --existing, not the spec
             const inspected = await runRemoteHttpOp(opts.host!, "POST", "/api/bundles/inspect", { bundlePath: source }, deps, opts);
             return { status: inspected.ok ? 200 : 500, data: (inspected.data ?? { error: inspected.error }) as Record<string, unknown> };
           }) : undefined;
-        const result = await runRemoteHttpOp(opts.host, "POST", "/api/up", body, deps, { ...opts, timeoutMs: LONG_RUNNING_UP_TIMEOUT_MS });
+        const result = await runRemoteHttpOp(opts.host, "POST", "/api/up", body, deps, { ...opts, timeoutMs });
+        if (result.ok && result.data !== null && typeof result.data === "object" && "status" in result.data
+          && ["partial", "failed"].includes(String(result.data.status))) process.exitCode = 1;
         if (behaviour) result.data = { ...(result.data as Record<string, unknown> | undefined), behaviour };
         if (opts.plan && !result.ok && result.outcomeUnknown) {
           const rest: Record<string, unknown> = { ...result };
@@ -327,7 +366,9 @@ team back with its conversations, run rig up <rig-name> --existing, not the spec
       // blocked or unconfirmed probe keeps the status guard's own guidance below.
       if (opts.plan && (status.state === "stopped" || status.state === "stale")) {
         const fact = "rig up --plan asks the daemon for the plan, and no daemon is running for this OpenRig home. A preview doesn't start one, because starting a daemon also starts its kernel's agents.";
-        const how = "Start it with rig daemon start (its kernel's agents start too) or rig daemon start --no-kernel (no agents), then run the plan again. Or run rig up without --plan to start everything and launch.";
+        const how = "Start it with rig daemon start, as installation does: its kernel's agents start too, including the operator that helps the person "
+          + "choose and start a team. Then run the plan again. rig daemon start --no-kernel starts it with no agents, for automation or when the person "
+          + "asks for that. Or run rig up without --plan to start everything and launch.";
         if (opts.json) console.log(JSON.stringify({ ok: false, code: "daemon_not_running", error: fact, plan: true, changed: false, message: how }));
         else { console.error(fact); console.error(how); }
         process.exitCode = 1;
@@ -445,7 +486,7 @@ team back with its conversations, run rig up <rig-name> --existing, not the spec
       // A restore brings the rig back from its own spec, so there is no launch to apply --env to.
       const refuseEnvOnRestore = (): boolean => {
         if (!envOverrideBody) return false;
-        console.error("--env applies to a new launch from a rig spec or bundle. A restore keeps the rig's own env: block; to change it, edit env: in the spec and launch again.");
+        console.error("--env applies to a new launch from a rig spec or bundle. A restore keeps each seat's saved env:; to change one seat's for its next launch, restore or handover, run rig seat set-env <seat> KEY=VALUE --reason <text>.");
         process.exitCode = 1;
         return true;
       };
@@ -577,8 +618,11 @@ team back with its conversations, run rig up <rig-name> --existing, not the spec
       // never a bare connection failure (the false-failure that caused the
       // outage's wrong next move). No operation id is surfaced client-side
       // on timeout today, so the honest message is the MVP floor.
-      const printHonestTimeout = (err: DaemonConnectionError): void => {
-        console.error(`The CLI timed out waiting for the daemon, but the operation may STILL BE IN PROGRESS.`);
+      const printUnconfirmedApply = (err: DaemonConnectionError): void => {
+        const description = err instanceof DaemonTimeoutError
+          ? "The CLI timed out waiting for the daemon"
+          : "The CLI did not receive a response from the daemon";
+        console.error(`${description}, but the operation may STILL BE IN PROGRESS.`);
         console.error(`This does not mean the operation failed; the daemon may still be processing it.`);
         console.error(`Verify the actual state with: rig ps`);
         console.error(`(underlying: ${err.message})`);
@@ -600,10 +644,10 @@ team back with its conversations, run rig up <rig-name> --existing, not the spec
           targetRoot,
           // OPR.0.3.4.2 — operation B opt-in seats (deliberate fresh-prime).
           freshLogicalIds: opts.fresh,
-        }, { timeoutMs: LONG_RUNNING_UP_TIMEOUT_MS }); // #1654: a plan runs an apply's preflight, Codex profile probes included
+        }, { timeoutMs }); // #1654: a plan runs an apply's preflight, Codex profile probes included
       } catch (err) {
         if (err instanceof DaemonConnectionError && !opts.plan) {
-          printHonestTimeout(err);
+          printUnconfirmedApply(err);
           return;
         }
         if (opts.plan && (err instanceof DaemonTimeoutError || (err instanceof DaemonConnectionError && err.writeOutcome === "unknown"))) {
@@ -614,6 +658,7 @@ team back with its conversations, run rig up <rig-name> --existing, not the spec
       }
 
       if (behaviour) res.data = { ...res.data, behaviour };
+      if (["partial", "failed"].includes(String(res.data["status"]))) process.exitCode = 1;
 
       if (opts.json) {
         console.log(JSON.stringify(res.data));
@@ -715,12 +760,12 @@ team back with its conversations, run rig up <rig-name> --existing, not the spec
         } else if (res.data["wouldCaptureCurrentState"] === true) {
           console.log(`Snapshot: none usable — apply would first capture current DB state as an auto-rehydrate snapshot.`);
         }
-        const planNodes = (res.data["nodes"] as Array<{ logicalId: string; intendedAction: string; reason?: string; tokenState?: string; provenance?: string | null; lastVerified?: string | null; freshRequired?: boolean; runtimePrompt?: string }>) ?? [];
+        const planNodes = (res.data["nodes"] as Array<{ logicalId: string; intendedAction: string; reason?: string; tokenState?: string; provenance?: string | null; lastVerified?: string | null; freshRequired?: boolean; runtimePrompt?: string; permission?: { summary?: string } }>) ?? [];
         for (const n of planNodes) {
           console.log(`  ${n.logicalId}: ${n.intendedAction}${n.reason ? ` — ${n.reason}` : ""}`);
           // OPR.0.4.3.20 FR-6 — per-seat token truth: present/missing/stale/unverified
           // + provenance + freshness + expected runtime prompt + explicit --fresh.
-          if (n.tokenState) {
+          if (n.tokenState && n.intendedAction !== "kept-down") {
             const reverify = (n.tokenState === "stale" || n.tokenState === "unverified") ? " — re-verify" : "";
             const prov = n.provenance ? ` (${n.provenance})` : "";
             const verified = n.lastVerified ? `, verified ${n.lastVerified}` : "";
@@ -728,7 +773,10 @@ team back with its conversations, run rig up <rig-name> --existing, not the spec
             const prompt = n.runtimePrompt ? `; ${n.runtimePrompt}` : "";
             console.log(`      token: ${n.tokenState}${reverify}${prov}${verified}${fresh}${prompt}`);
           }
+          // The permission restore will start the seat with, and where it comes from (--json has the whole account).
+          if (n.permission?.summary) console.log(`      permission: ${n.permission.summary}`);
         }
+        for (const warning of (res.data["warnings"] as string[] | undefined) ?? []) console.error(`  warning: ${warning}`);
         console.log("No changes made.");
         return;
       }
@@ -748,7 +796,7 @@ team back with its conversations, run rig up <rig-name> --existing, not the spec
         }
         console.log(`Rig "${rigName ?? rigId}" restored (ID: ${rigId})`);
         if (rigResult) console.log(`Result: ${rigResult}`);
-        const nodes = (res.data["nodes"] as Array<{ logicalId: string; status: string; error?: string }>) ?? [];
+        const nodes = (res.data["nodes"] as Array<{ logicalId: string; status: string; error?: string; noConversation?: true; noStartupContext?: true; guidanceGaps?: string[]; restoreGaps?: string[] }>) ?? [];
         for (const n of nodes) {
           // OPR.0.3.4.2 — the five-term vocabulary renders distinctly; the
           // awaiting-decision reason is part of the line (not a dead end), and so is a failed seat's (such as a seat held
@@ -759,7 +807,29 @@ team back with its conversations, run rig up <rig-name> --existing, not the spec
             console.log(`  ${n.logicalId}: ${n.status}`);
           }
         }
+        const keptDown = (res.data["keptDown"] as Array<{ logicalId: string; reason: string }> | undefined) ?? [];
         const warnings = (res.data["warnings"] as string[]) ?? [];
+        // The all-drained warning already names every kept-down agent; do not print them twice.
+        if (!warnings.some(w => w.startsWith("Restore: nothing to launch:"))) {
+          for (const node of keptDown) console.log(`  ${node.logicalId}: kept down — ${node.reason}`);
+        }
+        // A seat of this rig outside the snapshot's intended roster (added or claimed after that roster was recorded) wasn't started.
+        const skipped = ((res.data["excludedNodes"] as Array<{ logicalId: string; reason: string }> | undefined) ?? [])
+          .filter((excluded) => excluded.reason === "current_seat_not_in_intended_roster").map((excluded) => excluded.logicalId);
+        for (const logicalId of skipped) {
+          console.log(`  ${logicalId}: skipped — not in this restore's roster (added or claimed after that roster was recorded)`);
+        }
+        // Every seat running still exits 1 when the restore isn't whole; say why, so nobody retries a start that worked.
+        if (rigResult === "partially_restored" && nodes.length > 0 && nodes.every((n) => launchStatusRunning(n.status))) {
+          const fresh = nodes.filter((n) => (n.status === "fresh" || n.status === "fresh-primed") && !n.noConversation).length;
+          const gapped = nodes.filter((n) => (n.guidanceGaps?.length ?? 0) > 0 || (n.restoreGaps?.length ?? 0) > 0).map((n) => n.logicalId);
+          const reasons = [
+            ...(fresh > 0 ? [`${fresh} started fresh without their conversation`] : []),
+            ...(gapped.length > 0 ? [`${gapped.join(", ")} came back with a gap named in a warning`] : []),
+            ...(skipped.length > 0 ? [`${skipped.join(", ")} ${skipped.length === 1 ? "was" : "were"} skipped`] : []),
+          ];
+          console.log(`${nodes.length === 1 ? "The one seat is" : `All ${nodes.length} seats are`} running${reasons.length > 0 ? `; ${reasons.join("; ")}` : ""}. The restore isn't whole, so rig up exits 1.`);
+        }
         for (const w of warnings) {
           console.error(`  warning: ${w}`);
         }
@@ -774,7 +844,8 @@ team back with its conversations, run rig up <rig-name> --existing, not the spec
         // deliberate fresh-prime (operation B). Headless: the machine status
         // stays awaiting-decision with the explicit --fresh hint. NEVER an
         // auto-substitution.
-        const awaiting = nodes.filter((n) => n.status === "awaiting-decision");
+        // A seat with no saved startup context can't start fresh (its reason says so), so it isn't offered one.
+        const awaiting = nodes.filter((n) => n.status === "awaiting-decision" && !n.noStartupContext);
         if (awaiting.length > 0) {
           const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY) || Boolean(deps.promptYesNo);
           if (interactive) {
@@ -856,8 +927,17 @@ team back with its conversations, run rig up <rig-name> --existing, not the spec
  *  partial error bodies. */
 export function formatRemoteUpFailure(
   hostId: string,
-  result: { error?: string; data?: unknown },
+  result: Pick<RemoteOpResult, "error" | "data" | "outcomeUnknown">,
 ): string[] {
+  if (result.outcomeUnknown) {
+    const lines = [
+      `The outcome of rig up on host ${hostId} is unknown. The daemon may still be processing the request.`,
+      "The missing response gives no evidence of failure or rollback.",
+      `Check the current state with rig ps --host ${hostId} before retrying.`,
+    ];
+    if (result.error) lines.push(result.error);
+    return lines;
+  }
   const lines = [`Error on host ${hostId}${result.error ? `: ${result.error}` : ""}`];
   const payload = result.data !== null && typeof result.data === "object" && !Array.isArray(result.data)
     ? result.data as Record<string, unknown>

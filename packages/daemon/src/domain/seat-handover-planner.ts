@@ -25,6 +25,8 @@ export interface SeatHandoverPhase {
 }
 
 export interface SeatHandoverPlan {
+  /** Read-only comparison at preview time; execution checks again under the lifecycle lease. */
+  occupantExpectation?: { expected: string; current: string; matches: boolean };
   ok: true;
   dryRun: true;
   willMutate: false;
@@ -176,7 +178,7 @@ export function parseHandoverSource(source?: string | null): { ok: true; source:
     ok: false,
     code: "invalid_source",
     message: `Invalid handover source "${raw}".`,
-    guidance: "Use --source fresh, --source rebuild, --source fork:<id>, or --source discovered:<id>.",
+    guidance: "Use --source fresh, --source rebuild, --source fork:<seat>, or --source discovered:<id>.",
   };
 }
 

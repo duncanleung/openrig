@@ -4,8 +4,9 @@ import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
-import { findQueueRecovery, recoveryTag } from "../src/domain/queue-recovery.js";
+import { findQueueRecovery, recoveryTag, RECOVERY_INDEX_SQL } from "../src/domain/queue-recovery.js";
 import { queueRecoveryOwnsWake, readWakeLadderBackstop } from "../src/domain/queue-wake-ladder.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("recovery lookup work and fresh disposition", () => {
   let db: Database.Database, repo: QueueRepository;
@@ -13,12 +14,13 @@ describe("recovery lookup work and fresh disposition", () => {
   function row(id: string, state = "pending", tags: string | null = "[]", updated = at) {
     db.prepare(`INSERT INTO queue_items(qitem_id,ts_created,ts_updated,source_session,destination_session,state,tags,body)
       VALUES (?, ?, ?, 'sender@r', 'worker@r', ?, ?, 'exact retained body')`).run(id, at, updated, state, tags);
+    if (state === "done") db.prepare("INSERT INTO queue_transitions(qitem_id,ts,state,actor_session,closure_reason) VALUES (?,?,'done','owner@r','no-follow-on')").run(id, updated);
   }
   function transition(id: string, ts = at) {
     db.prepare("INSERT INTO queue_transitions(qitem_id,ts,state,actor_session,transition_note) VALUES (?,?,'pending','owner@r','actual owner change')").run(id, ts);
   }
-  beforeEach(() => { db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS); repo = new QueueRepository(db, new EventBus(db)); });
-  afterEach(() => { vi.restoreAllMocks(); db.close(); });
+  beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(new Date(at)); db = cloneAllMigrationsTestDb(); repo = new QueueRepository(db, new EventBus(db)); });
+  afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); db.close(); });
 
   it("reads a complete queue row once without a second unused recovery scan for its delivery receipt", () => {
     row("source"); row("arbitrary recovery", "blocked", JSON.stringify([recoveryTag("source")]));
@@ -88,7 +90,9 @@ describe("recovery lookup work and fresh disposition", () => {
     expect(findQueueRecovery(db, "source")?.qitemId).toBe("disposition");
     const prepare = db.prepare.bind(db);
     vi.spyOn(db, "prepare").mockImplementation(sql => {
-      if (sql.includes("json_each(tags)") && sql.includes("ts_updated DESC, qitem_id DESC LIMIT 1")) throw new Error("fixture lookup unavailable");
+      // the per-row lookup, or the listing's one-pass recovery index (withRecoveryIndex) that replaces it in a list
+      if ((sql.includes("json_each(tags)") && sql.includes("ts_updated DESC, qitem_id DESC LIMIT 1"))
+        || sql === RECOVERY_INDEX_SQL) throw new Error("fixture lookup unavailable");
       return prepare(sql);
     });
     expect(() => repo.getById("source")).toThrow("fixture lookup unavailable");

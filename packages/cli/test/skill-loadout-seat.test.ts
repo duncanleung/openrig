@@ -1,6 +1,7 @@
 // OPR.0.7.0.13 (B): the seat mode of `rig skill loadout`. It never changes folder mode, never guesses a seat, and
 // describes delivery only by the transport's evidence.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DaemonClient } from "../src/client.js";
 import { skillCommand } from "../src/commands/skill.js";
 
 function makeDeps(get: { status: number; data: unknown }, post: { status: number; data: unknown } = { status: 200, data: {} }) {
@@ -67,6 +68,45 @@ describe("rig skill loadout --seat", () => {
     expect(logs).toContain(lineLine);
   });
 
+  describe("a skill file OpenRig couldn't index is named with the parser's reason, never silently missing", () => {
+    const bad = { path: "/s/skills/tour-guide/SKILL.md", reason: "frontmatter YAML parse error: Nested mappings are not allowed in compact mappings at line 2, column 14" };
+    const unread = { path: "/s/skills/locked/SKILL.md", reason: "SKILL.md read error: EACCES: permission denied" };
+    const show = async (data: unknown, json = false) => {
+      process.env["OPENRIG_SESSION_NAME"] = "dev-impl@team";
+      const { deps } = makeDeps({ status: 200, data });
+      await skillCommand(deps).parseAsync(["node", "rig", "loadout", "--seat", "self", ...(json ? ["--json"] : [])]);
+    };
+
+    it("beside the skills it read, and without changing the exit code", async () => {
+      await show({ ...inspection, rejected: [bad] });
+      expect(logs).toContain("skill       queue-handoff: Use when handing work to another seat.");
+      expect(logs).toContain(`not indexed ${bad.path}`);
+      expect(logs).toContain(`            ${bad.reason}`);
+      expect(logs.some((l) => l.includes("they're unchanged, and the seat's harness may still load them"))).toBe(true);
+      expect(logs.some((l) => l.startsWith("skills      none"))).toBe(false);
+      expect(process.exitCode).toBeUndefined();
+    });
+
+    it("when every file was rejected, says none were indexed and why, not an empty list", async () => {
+      await show({ ...inspection, skills: [], rejected: [bad, unread] });
+      expect(logs).toContain("skills      none indexed: OpenRig couldn't read any of the 2 skill files below");
+      expect(logs).toContain(`not indexed ${unread.path}`);
+      expect(logs).toContain(`            ${unread.reason}`);
+      expect(process.exitCode).toBeUndefined();
+    });
+
+    it("an empty storage says so, with nothing named", async () => {
+      await show({ ...inspection, skills: [], rejected: [] });
+      expect(logs).toContain("skills      none in this seat's storage");
+      expect(logs.some((l) => l.startsWith("not indexed"))).toBe(false);
+    });
+
+    it("--json carries the daemon's rejected list as it is", async () => {
+      await show({ ...inspection, rejected: [bad] }, true);
+      expect(JSON.parse(logs.join("\n")).rejected).toEqual([bad]);
+    });
+  });
+
   it("OPR.0.7.0.9: prints what the seat's launch passes of its own additions, and any copy missing or refused", async () => {
     process.env["OPENRIG_SESSION_NAME"] = "dev-impl@team";
     const launchAdditions = { agent: "openrig:reviewer", agentPromptReplacesDefault: true, appendSystemPromptFile: "/s/additions/system-prompt.md", pluginDirs: ["/s/additions/plugins/review"],
@@ -85,6 +125,37 @@ describe("rig skill loadout --seat", () => {
     const { deps } = makeDeps({ status: 200, data: inspection });
     await skillCommand(deps).parseAsync(["node", "rig", "loadout", "--seat", "self"]);
     expect(logs.some((l) => l.startsWith("router") || l.startsWith("bootstrap") || l.startsWith("agent") || l.startsWith("prompt"))).toBe(false);
+  });
+
+  it("#2895 (b): a seat on a runtime without seat skills prints the daemon's note and exits 0, in text and in --json", async () => {
+    process.env["OPENRIG_SESSION_NAME"] = "dev-impl@team";
+    const note = "dev-impl@team is a pi-tui seat; seat skills are kept for Claude Code and Codex seats";
+    const unsupported = { seat: { sessionName: "dev-impl@team", runtime: "pi-tui" }, unsupported: true, note,
+      storage: null, skills: [], catalogDigest: null, occupant: null, delivery: null };
+    const { deps } = makeDeps({ status: 200, data: unsupported });
+    await skillCommand(deps).parseAsync(["node", "rig", "loadout", "--seat", "self"]);
+    expect(logs).toEqual([note]);
+    expect(errors).toEqual([]);
+    expect(process.exitCode).toBeUndefined();
+    logs.length = 0;
+    await skillCommand(deps).parseAsync(["node", "rig", "loadout", "--seat", "self", "--json"]);
+    expect(JSON.parse(logs.join("\n"))).toEqual(unsupported);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it("#2895 (b): an unknown session and --apply on a runtime without seat skills still exit 1 with the daemon's error", async () => {
+    process.env["OPENRIG_SESSION_NAME"] = "nobody@nowhere";
+    const unknown = makeDeps({ status: 404, data: { error: "no OpenRig seat has the session nobody@nowhere" } });
+    await skillCommand(unknown.deps).parseAsync(["node", "rig", "loadout", "--seat", "self"]);
+    expect(errors).toEqual(["no OpenRig seat has the session nobody@nowhere"]);
+    expect(process.exitCode).toBe(1);
+    errors.length = 0; process.exitCode = undefined;
+    process.env["OPENRIG_SESSION_NAME"] = "dev-impl@team";
+    const refused = "dev-impl@team is a pi-tui seat; seat skills are kept for Claude Code and Codex seats";
+    const apply = makeDeps({ status: 200, data: {} }, { status: 404, data: { error: refused } });
+    await skillCommand(apply.deps).parseAsync(["node", "rig", "loadout", "--seat", "self", "--apply"]);
+    expect(errors).toEqual([refused]);
+    expect(process.exitCode).toBe(1);
   });
 
   it("says plainly that a shell without a seat identity is not an OpenRig seat, and shows no one else's skills", async () => {
@@ -119,11 +190,48 @@ describe("rig skill loadout --seat", () => {
       logs.length = 0; process.exitCode = undefined;
       const { deps, client } = makeDeps({ status: 200, data: inspection }, { status: 200, data: { inspection, disk: { ok: true, receipts: [], removed: [], errors: [] }, delivery } });
       await skillCommand(deps).parseAsync(["node", "rig", "loadout", "--seat", "self", "--apply", "--wait-for-idle", "5000"]);
-      expect(client.post).toHaveBeenCalledWith("/api/skills/seat/apply", { session: "dev-impl@team", waitForIdleMs: 5000 });
+      expect(client.post).toHaveBeenCalledWith("/api/skills/seat/apply", { session: "dev-impl@team", waitForIdleMs: 5000 }, { timeoutMs: 10000 });
       expect(logs).toContain("on disk     reconciled");
       expect(logs.some((l) => l.includes(expected)), expected).toBe(true);
       expect(process.exitCode).toBe(exit);
     }
+  });
+
+  it.each([60000, 600000])("waits past five seconds through the real client, in one %ims request", async (waitMs) => {
+    vi.useFakeTimers();
+    try {
+      const response = { inspection, disk: { ok: true, receipts: [], removed: [], errors: [] },
+        delivery: { state: "sent", record: { outcome: "delivered", deliveryId: "done" } } };
+      const reply = ((_url, init) => new Promise<Response>((resolve, reject) => {
+        const timer = setTimeout(() => resolve(Response.json(response)), 6000);
+        init?.signal?.addEventListener("abort", () => { clearTimeout(timer); reject(init.signal!.reason); }, { once: true });
+      })) as typeof fetch;
+      const fetchImpl = vi.fn(reply);
+      const longFetchImpl = vi.fn(reply);
+      const client = new DaemonClient("http://fixture.invalid", { sessionName: "", fetchImpl, longFetchImpl });
+      vi.spyOn(client, "assertLocalOwner").mockResolvedValue();
+      const { deps } = makeDeps({ status: 200, data: inspection });
+      const outcome = skillCommand({ ...deps, clientFactory: () => client })
+        .parseAsync(["node", "rig", "loadout", "--seat", "dev-impl@team", "--apply", "--wait-for-idle", String(waitMs), "--json"])
+        .then(() => "completed", (error: Error) => error.message);
+      await vi.advanceTimersByTimeAsync(6001);
+      expect(await outcome).toBe("completed");
+      const selected = waitMs >= 300000 ? longFetchImpl : fetchImpl;
+      const other = waitMs >= 300000 ? fetchImpl : longFetchImpl;
+      expect(selected).toHaveBeenCalledTimes(1);
+      expect(other).not.toHaveBeenCalled();
+      expect(JSON.parse(String(selected.mock.calls[0]![1]!.body))).toEqual({ session: "dev-impl@team", waitForIdleMs: waitMs });
+      expect(JSON.parse(logs.at(-1)!)).toEqual(response);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([60000, 600000])("bounds the %ims wait with a five-second response margin and never repeats an apply", async (waitMs) => {
+    const response = { inspection, disk: { ok: true, receipts: [], removed: [], errors: [] },
+      delivery: { state: "sent", record: { outcome: "failed", deliveryId: "busy" }, transportOutcome: "failed", detail: "wait_for_idle_timeout" } };
+    const { deps, client } = makeDeps({ status: 200, data: inspection }, { status: 200, data: response });
+    await skillCommand(deps).parseAsync(["node", "rig", "loadout", "--seat", "dev-impl@team", "--apply", "--wait-for-idle", String(waitMs), "--json"]);
+    expect(client.post).toHaveBeenCalledExactlyOnceWith("/api/skills/seat/apply", { session: "dev-impl@team", waitForIdleMs: waitMs }, { timeoutMs: waitMs + 5000 });
+    expect(JSON.parse(logs.at(-1)!)).toEqual(response);
   });
 
   it("--resend asks the daemon to send again, only with --apply, and an undelivered earlier attempt says how", async () => {
@@ -133,7 +241,7 @@ describe("rig skill loadout --seat", () => {
     await skillCommand(deps).parseAsync(["node", "rig", "loadout", "--seat", "self", "--apply"]);
     expect(logs.some((l) => l.includes("then add --resend to send it again"))).toBe(true);
     await skillCommand(deps).parseAsync(["node", "rig", "loadout", "--seat", "self", "--apply", "--resend"]);
-    expect(client.post).toHaveBeenLastCalledWith("/api/skills/seat/apply", { session: "dev-impl@team", resend: true });
+    expect(client.post).toHaveBeenLastCalledWith("/api/skills/seat/apply", { session: "dev-impl@team", resend: true }, undefined);
     client.post.mockClear();
     await skillCommand(deps).parseAsync(["node", "rig", "loadout", "--seat", "self", "--resend"]);
     expect(errors).toContain("--resend needs --apply");

@@ -4,7 +4,7 @@
 // localhost, the TUI and CLI daemon clients, and the window opener's plain-tmux fallback on an isolated tmux server.
 // Stubbed: the provider adapters' status and liveness, the Herdr binary probe, and the macOS desktop launcher
 // (osascript), which records its command instead of opening a window.
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -19,6 +19,9 @@ import { terminalRoutes } from "../../daemon/src/routes/terminal.js";
 import { TerminalService } from "../../daemon/src/domain/terminal/terminal-service.js";
 import { HERDR_PANES_PER_PAGE } from "../../daemon/src/domain/terminal/herdr-adapter.js";
 import type { TerminalProvider } from "../../daemon/src/domain/terminal/terminal-provider.js";
+import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
+
+vi.mock("../src/local-origin.js", () => ({ readLocalOrigin: () => "window-fixture" }));
 
 const env = { ...process.env }; delete env["TMUX"];
 const sockets: string[] = [];
@@ -35,7 +38,9 @@ afterEach(() => {
 
 async function fixture(herdrAvailable: boolean) {
   const id = randomUUID().slice(0, 12);
-  const source = `src-${id}`, viewer = `view-${id}`;
+  // Keep the prefixed socket names under 30 bytes for macOS's 104-byte path limit; the full id
+  // stays in the openrig-view-<id> session names, which live inside the server.
+  const source = tmuxFixtureName(`src-${id.slice(0, 5)}`), viewer = tmuxFixtureName(`view-${id.slice(0, 5)}`);
   sockets.push(source, viewer);
   const dir = mkdtempSync(path.join(tmpdir(), "tui-window-"));
   dirs.push(dir);
@@ -64,6 +69,7 @@ async function fixture(herdrAvailable: boolean) {
     resolveHost: () => null, hasSession: () => true, resolveLocalTmux: () => wrapper,
   } as ConstructorParameters<typeof TerminalService>[0]);
   const app = new Hono();
+  app.get("/healthz", c => c.json({ selfHostId: "window-fixture" }));
   app.use("*", async (c, next) => { (c.set.bind(c) as (k: string, v: unknown) => void)("terminalService", service); await next(); });
   app.route("/api/terminal", terminalRoutes());
   const port = await new Promise<number>(resolve => {

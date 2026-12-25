@@ -93,10 +93,14 @@ export interface StuckSweepStatusSnapshot {
   lastError: string | null;
   consecutiveFailures: number;
   findingsRouted: number;
+  runningSince?: string | null;
+  skippedTicks?: number;
 }
 
 export interface StuckSweepStatus {
   record(outcome: "clean" | "findings" | "failed", detail?: { error?: string; findings?: number }): void;
+  /** The scheduler's one-pass-at-a-time state, mirrored for /healthz. */
+  pass(state: { runningSince: string | null; skippedTicks: number }): void;
   snapshot(): StuckSweepStatusSnapshot;
 }
 
@@ -117,6 +121,10 @@ export function createStuckSweepStatus(): StuckSweepStatus {
       state.lastError = outcome === "failed" ? (detail?.error ?? "unknown error") : null;
       state.consecutiveFailures = outcome === "failed" ? state.consecutiveFailures + 1 : 0;
       if (detail?.findings) state.findingsRouted += detail.findings;
+    },
+    pass(passState) {
+      (state as unknown as Record<string, unknown>).runningSince = passState.runningSince;
+      (state as unknown as Record<string, unknown>).skippedTicks = passState.skippedTicks;
     },
     snapshot() {
       return { ...state };
@@ -173,6 +181,8 @@ export interface StuckSweepDeps {
    *  or two of the owning ladder's own retry intervals, whichever is longer. Injectable for
    *  tests; the default reads the ladder's existing setting. */
   ladderSuppressionMinutes?: number;
+  seatEvidence?: (session: string) => unknown | null;
+  seatSignedOut?: (session: string) => boolean;
 }
 
 export interface StuckSweepFindingAction {
@@ -188,7 +198,7 @@ export interface StuckSweepResult {
   error?: string;
 }
 
-export { resolveSessionNodeId, defaultResolveOrchestrator } from "./queue-owner.js";
+export { resolveSessionNodeId, defaultResolveOrchestrator, resolveOperatorSeat } from "./queue-owner.js";
 
 interface TransitionNoteRow {
   transition_note: string | null;

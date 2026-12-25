@@ -1,3 +1,17 @@
+import { html } from "hono/html";
+import { studioEntryLocation } from "./domain/studio-startup.js";
+import { fromThisComputer } from "./routes/require-sender-identity.js";
+import type { ServeConfigState, ServedOrigins } from "./domain/studio-origins.js";
+import { hookBridgeRoutes } from "./routes/hook-bridge.js";
+import type { RunnerChannel } from "./domain/runner-channel.js";
+import { CoreAppJob } from "./domain/core-app-job.js";
+import { MissionControlActionLog } from "./domain/mission-control/mission-control-action-log.js";
+import { coreAppRoutes } from "./routes/core-app.js";
+import { CoreAppAccess } from "./domain/core-app-access.js";
+import { EnvironmentLifecycle } from "./domain/environment-lifecycle.js";
+import { EnvironmentPlatform, type EnvironmentDriver } from "./domain/environment-platform.js";
+import { OpenShellDriver } from "./adapters/openshell-driver.js";
+import { environmentRoutes } from "./routes/environments.js";
 import { healthDiagnosisRoutes } from "./routes/health-diagnosis.js";
 import type { HealthDiagnosisService } from "./domain/health-diagnosis.js";
 import type { HealthPolicyStore } from "./domain/health-policy.js";
@@ -33,7 +47,11 @@ import type { DiscoveryRepository } from "./domain/discovery-repository.js";
 import type { ClaimService } from "./domain/claim-service.js";
 import type { SelfAttachService } from "./domain/self-attach-service.js";
 import { rigsRoutes } from "./routes/rigs.js";
+import { rigDeliveryDrainRoutes } from "./routes/rig-delivery-drain.js";
 import { OPERATION_CONTRACT, OPERATION_KINDS } from "./domain/operation-correlation.js";
+import { teamOperationsCapabilities } from "./domain/team-operations.js";
+import { MEMBER_CONNECTION_CONTRACT, ROUTE_DECLARATIONS } from "./domain/connection-contract.js";
+import { resolveMemberConnection } from "./domain/member-connection.js";
 import { sessionsRoutes, nodesRoutes, sessionAdminRoutes } from "./routes/sessions.js";
 import { adaptersRoutes } from "./routes/adapters.js";
 import { eventsRoute } from "./routes/events.js";
@@ -62,7 +80,7 @@ import { transcriptRoutes } from "./routes/transcripts.js";
 import { transportRoutes } from "./routes/transport.js";
 import { compactionRoutes } from "./routes/compaction.js";
 import type { ClaudeCompactionEnforcer } from "./domain/claude-compaction-enforcer.js";
-import { activityRoutes } from "./routes/activity.js";
+import { activityRoutes, guestActivityRoutes } from "./routes/activity.js";
 import { askRoutes } from "./routes/ask.js";
 import { wakeResolveRoutes } from "./routes/wake-resolve.js";
 import type { AskService } from "./domain/ask-service.js";
@@ -81,6 +99,7 @@ import type { SkillLibraryDiscoveryService } from "./domain/skill-library-discov
 import { configRoutes } from "./routes/config.js";
 import { mcpRoutes } from "./routes/mcp.js";
 import { hostsRoutes } from "./routes/hosts.js";
+import { networkRoutes } from "./routes/network.js";
 import { hostReadThrough } from "./domain/hosts/read-through.js";
 import { jsonBodyErrorHandler, trackJsonBodyParseErrors } from "./middleware/json-body-error.js";
 import { getSelfHostId, getSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
@@ -107,6 +126,7 @@ import { ticketFactoryRoutes } from "./routes/ticket-factory.js";
 import { cronRoutes } from "./routes/cron.js";
 import { rigRenameRoutes } from "./routes/rig-rename.js";
 import { missionControlRoutes } from "./routes/mission-control.js";
+import { queueTransferRoutes } from "./routes/queue-transfer.js";
 import { slicesRoutes } from "./routes/slices.js";
 import { reviewRoutes } from "./routes/review.js";
 import { rigModeRoutes } from "./routes/rig-mode.js";
@@ -123,8 +143,13 @@ import { telemetryRoutes } from "./routes/telemetry.js";
 import { fleetStoreRoutes } from "./routes/fleet-store.js";
 import { proofRoutes } from "./routes/proof.js";
 import { scopeApproveRoutes } from "./routes/scope-approve.js";
-import { registerTerminalAuthOnly, registerTerminalWs } from "./routes/terminal-ws.js";
+import { registerTerminalWs } from "./routes/terminal-ws.js";
+import { closeWebSocketServer } from "./daemon-shutdown.js";
 import { createNodeWebSocket } from "@hono/node-ws";
+import { ReverseChannelHub, reverseChannelContext, registerReverseChannelRoute } from "./domain/hosts/reverse-channel.js";
+import { ReverseAttempts, registerAttemptRoutes } from "./domain/hosts/reverse-attempt.js";
+import { HomeDialer, reverseEntrance } from "./domain/hosts/home-dialer.js";
+import { authBearerTokenMiddleware } from "./middleware/auth-bearer-token.js";
 import { steeringRoutes } from "./routes/steering.js";
 import { healthSummaryRoutes } from "./routes/health-summary.js";
 import { memoryCoverageRoutes } from "./routes/memory-coverage.js";
@@ -133,6 +158,7 @@ import { healthRoutes } from "./routes/health.js";
 import { gatewayRoutes } from "./routes/gateway.js";
 import type { StreamStore } from "./domain/stream-store.js";
 import { createSlowOpRequestMiddleware, type SlowOperationInstrumentation } from "./domain/slow-op-recorder.js";
+import { createMutationTraceMiddleware, type MutationTraceSink } from "./domain/mutation-trace.js";
 import type { QueueRepository } from "./domain/queue-repository.js";
 import type { InboxHandler } from "./domain/inbox-handler.js";
 import type { OutboxHandler } from "./domain/outbox-handler.js";
@@ -151,12 +177,37 @@ import { seatRoutes } from "./routes/seat.js";
 import { createRouteTimingMiddleware } from "./domain/route-timing-recorder.js";
 import { browserBoundary, type BrowserBoundaryOptions } from "./middleware/browser-boundary.js";
 
+/**
+ * A browser-boundary allowlist, read once as the server is made: the environment variable whenever it is set (even to "", which
+ * clears it), otherwise the saved daemon.allowed_* setting. A change to either applies at the next daemon start.
+ */
+export function bootAllowList(envName: string, key: "daemon.allowed_hosts" | "daemon.allowed_origins",
+  store?: { resolveOne(key: "daemon.allowed_hosts" | "daemon.allowed_origins"): { value: unknown } }): string | undefined {
+  if (process.env[envName] !== undefined) return process.env[envName];
+  try {
+    const v = store?.resolveOne(key).value;
+    return typeof v === "string" && v ? v : undefined;
+  } catch (error) {
+    // Said once at start: without it a name the saved list allows would be refused as untrusted with nothing to explain why.
+    console.warn(`[openrig] ${key} couldn't be read (${error instanceof Error ? error.message : String(error)}); starting without its saved list`);
+    return undefined;
+  }
+}
+
 export interface AppDeps {
+  runnerChannel?: RunnerChannel;
+  environmentDriver?: EnvironmentDriver;
+  environmentArtifactRoot?: string;
+  environmentStateRoot?: string;
   /** Boot-time DB context observations, not a live exclusion guarantee. */
   databaseWarnings?: string[];
   proofSourceWatch?: import("./domain/proof/source-watch.js").ProofSourceWatch;
   /** S20 — effective bind plan for the health surface (absent = legacy body). */
   bindPlan?: { mode: "explicit" | "default"; hosts: string[]; tailscaleDetected: boolean; ignoredRoutingHost?: string };
+  /** Main daemon HTTP sockets actually bound, independent of the startup bind plan. */
+  boundListeners?: () => Array<{ address: string; port: number }>;
+  /** The machine's side of a reverse link: dials its home once this daemon listens (index.ts starts it). Set by createApp. */
+  homeDialer?: HomeDialer;
   rigRepo: RigRepository;
   sessionRegistry: SessionRegistry;
   /** P7 — daemon lifecycle record store + this boot's epoch (heartbeat + clean-shutdown). */
@@ -166,7 +217,11 @@ export interface AppDeps {
   nodeLauncher: NodeLauncher;
   /** Seat-scoped explicit fresh launch composes the same startup owner as rig launch. */
   startupOrchestrator?: import("./domain/startup-orchestrator.js").StartupOrchestrator;
+  /** Arms a seat's continuity notice for the occupant a fresh launch just started (the restore path has its own copy of this dep). */
+  armSeatContinuity?: (rigId: string, nodeId: string) => Promise<string | null>;
   tmuxAdapter: TmuxAdapter;
+  /** Shared process census used by startup observations and native lineage checks. */
+  listProcesses?: import("./domain/native-process-lineage.js").NativeProcessLister;
   /** OPR.0.4.6.02 S1 — the shared tmux option-defaults applier, exposed to
    *  the seat-handover route so a fresh successor gets launch-only defaults. */
   tmuxOptionDefaults?: TmuxOptionDefaultsApplier;
@@ -220,7 +275,10 @@ export interface AppDeps {
   wakeResolveService?: WakeResolveService;
   chatRepo?: ChatRepository;
   streamStore?: StreamStore;
+  streamIntakeCoordinator?: import("./domain/stream-intake.js").StreamIntakeCoordinator;
   slowOpRecorder?: SlowOperationInstrumentation;
+  /** Edge trace of state-changing requests through the diagnostics path; absent = off. */
+  mutationTrace?: MutationTraceSink;
   requestPhaseObserver?: import("./domain/request-phase-observer.js").RequestPhaseObserver;
   queueRepo?: QueueRepository;
   /** S02 — the standing stuck sweep's observable heartbeat (ADDITIVE on healthz;
@@ -229,12 +287,17 @@ export interface AppDeps {
   /** S01 — the wake-or-escalate ladder's heartbeat + open-escalations count (ADDITIVE on
    *  healthz; absent = legacy body). Part of the operator rung's stated delivery floor. */
   wakeLadderStatus?: import("./domain/queue-wake-ladder.js").WakeLadderStatus;
+  /** #3315 — whether the daemon reaches its tmux server(s), a separate axis from the daemon being up: healthz keeps
+   *  `status: "ok"` and adds `terminals` (ADDITIVE; absent = legacy body). */
+  terminalReachability?: import("./domain/terminal-server-reachability.js").TerminalServerReachability;
   inboxHandler?: InboxHandler;
   outboxHandler?: OutboxHandler;
   shadowCapture?: import("./domain/shadow-capture.js").ShadowCapture;
   shadowCaptureError?: string;
   projectClassifier?: ProjectClassifier;
   classifierLeaseManager?: ClassifierLeaseManager;
+  /** What OpenRig wrote to a Codex config, for the person's conversation's next handover or close (routes/queue.ts). */
+  codexConfigChanges?: import("./domain/codex-config-changes.js").CodexConfigChanges;
   /** 0.6.0 S02 P1: durable classification attempt ledger. */
   classificationAttemptLedger?: ClassificationAttemptLedger;
   viewProjector?: ViewProjector;
@@ -242,12 +305,23 @@ export interface AppDeps {
   watchdogHistoryLog?: WatchdogHistoryLog;
   watchdogPolicyEngine?: WatchdogPolicyEngine;
   watchdogScheduler?: WatchdogScheduler;
+  seatReaper?: import("./domain/seat-reaper-service.js").SeatReaperService;
+  /** #2940: relaunches a keep_alive seat that falls while the daemon runs. Started after the listener binds; stopped first. */
+  keepAliveSupervisor?: import("./domain/keep-alive-supervisor.js").KeepAliveSupervisor;
+  /** The outbound network connector (`rig network`); started after the listener binds. */
+  networkConnector?: import("./domain/network/network-connector.js").NetworkConnectorService;
+  /** The fleet inventory export to enrolled accounts; made after the app (it reads this daemon's routes), started with the
+   *  connector. */
+  fleetInventory?: import("./domain/network/fleet-inventory.js").FleetInventoryExporter;
   /** B8 / slice-07 A3 — the model-divergence monitor (effective-vs-pinned, four-channel proclaim). */
   modelDivergenceMonitor?: import("./domain/model-divergence/model-divergence-monitor.js").ModelDivergenceMonitor;
+  savedSettingsHealth?: import("./domain/saved-settings-health.js").SavedSettingsHealthSource;
   /** S10 — the in-daemon gateway subsystem (amended M1 §3: in-process, no second deployable).
    *  Optional so test harnesses constructing AppDeps directly need not provide one; the health
    *  route reports honestly when absent. */
   gatewaySubsystem?: import("./domain/gateway/gateway-subsystem.js").GatewaySubsystem;
+  /** Concrete local relay inbound handler (`POST /api/gateway/relay/inbound`). */
+  relayInboundHandler?: import("./domain/gateway/relay-inbound.js").RelayInboundHandler;
   periodicSnapshotScheduler?: import("./domain/periodic-snapshot-scheduler.js").PeriodicSnapshotScheduler;
   /** RIG-84: daemon cron for orchestration-layer shell jobs; routes answer 503 when absent. */
   cronJobScheduler?: import("./domain/cron-job-scheduler.js").CronJobScheduler;
@@ -288,6 +362,7 @@ export interface AppDeps {
   reviewGatherer?: import("./domain/review/gather.js").ReviewGatherer;
   // OPR.0.4.6.02 C3 — the terminal-provider-ride composer (herdr/cmux views).
   terminalService?: import("./domain/terminal/terminal-service.js").TerminalService;
+  rexStatusRelay?: import("./domain/terminal/rex-agent-status.js").RexAgentStatusRelay;
   sliceDetailProjector?: import("./domain/slices/slice-detail-projector.js").SliceDetailProjector;
   /** User Settings v0 — daemon-side settings store (env > file > default). */
   settingsStore?: import("./domain/user-settings/settings-store.js").SettingsStore;
@@ -302,6 +377,8 @@ export interface AppDeps {
   filesAllowlist?: import("./domain/files/path-safety.js").AllowlistRoot[];
   /** UI Enhancement Pack v0 — atomic write service (item 4). */
   fileWriteService?: import("./domain/files/file-write-service.js").FileWriteService | null;
+  /** The local Studio Files service (`files.studio_socket`): the roots it serves are saved and versioned through it. */
+  studioFiles?: import("./domain/files/studio-files.js").StudioFilesClient | null;
   /** UI Enhancement Pack v0 — workspace PROGRESS.md indexer (item 1B). */
   progressIndexer?: import("./domain/progress/progress-indexer.js").ProgressIndexer;
   /** Operator Surface Reconciliation v0 — steering composer (item 1). */
@@ -316,8 +393,19 @@ export interface AppDeps {
   missionControlBearerToken?: string | null;
   terminalBearerToken?: string | null;
   enableNodeWebSocket?: boolean;
-  /** `ui.enabled`: serve the web UI pages and its terminal WebSocket. Off unless true; /api routes are unaffected. */
+  /** `ui.enabled`: serve the web UI pages and assets. Off unless true; terminal API routes are independent. */
   webUiEnabled?: boolean;
+  /** Managed local Studio is a separate browser origin; API routes stay on this daemon. */
+  studioEntry?: { state: "starting" | "ready" | "failed" | "stopping"; url?: string; notice?: string; reason?: string; command?: string;
+    /** Ready only: the running UI's loopback address, which a sign-in door forwards to; `url` stays where a person opens Studio. */
+    upstream?: string;
+    /** Ready only: "door" when a sign-in door's settings composed it (studio.environment_file), else "local"; and the launched Apps version. */
+    mode?: "local" | "door"; apps?: { version: string | null } };
+  /** What Core last learned about the owner's Tailscale Serve config for Studio (studio-origins.ts serveWatch); health shows it. */
+  studioServeConfig?: () => ServeConfigState | undefined;
+  /** Addresses already used by the running Studio; health exposes only its UI, never preview slots. */
+  studioServed?: () => ServedOrigins;
+  disableStudioExtension?: (kind: "app" | "provider", id: string) => Promise<{ archived: string; ready: boolean; url?: string }>;
   /** This machine's own extra names for the /api browser boundary (createDaemon wires the
    *  Tailscale MagicDNS self-name lookup). Absent: loopback, IP literals and OS names only. */
   selfNameDiscovery?: () => Promise<string[]>;
@@ -367,6 +455,7 @@ export interface AppDeps {
    * auto share one back-half state machine — no second restore path).
    */
   compactionEnforcer?: ClaudeCompactionEnforcer;
+  piCompactionService?: import("./domain/pi-compaction-service.js").PiCompactionService;
   /**
    * GHOST-STAGE (e/Class-B) — the canonical OccupantInvalidator, constructed once in startup and
    * injected so SeatHandoverService.commit()'s re-key call actually FIRES (dev-driver's fold added
@@ -377,6 +466,8 @@ export interface AppDeps {
   agentActivityStore?: AgentActivityStore;
   seatAttentionReconciler?: import("./domain/seat-attention-reconciler.js").SeatAttentionReconciler;
   activityHookToken?: string;
+  /** Slice 13: opted-in Claude seats' hook bridge (the waiters' routes and the seat preference). */
+  hookBridge?: import("./domain/hook-bridge.js").HookBridge;
   serviceOrchestrator?: import("./domain/service-orchestrator.js").ServiceOrchestrator;
   composeAdapter?: import("./adapters/compose-services-adapter.js").ComposeServicesAdapter;
   uiDistDir?: string | null;
@@ -398,6 +489,11 @@ export interface AppDeps {
    * evidence (loop lag / last-tick age / utilization / healthy verdict).
    */
   eventLoopMonitor?: import("./domain/event-loop-monitor.js").EventLoopMonitor;
+  /** The host's CPU sampler and the home and database paths `GET /api/ps/resources` measures. Constructed in startup.ts;
+   *  absent in direct-construction test harnesses, where the route leaves its host figures out. */
+  hostResources?: import("./domain/host-resources.js").HostResources;
+  /** Bound HTTP is not startup-ready until native lifecycle control is published. */
+  startupReady?: () => boolean;
   /**
    * OPR.0.4.3.21 — request-duration recorder for the expensive topology
    * routes. Optional (same rationale). When present, one timing middleware is
@@ -439,6 +535,15 @@ function resolveDefaultUiDistDir(): string {
 export const WEB_UI_OFF_MESSAGE =
   "The OpenRig web UI is off. To turn it on, run `rig config set ui.enabled true`, then stop and start the daemon (`rig daemon stop`, `rig daemon start`).\n";
 
+/** The answer to another computer asking for the classic UI, which is served only on loopback at this address. */
+export function classicUiLocalOnlyMessage(port: string | number): string {
+  return `The classic UI is available only on this computer: open http://127.0.0.1:${port}/classic/ there.\n`;
+}
+
+/** The answer to another computer asking for any other page: no web UI is served to it here. */
+export const WEB_UI_NOT_SERVED_HERE_MESSAGE =
+  "OpenRig's web UI isn't served on this address. Open Studio from this computer, or through your Tailscale Serve address.\n";
+
 function safeResolveUiPath(uiDistDir: string, requestPath: string): string | null {
   const relativePath = requestPath.replace(/^\/+/, "") || "index.html";
   const resolvedPath = nodePath.resolve(uiDistDir, relativePath);
@@ -466,6 +571,28 @@ function isUiAssetRequestPath(requestPath: string): boolean {
     || relativePath === "favicon.ico"
     || relativePath === "robots.txt"
     || relativePath === "manifest.webmanifest";
+}
+
+/** Dedicated activity ingress. Never mount the host API or activity read routes here. */
+export function createGuestActivityApp(deps: AppDeps): Hono {
+  const app = new Hono();
+  app.use("*", async (c, next) => {
+    c.set("agentActivityStore" as never, deps.agentActivityStore);
+    c.set("sessionRegistry" as never, deps.sessionRegistry);
+    c.set("eventBus" as never, deps.eventBus);
+    c.set("seatActivityService" as never, deps.seatActivityService);
+    c.set("runtimeAdapters" as never, deps.runtimeAdapters ?? {});
+    c.set("tmuxAdapter" as never, deps.tmuxAdapter);
+    // Read only by the runner permission routes, the one other thing a grant can do on this router.
+    c.set("queueRepo" as never, deps.queueRepo);
+    c.set("rigRepo" as never, deps.rigRepo);
+    c.set("streamStore" as never, deps.streamStore);
+    // Studio's address while it's ready: a seat's permission ask then points to the prompt's card in Needs you.
+    c.set("studioUrl" as never, () => deps.studioEntry?.state === "ready" ? deps.studioEntry.url : undefined);
+    await next();
+  });
+  app.route("/api/activity", guestActivityRoutes);
+  return app;
 }
 
 export function createApp(deps: AppDeps): Hono {
@@ -522,6 +649,29 @@ export function createApp(deps: AppDeps): Hono {
     throw new Error("createApp: podInstantiator must share the same db handle");
   }
 
+  const environmentPlatform = new EnvironmentPlatform(deps.rigRepo.db, deps.environmentDriver ?? new OpenShellDriver());
+  const environmentLifecycle = new EnvironmentLifecycle(environmentPlatform, deps.queueRepo,
+    deps.environmentStateRoot ?? nodePath.join(process.cwd(), ".openrig-environment-state"), async binding => {
+      const current = deps.sessionRegistry.getBindingForNode(binding.nodeId!);
+      if (!current?.tmuxSession || current.tmuxSession !== binding.seat) return { confirmed: false };
+      const result = await deps.tmuxAdapter.killSession(current.tmuxSession, () => {
+        const now = deps.sessionRegistry.getBindingForNode(binding.nodeId!);
+        if (now?.id !== current.id || now.tmuxSession !== current.tmuxSession) throw new Error("The selected viewer changed");
+      });
+      return { confirmed: result.ok || result.code === "session_not_found" };
+    });
+  let completionPending = false, completionDirty = false;
+  const requestCompletionCheck = () => {
+    completionDirty = true;
+    if (completionPending) return;
+    completionPending = true;
+    void (async () => {
+      while (completionDirty) { completionDirty = false; await environmentLifecycle.checkCompletions(); }
+    })().catch(() => {}).finally(() => { completionPending = false; });
+  };
+  deps.eventBus.subscribe(event => { if (event.type === "queue.updated") requestCompletionCheck(); });
+  // Reconcile durable selected completions after a daemon restart; construction itself invokes no provider.
+  queueMicrotask(requestCompletionCheck);
   const app = new Hono();
   if (deps.requestPhaseObserver) app.use("*", deps.requestPhaseObserver.middleware());
   // A malformed request body is a 400, not the default 500.
@@ -533,17 +683,23 @@ export function createApp(deps: AppDeps): Hono {
   // Inject dependencies into context for all routes
   app.use("*", async (c, next) => {
     c.set("rigRepo" as never, deps.rigRepo);
+    c.set("environmentPlatform" as never, environmentPlatform);
+    c.set("environmentLifecycle" as never, environmentLifecycle);
+    c.set("environmentArtifactRoot" as never, deps.environmentArtifactRoot ?? nodePath.join(process.cwd(), "artifacts", "environments"));
     c.set("sessionRegistry" as never, deps.sessionRegistry);
     c.set("eventBus" as never, deps.eventBus);
     c.set("nodeLauncher" as never, deps.nodeLauncher);
     c.set("startupOrchestrator" as never, deps.startupOrchestrator);
+    c.set("armSeatContinuity" as never, deps.armSeatContinuity);
     c.set("tmuxAdapter" as never, deps.tmuxAdapter);
+    c.set("listProcesses" as never, deps.listProcesses);
     c.set("tmuxOptionDefaults" as never, deps.tmuxOptionDefaults);
     c.set("sessionEnv" as never, deps.sessionEnv);
     c.set("runtimeSessionEnv" as never, deps.runtimeSessionEnv);
     c.set("cmuxAdapter" as never, deps.cmuxAdapter);
     // S10 — the in-daemon gateway subsystem handle (health surface + dispatch seam).
     c.set("gatewaySubsystem" as never, deps.gatewaySubsystem);
+    c.set("relayInboundHandler" as never, deps.relayInboundHandler);
     // Slice 24 — per-rig CMUX workspace launcher wiring.
     c.set(
       "cmuxLayoutService" as never,
@@ -574,17 +730,21 @@ export function createApp(deps: AppDeps): Hono {
     c.set("rigExpansionService" as never, deps.rigExpansionService);
     c.set("rigLifecycleService" as never, deps.rigLifecycleService);
     c.set("psProjectionService" as never, deps.psProjectionService);
+    c.set("hostResources" as never, deps.hostResources);
     c.set("upRouter" as never, deps.upRouter);
     c.set("teardownOrchestrator" as never, deps.teardownOrchestrator);
     c.set("podInstantiator" as never, deps.podInstantiator);
     c.set("podBundleSourceResolver" as never, deps.podBundleSourceResolver);
     c.set("runtimeAdapters" as never, deps.runtimeAdapters ?? {});
     c.set("transcriptStore" as never, deps.transcriptStore);
+    c.set("runnerChannel" as never, deps.runnerChannel);
     c.set("sessionTransport" as never, deps.sessionTransport);
     c.set("askService" as never, deps.askService);
     c.set("wakeResolveService" as never, deps.wakeResolveService);
     c.set("chatRepo" as never, deps.chatRepo);
     c.set("streamStore" as never, deps.streamStore);
+    // Studio's address while it's ready: a seat's permission ask then points to the prompt's card in Needs you.
+    c.set("studioUrl" as never, () => deps.studioEntry?.state === "ready" ? deps.studioEntry.url : undefined);
     c.set("queueRepo" as never, deps.queueRepo);
     c.set("inboxHandler" as never, deps.inboxHandler);
     c.set("outboxHandler" as never, deps.outboxHandler);
@@ -592,12 +752,15 @@ export function createApp(deps: AppDeps): Hono {
     c.set("shadowCaptureError" as never, deps.shadowCaptureError);
     c.set("projectClassifier" as never, deps.projectClassifier);
     c.set("classifierLeaseManager" as never, deps.classifierLeaseManager);
+    c.set("codexConfigChanges" as never, deps.codexConfigChanges);
     c.set("classificationAttemptLedger" as never, deps.classificationAttemptLedger);
     c.set("viewProjector" as never, deps.viewProjector);
     c.set("watchdogJobsRepo" as never, deps.watchdogJobsRepo);
     c.set("watchdogHistoryLog" as never, deps.watchdogHistoryLog);
     c.set("watchdogPolicyEngine" as never, deps.watchdogPolicyEngine);
     c.set("watchdogScheduler" as never, deps.watchdogScheduler);
+    c.set("networkConnector" as never, deps.networkConnector);
+    c.set("fleetInventory" as never, deps.fleetInventory);
     c.set("workflowRuntime" as never, deps.workflowRuntime);
     c.set("cronJobScheduler" as never, deps.cronJobScheduler);
     c.set("rigRenameService" as never, deps.rigRenameService);
@@ -619,6 +782,7 @@ export function createApp(deps: AppDeps): Hono {
     c.set("settingsStore" as never, deps.settingsStore);
     c.set("previewRateLimiter" as never, deps.previewRateLimiter);
     c.set("fileWriteService" as never, deps.fileWriteService);
+    c.set("studioFiles" as never, deps.studioFiles);
     c.set("progressIndexer" as never, deps.progressIndexer);
     c.set("steeringComposer" as never, deps.steeringComposer);
     c.set("missionControlAuditBrowse" as never, deps.missionControlAuditBrowse);
@@ -641,6 +805,7 @@ export function createApp(deps: AppDeps): Hono {
     c.set("healthCheckpoints" as never, deps.healthCheckpoints);
     c.set("contextMonitor" as never, deps.contextMonitor);
     c.set("compactionEnforcer" as never, deps.compactionEnforcer);
+    c.set("piCompactionService" as never, deps.piCompactionService);
     c.set("occupantInvalidator" as never, deps.occupantInvalidator);
     c.set("nodeCmuxService" as never, deps.nodeCmuxService);
     c.set("agentActivityStore" as never, deps.agentActivityStore);
@@ -653,7 +818,9 @@ export function createApp(deps: AppDeps): Hono {
     c.set("stuckMessageSweeper" as never, deps.stuckMessageSweeper);
     c.set("turnAnomalyDetector" as never, deps.turnAnomalyDetector);
     c.set("seatStructuralActivityService" as never, deps.seatStructuralActivityService);
+    c.set("seatIdentityReconciler" as never, deps.seatIdentityReconciler);
     c.set("activityHookToken" as never, deps.activityHookToken);
+    c.set("hookBridge" as never, deps.hookBridge);
     c.set("serviceOrchestrator" as never, deps.serviceOrchestrator);
     c.set("composeAdapter" as never, deps.composeAdapter);
     c.set("kernelBootTracker" as never, deps.kernelBootTracker);
@@ -678,14 +845,44 @@ export function createApp(deps: AppDeps): Hono {
   if (deps.slowOpRecorder?.recordRequest) {
     app.use("*", createSlowOpRequestMiddleware(deps.slowOpRecorder));
   }
+  // Mutation trace: same registration seam and isolation contract as the request-timing
+  // observer above — registered only when the trace is turned on (opt-in), and it rides
+  // the recorder's bounded diagnostics path rather than writing on the request thread.
+  if (deps.mutationTrace) {
+    app.use("*", createMutationTraceMiddleware(deps.mutationTrace));
+  }
+
+  // The reverse channel: a machine with no route in dials this home and holds one WebSocket; its `transport: reverse` entry is
+  // served over that channel through the same fetch, registry and socket seams every remote path reads (domain/hosts/reverse-channel.ts).
+  // On when OPENRIG_REVERSE_CHANNEL=1 (a home that machines dial sets it); off, nothing below changes and no route exists.
+  const reverseHub = process.env.OPENRIG_REVERSE_CHANNEL === "1" ? new ReverseChannelHub({ pingMs: 15_000 }) : null;
+  if (reverseHub) app.use("*", reverseChannelContext(reverseHub));
+  // The machine's side: any daemon can dial its home once linked (`rig host dial-home`); it only dials when dial-home.json says where.
+  // Behind a sign-in door (OPENRIG_REVERSE_ENTRANCE), frames from the home go to the door's daemon listener, never this daemon's own.
+  const entrance = reverseEntrance(process.env.OPENRIG_REVERSE_ENTRANCE);
+  const ownListener = (): string | null => {
+    const l = deps.boundListeners?.()[0];
+    if (!l) return null;
+    const host = l.address === "0.0.0.0" || l.address === "::" ? "127.0.0.1" : l.address.includes(":") ? `[${l.address}]` : l.address;
+    return `http://${host}:${l.port}`;
+  };
+  const homeDialer = deps.homeDialer ?? new HomeDialer({
+    token: deps.missionControlBearerToken ?? null,
+    localProblem: () => (entrance.kind === "invalid" ? entrance.why : null),
+    localUrl: () => (entrance.kind === "door" ? entrance.url : entrance.kind === "invalid" ? null : ownListener()),
+    // A link attempt's pairing requests go to this daemon itself: before pairing the home holds no pass for this machine's door.
+    ownUrl: ownListener,
+    log: (line) => console.log(line),
+  });
+  deps.homeDialer = homeDialer;
 
   // Browser boundary: target name and browser Origin, checked once per /api request
   // (WebSocket upgrades included), before the remote read-through and every route.
   app.use("/api/*", browserBoundary({
     webUiEnabled: deps.webUiEnabled === true,
     bearerTokens: [deps.terminalBearerToken, deps.missionControlBearerToken],
-    allowedOrigins: process.env.OPENRIG_ALLOWED_ORIGINS,
-    allowedHosts: process.env.OPENRIG_ALLOWED_HOSTS,
+    allowedOrigins: bootAllowList("OPENRIG_ALLOWED_ORIGINS", "daemon.allowed_origins", deps.settingsStore),
+    allowedHosts: bootAllowList("OPENRIG_ALLOWED_HOSTS", "daemon.allowed_hosts", deps.settingsStore),
     discoverSelfNames: deps.selfNameDiscovery,
     onDecision: deps.browserBoundaryObserver,
   }));
@@ -699,6 +896,7 @@ export function createApp(deps: AppDeps): Hono {
   app.use("/api/*", hostReadThrough());
 
   app.get("/healthz", (c) => {
+    if (deps.startupReady?.() === false) return c.json({ status: "starting", pid: process.pid }, 503);
     // OPR.0.4.3.21 — enrich the health surface with event-loop wedge evidence
     // when the monitor is wired. Process identity is additive with or without the monitor.
     // OPR.0.4.4.11 FR-7 — a STAMPED build additionally carries
@@ -732,9 +930,12 @@ export function createApp(deps: AppDeps): Hono {
       ? { slowOperations: deps.slowOpRecorder.snapshot() }
       : {};
     // S20 — bind provenance on the health surface (ADDITIVE; absent = legacy body):
-    // adoption gates derive the REQUIRED listener set from this and then prove each
-    // host by probing it — binding evidence, never config echo.
-    const bind = deps.bindPlan ? { bind: deps.bindPlan } : {};
+    // adoption gates derive the REQUIRED listener set from the plan. Bound sockets
+    // are separate evidence, and do not imply reachability from another machine.
+    const bind = {
+      ...(deps.bindPlan ? { bind: deps.bindPlan } : {}),
+      ...(deps.boundListeners ? { listeners: deps.boundListeners() } : {}),
+    };
     // S02 — quiet is cheap but observable: the standing stuck sweep's heartbeat rides
     // healthz (ADDITIVE; absent = legacy body), so a clean sweep needs no row and a
     // failing sweep is loud without one.
@@ -742,8 +943,28 @@ export function createApp(deps: AppDeps): Hono {
     // S01 — the wake ladder's heartbeat is half of the operator rung's honest delivery
     // floor (escalation view + daemon-health); same additive contract.
     const wakeLadder = deps.wakeLadderStatus ? { wakeLadder: deps.wakeLadderStatus.snapshot() } : {};
+    // #3315 — the daemon answering (status "ok") is not its terminals answering: `terminals` says whether its tmux
+    // server is reachable, from memory, without calling tmux. ADDITIVE; absent = legacy body.
+    const terminals = deps.terminalReachability ? { terminals: deps.terminalReachability.snapshot() } : {};
+    // Health is unauthenticated: report only a conservative executable name, never arguments or paths.
+    const backgroundWork = (() => {
+      if (!deps.seatIdentityReconciler) return {};
+      try {
+        return { backgroundWork: deps.seatIdentityReconciler.backgroundWorkUnknown()
+          .map(({ processes, ...item }) => ({ ...item, processes: processes.map(({ pid, startedAt, command }) => {
+            const executable = nodePath.basename(command.trim().split(/\s+/, 1)[0] ?? "");
+            return { pid, startedAt, command: /^[a-zA-Z0-9._+-]{1,128}$/.test(executable) ? executable : "unknown" };
+          }) })) };
+      } catch {
+        return { backgroundWorkUnavailable: true };
+      }
+    })();
+    const serveConfig = deps.studioServeConfig?.();
+    const served = deps.studioEntry?.state === "ready" ? deps.studioServed?.() : undefined;
+    const studio = deps.studioEntry ? { studio: { ...deps.studioEntry, ...(serveConfig ? { serveConfig } : {}),
+      ...(served ? { served: { origins: served.origins, publicOrigins: served.publicOrigins } } : {}) } } : {};
     if (!monitor) {
-      return c.json({ status: "ok", ...processIdentity, ...stamp, ...selfHost, ...slowOperations, ...bind, ...stuckSweep, ...wakeLadder });
+      return c.json({ status: "ok", ...processIdentity, ...stamp, ...selfHost, ...slowOperations, ...bind, ...stuckSweep, ...wakeLadder, ...terminals, ...backgroundWork, ...studio });
     }
     const eventLoop = monitor.snapshot();
     return c.json({
@@ -757,11 +978,40 @@ export function createApp(deps: AppDeps): Hono {
       ...bind,
       ...stuckSweep,
       ...wakeLadder,
+      ...backgroundWork,
+      ...terminals,
+      ...studio,
     });
   });
 
   app.route("/api/rigs", rigsRoutes);
+  app.post("/api/studio/extensions/:kind/:id/disable",
+    authBearerTokenMiddleware({ expectedToken: deps.missionControlBearerToken ?? null }), async c => {
+      const { kind, id } = c.req.param();
+      // The route accepts one extension name, never a path outside its workspace.
+      if ((kind !== "app" && kind !== "provider") || !id || id === "." || id === ".." || /[\\/\0]/.test(id)) {
+        return c.json({ error: "invalid_extension", message: "Use an app or provider and its extension name." }, 400);
+      }
+      if (!deps.disableStudioExtension) return c.json({ error: "studio_not_configured", message: "Managed Studio is not configured on this daemon." }, 503);
+      try { return c.json(await deps.disableStudioExtension(kind, id)); }
+      catch (error) {
+        const missing = (error as NodeJS.ErrnoException).code === "ENOENT";
+        return c.json({ error: "studio_extension_recovery_failed",
+          message: missing ? `This Studio has no ${kind} extension named "${id}".` : error instanceof Error ? error.message : String(error) },
+          missing ? 404 : 500);
+      }
+    });
+
+  app.route("/api/rigs/:rigId/delivery-drain", rigDeliveryDrainRoutes);
   app.get("/api/operations/capabilities", (c) => c.json({ contract: OPERATION_CONTRACT, kinds: OPERATION_KINDS }));
+  app.get("/api/team-operations/capabilities", (c) => c.json(teamOperationsCapabilities()));
+  // What each delivery route declares it supports, and with ?session=, the route and declaration of the member that
+  // address names.
+  app.get("/api/member-connection/capabilities", (c) => {
+    const member = c.req.query("session")?.trim();
+    return c.json({ contract: MEMBER_CONNECTION_CONTRACT, routes: ROUTE_DECLARATIONS,
+      ...(member ? { member: resolveMemberConnection(deps.rigRepo.db, deps.queueRepo, member) } : {}) });
+  });
   app.route("/api/rigs/:rigId/sessions", sessionsRoutes);
   // Slice 24 — per-rig CMUX workspace launcher.
   app.route("/api/rigs/:rigId/cmux", rigCmuxRoutes);
@@ -793,14 +1043,22 @@ export function createApp(deps: AppDeps): Hono {
   app.route("/api/compaction", compactionRoutes({ bearerToken: deps.terminalBearerToken ?? null }));
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let injectWebSocket: (server: any) => void = () => {};
-  // The terminal WebSocket only serves the web UI, so it exists only while the web UI is on.
-  if (deps.enableNodeWebSocket && deps.webUiEnabled === true) {
+  // Terminal API clients also run outside the daemon's web UI; keep the existing auth and browser boundary.
+  if (deps.enableNodeWebSocket) {
     const ws = createNodeWebSocket({ app });
     injectWebSocket = ws.injectWebSocket as never;
     _lastInjectWebSocket = injectWebSocket;
-    registerTerminalWs(app, ws.upgradeWebSocket as never, { bearerToken: deps.terminalBearerToken ?? null });
-  } else if (deps.enableNodeWebSocket) {
-    registerTerminalAuthOnly(app, { bearerToken: deps.terminalBearerToken ?? null });
+    const closeTerminalSessions = registerTerminalWs(app, ws.upgradeWebSocket as never, { bearerToken: deps.terminalBearerToken ?? null,
+      fixedGeometry: () => deps.settingsStore?.resolveOne("terminal.fixed_geometry").value === true });
+    if (reverseHub) {
+      registerReverseChannelRoute(app, ws.upgradeWebSocket as never, reverseHub);
+      // Pairing a machine that can't be reached: the owner's attempts (operator bearer) and the machine's attempt connection.
+      registerAttemptRoutes(app, ws.upgradeWebSocket as never, reverseHub, new ReverseAttempts(reverseHub),
+        authBearerTokenMiddleware({ expectedToken: deps.missionControlBearerToken ?? null }) as never,
+        { dialUrl: () => process.env.OPENRIG_REVERSE_DIAL_URL?.trim() || null });
+    }
+    // Shutdown's connections phase closes these clients; the terminals' cleanup is awaited before tmux control closes.
+    _lastWebSocketShutdown = { closeWebSocketConnections: () => closeWebSocketServer(ws.wss), closeTerminalSessions };
   }
   app.route("/api/activity", activityRoutes);
   app.route("/api/ask", askRoutes);
@@ -821,10 +1079,14 @@ export function createApp(deps: AppDeps): Hono {
   // Slice-04 OPR.0.5.0.4: registered so the endpoints exist and 503 honestly; the providerService
   // is not set in context until the collection/service seam (C) wires it (until then -> 503).
   app.route("/api/provider", providerRoutes());
+  app.route("/api/environments", environmentRoutes);
   app.route("/api/seat", seatRoutes);
+  app.route("/api/hook-bridge", hookBridgeRoutes);
   app.route("/api/rigs/:rigId/chat", chatRoutes());
   app.route("/api/stream", streamRoutes());
-  app.route("/api/queue", queueRoutes());
+  app.route("/api/queue", queueRoutes({ operatorToken: deps.missionControlBearerToken ?? null }));
+  app.route("/api/queue-transfer", queueTransferRoutes({ db: deps.rigRepo.db, repo: deps.queueRepo,
+    bearerToken: deps.missionControlBearerToken ?? null }));
   app.route("/api/workspace", workspaceRoutes());
   app.route("/api/projects", projectsRoutes());
   app.route("/api/views", viewsRoutes());
@@ -833,6 +1095,10 @@ export function createApp(deps: AppDeps): Hono {
   app.route("/api/ticket-factory", ticketFactoryRoutes());
   app.route("/api/cron", cronRoutes());
   app.route("/api", rigRenameRoutes());
+  const coreAppAccess = deps.queueRepo ? new CoreAppAccess(deps.queueRepo.db, deps.queueRepo) : undefined;
+  app.route("/api/apps", coreAppRoutes({ access: coreAppAccess, operatorToken: deps.missionControlBearerToken,
+    job: coreAppAccess && deps.queueRepo && deps.missionControlWriteContract
+      ? new CoreAppJob(coreAppAccess, deps.queueRepo, deps.eventBus, deps.missionControlWriteContract, new MissionControlActionLog(deps.queueRepo.db)) : undefined }));
   app.route(
     "/api/mission-control",
     missionControlRoutes({ bearerToken: deps.missionControlBearerToken ?? null }),
@@ -843,8 +1109,11 @@ export function createApp(deps: AppDeps): Hono {
   // are deliberately open (pre-token bootstrap).
   app.route(
     "/api/hosts",
-    hostsRoutes({ bearerToken: deps.missionControlBearerToken ?? null }),
+    hostsRoutes({ bearerToken: deps.missionControlBearerToken ?? null, reverseHub, homeDialer }),
   );
+  // A selected local seat's connections to a remote hub (`rig network`): bindings, status and disconnect. Its writes carry
+  // a participant's token, so they take the same operator-bearer posture as the hosts routes.
+  app.route("/api/network", networkRoutes({ bearerToken: deps.missionControlBearerToken ?? null }));
   // Slice Story View v0 — slice indexer + per-tab payload routes.
   app.route("/api/slices", slicesRoutes());
   // Living Notes Packet 2 (OPR.0.4.4.20) — composed-review read contract.
@@ -852,7 +1121,7 @@ export function createApp(deps: AppDeps): Hono {
   // OPR.0.4.6.02 C3 — the canonical non-rig-scoped terminal composer + the
   // rig-scoped thin alias (composes view=rig:<rigId>, delegates to the same
   // TerminalService; arch R1 / guard b1).
-  app.route("/api/terminal", terminalRoutes());
+  app.route("/api/terminal", terminalRoutes({ bearerToken: deps.terminalBearerToken ?? null }));
   app.route("/api/rigs/:rigId/terminal", rigTerminalRoutes);
   // V0.3.1 slice 12 walk-item 1 — mission scope data layer
   // (aggregated mission metadata + slices filter; pairs with
@@ -881,7 +1150,13 @@ export function createApp(deps: AppDeps): Hono {
   app.route("/api/health-diagnosis", healthDiagnosisRoutes());
   // S10 — gateway subsystem admin (slack enable/disable with the seeding rule preserved).
   // A shared Slack app's relay carries the token `rig host pair` issued: this daemon's auth bearer.
-  app.route("/api/gateway", gatewayRoutes({ relayBearerToken: deps.missionControlBearerToken ?? null }));
+  app.route(
+    "/api/gateway",
+    gatewayRoutes({
+      relayBearerToken: deps.missionControlBearerToken ?? null,
+      relayInboundHandler: deps.relayInboundHandler,
+    }),
+  );
   app.route("/api/rigs/:rigId/env", envRoutes());
   app.route("/api/restore-check", restoreCheckRoutes);
   // Slice 09 (OPR.0.3.2.9) — rig-policy bindings (operator context mode).
@@ -897,8 +1172,9 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   const uiDistDir = deps.uiDistDir ?? resolveDefaultUiDistDir();
-  const uiIndexPath = nodePath.join(uiDistDir, "index.html");
+  const uiIndexPath = nodePath.resolve(uiDistDir, "index.html");
   const hasUiBundle = !!uiDistDir && fs.existsSync(uiIndexPath);
+  let studioNoticeShown: AppDeps["studioEntry"];
 
   app.get("*", (c) => {
     const requestPath = c.req.path;
@@ -912,37 +1188,89 @@ export function createApp(deps: AppDeps): Hono {
       return c.text(WEB_UI_OFF_MESSAGE, 404);
     }
 
-    if (!hasUiBundle) {
-      return c.notFound();
+    // Whether this computer asked: the request's TCP peer, never its Host header, which the client writes. A local proxy
+    // relaying someone else's request adds a forwarding header, so it isn't this computer. Nor is an in-process request,
+    // which has no socket.
+    const socket = (c.env as { incoming?: { socket?: { remoteAddress?: string; localPort?: number } } } | undefined)?.incoming?.socket;
+    const thisComputer = fromThisComputer(c);
+    const { search, port } = new URL(c.req.url);
+
+    // The classic UI has its own address and is served only to this computer.
+    if (requestPath === "/classic" || requestPath.startsWith("/classic/")) {
+      if (!thisComputer) return c.text(classicUiLocalOnlyMessage(socket?.localPort ?? port), 403);
+      if (requestPath === "/classic") return c.redirect(`/classic/${search}`, 302);
+      if (!hasUiBundle) return c.notFound();
+      const filePath = requestPath.slice("/classic".length);
+      const requestedFile = safeResolveUiPath(uiDistDir, filePath);
+      // index.html goes out below, with the token, whichever address names it.
+      if (requestedFile && requestedFile !== uiIndexPath && fs.existsSync(requestedFile) && fs.statSync(requestedFile).isFile()) {
+        return fileResponse(requestedFile);
+      }
+      if (isUiAssetRequestPath(filePath)) return c.notFound();
+      return c.html(classicUiIndex());
     }
 
-    const requestedFile = safeResolveUiPath(uiDistDir, requestPath);
-    if (requestedFile && fs.existsSync(requestedFile) && fs.statSync(requestedFile).isFile()) {
-      return fileResponse(requestedFile);
+    if (!thisComputer) return c.text(WEB_UI_NOT_SERVED_HERE_MESSAGE, 404);
+
+    if (deps.studioEntry) {
+      const location = deps.studioEntry.url && studioEntryLocation(c.req.url, deps.studioEntry.url);
+      const local = ["127.0.0.1", "localhost", "[::1]"].includes(new URL(c.req.url).hostname);
+      if (local) {
+        if (deps.studioEntry.state === "ready" && location) {
+          // What Core changed to get Studio ready is shown once, with a link on; later visits go straight there. /healthz keeps it.
+          if (!deps.studioEntry.notice || studioNoticeShown === deps.studioEntry) return c.redirect(location, 302);
+          studioNoticeShown = deps.studioEntry;
+          return c.html(html`<!doctype html><meta charset="utf-8"><title>OpenRig Studio</title><p>${deps.studioEntry.notice}</p><p><a href="${location}">Open Studio</a></p>`);
+        }
+        // A retry's start still carrying the last failure's reason shows that failure, so the page doesn't flip between tries.
+        return c.text(deps.studioEntry.state === "stopping"
+          ? "Studio is stopping. Reload after OpenRig starts again."
+          : deps.studioEntry.state === "failed" || deps.studioEntry.reason
+          ? (deps.studioEntry.notice ? `${deps.studioEntry.notice}\n` : "") + (deps.studioEntry.reason
+            ? `Studio is unavailable. ${deps.studioEntry.reason}${deps.studioEntry.command ? `\nRun: ${deps.studioEntry.command}` : ""}`
+            : "Studio is unavailable. See the daemon log.")
+          : (deps.studioEntry.notice ? `${deps.studioEntry.notice}\n` : "") + "Studio is starting. Reload this page shortly.", 503);
+      }
+      // A loopback peer naming another host (something in between forwarded it) isn't sent on to Studio and gets no page here.
+      return c.text(WEB_UI_NOT_SERVED_HERE_MESSAGE, 404);
     }
 
-    if (isUiAssetRequestPath(requestPath)) {
-      return c.notFound();
-    }
+    // No packaged Studio (a source checkout, say): the classic UI at the same path.
+    return hasUiBundle ? c.redirect(`/classic${requestPath}${search}`, 302) : c.notFound();
+  });
 
+  /** The classic UI's index.html with the terminal token added, as the UI expects. */
+  function classicUiIndex(): string {
     const indexHtml = fs.readFileSync(uiIndexPath, "utf-8");
     const tokenScript = deps.terminalBearerToken
       ? `<script>if(!window.localStorage.getItem("openrig.terminalBearerToken"))window.localStorage.setItem("openrig.terminalBearerToken",${JSON.stringify(deps.terminalBearerToken)})</script>`
       : "";
-    const injected = tokenScript ? indexHtml.replace("</head>", `${tokenScript}</head>`) : indexHtml;
-    return c.html(injected);
-  });
+    return tokenScript ? indexHtml.replace("</head>", `${tokenScript}</head>`) : indexHtml;
+  }
 
   return app;
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let _lastInjectWebSocket: ((server: any) => void) | null = null;
+let _lastWebSocketShutdown: WebSocketShutdown | null = null;
+
+/** The daemon's WebSocket side of shutdown: close the clients (connections phase), then await the terminals' cleanup. */
+export interface WebSocketShutdown {
+  closeWebSocketConnections: () => Promise<void>;
+  closeTerminalSessions: () => Promise<void>;
+}
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function createAppWithWebSocket(deps: AppDeps): { app: Hono; injectWebSocket: (server: any) => void } {
+export function createAppWithWebSocket(deps: AppDeps): { app: Hono; injectWebSocket: (server: any) => void } & WebSocketShutdown {
   deps.enableNodeWebSocket = true;
   _lastInjectWebSocket = null;
+  _lastWebSocketShutdown = null;
   const app = createApp(deps);
-  return { app, injectWebSocket: _lastInjectWebSocket ?? (() => {}) };
+  const none = async () => {};
+  // createApp sets it; the cast keeps TypeScript from reading the reset above as its only value.
+  const shutdown = _lastWebSocketShutdown as WebSocketShutdown | null;
+  return { app, injectWebSocket: _lastInjectWebSocket ?? (() => {}),
+    closeWebSocketConnections: shutdown?.closeWebSocketConnections ?? none,
+    closeTerminalSessions: shutdown?.closeTerminalSessions ?? none };
 }

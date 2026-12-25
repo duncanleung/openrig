@@ -265,8 +265,8 @@ CF-02-passthru   | has       | packages/daemon/src/domain/seat-handover-service.
 CF-02-callsite   | callsite  | packages/daemon/src/domain/native-permission-store.ts | launchOverride | packages/daemon/src/domain/seat-handover-service.ts
 
 # Fleet / digest / cron / ticket-factory migrations
-CF-03-count      | array_min | packages/daemon/src/db/all-migrations.ts | ALL_MIGRATIONS | 140
-CF-03-members    | array_has | packages/daemon/src/db/all-migrations.ts | ALL_MIGRATIONS | nodeRuntimeFallbackSchema,nodeFallbackExpiresAtSchema,sessionDigestsSchema,reviewRunsSchema,reviewFindingsSchema,dailyTokenSnapshotsSchema,digestTokenUsageSchema,digestEscalationCountSchema,digestSessionTimestampsSchema,digestSkillInvocationsSchema,ticketAdmissionsSchema,ticketFactoryControlSchema,ticketFactoryCutoverSchema,cronJobsSchema,digestStallPatternsSchema,reviewSuppressRulesSchema,turnAnomalySchema
+CF-03-count      | has       | packages/daemon/src/db/all-migrations.ts | loadMigrations
+CF-03-members    | file      | packages/daemon/src/db/migrations/129_turn_anomaly.ts
 CF-03-f090       | file      | packages/daemon/src/db/migrations/090_node_runtime_fallback.ts
 CF-03-f091       | file      | packages/daemon/src/db/migrations/091_node_fallback_expires_at.ts
 CF-03-f096       | file      | packages/daemon/src/db/migrations/096_session_digests.ts
@@ -287,7 +287,7 @@ CF-03-f129       | file      | packages/daemon/src/db/migrations/129_turn_anomal
 
 # RIG-139 statusLine override handling
 CF-04-delete     | has       | packages/daemon/src/adapters/claude-code-adapter.ts | delete existing\["statusLine"\]
-CF-04-home       | has       | packages/daemon/src/adapters/claude-code-adapter.ts | this\.fs\.homedir \?\? process\.env\["HOME"\]
+CF-04-home       | has       | packages/daemon/src/adapters/claude-code-adapter.ts | this\.fs\.homedir \?\?
 
 # RIG-84 daemon cron
 CF-05-scheduler  | file      | packages/daemon/src/domain/cron-job-scheduler.ts
@@ -380,10 +380,10 @@ CF-27-sidebar-row    | has | packages/tui/src/state.ts | MCP Servers
 CF-27-cmd-registry   | has | packages/tui/src/commands/registry.ts | name: "mcp"
 
 # RIG-186 node context_lifecycle column
-CF-28-node-ctx-mig  | array_has | packages/daemon/src/db/all-migrations.ts | ALL_MIGRATIONS | nodeContextLifecycleSchema
+CF-28-node-ctx-mig  | file | packages/daemon/src/db/migrations/130_node_context_lifecycle.ts
 CF-28-node-ctx-col  | has       | packages/daemon/src/domain/rig-repository.ts | UPDATE nodes SET context_lifecycle
 
 # RIG-190 sweep_attempts table and startup reconciliation
-CF-29-sweep-mig     | array_has | packages/daemon/src/db/all-migrations.ts | ALL_MIGRATIONS | sweepAttemptSchema
+CF-29-sweep-mig     | file | packages/daemon/src/db/migrations/131_sweep_attempt.ts
 CF-29-sweep-startup | callsite  | packages/daemon/src/domain/sweep-attempt-store.ts | upgradeAttempingToIndeterminate | packages/daemon/src/startup.ts
 ```

@@ -66,6 +66,9 @@ export function attentionItemToFeedCard(item: AttentionQueueItem): FeedCard {
       tier: item.tier,
       state: item.state,
       body: item.body,
+      humanQuestions: item.humanQuestions ?? null,
+      humanAnswers: item.humanAnswers ?? null,
+      tags: item.tags,
     },
     createdAt,
     receivedAt,
@@ -135,7 +138,7 @@ export function mergeAttentionIntoFeed(
  * out of the seq-prune input (queue cards have synthetic seq=-1
  * and would otherwise pin min-seq at -1, breaking the
  * useDismissedSeqs auto-prune for event-derived dismissals — guard
- * re-verify-2 qitem-20260518192210 CLEANUP-1).
+ * re-verify-2 CLEANUP-1).
  */
 export const QUEUE_DERIVED_CARD_ID_PREFIX = "queue-attention-";
 export const ACTIVITY_NEEDS_INPUT_CARD_ID_PREFIX = "activity-needs-input-";
@@ -194,6 +197,7 @@ export function needsInputSeatToFeedCard(seat: NeedsInputSeat): FeedCard {
     kind: "action-required",
     title: `${seat.logicalId} needs input${seat.source !== "hook" ? " (activity-grade)" : ""}`,
     body: seat.sessionName ?? undefined,
+    authorSession: seat.sessionName ?? undefined,
     rigId: seat.rigId,
     source: syntheticEvent,
     receivedAt,

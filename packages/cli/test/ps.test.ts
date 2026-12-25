@@ -58,6 +58,7 @@ describe("Ps CLI", () => {
   let port: number;
   let psData: unknown[];
   let nodesData: Record<string, unknown[]>;
+  let requests: string[];
   let savedSessionName: string | undefined;
 
   beforeAll(async () => {
@@ -65,7 +66,9 @@ describe("Ps CLI", () => {
     delete process.env.OPENRIG_SESSION_NAME;
     psData = [];
     nodesData = {};
+    requests = [];
     server = http.createServer(async (req, res) => {
+      requests.push(req.url ?? "");
       // OPR.0.4.4.21: the rig tier always requests ?includeArchived=true
       // (client-side visibility split) — match by prefix, not exact URL.
       if (req.url?.startsWith("/api/ps") && req.method === "GET") {
@@ -80,12 +83,16 @@ describe("Ps CLI", () => {
           res.writeHead(404, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: `Rig "${rigId}" not found` }));
         }
+      } else if (req.url === "/api/queue/hosted-members" && req.method === "GET") {
+        // A current daemon with no connected assistants.
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ hostId: "host-a", members: [] }));
       } else {
         res.writeHead(404, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "not found" }));
       }
     });
-    await new Promise<void>((resolve) => { server.listen(0, resolve); });
+    await new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve); });
     port = (server.address() as { port: number }).port;
   });
 
@@ -475,6 +482,29 @@ describe("Ps CLI", () => {
     expect(output).toContain("dev-impl@test-rig");
   });
 
+  it("ps --nodes renders the seat's turn-results line", async () => {
+    psData = [
+      { rigId: "rig-1", name: "test-rig", nodeCount: 1, runningCount: 1, status: "running", uptime: "1m", latestSnapshot: null },
+    ];
+    nodesData["rig-1"] = [
+      {
+        rigId: "rig-1", rigName: "test-rig", logicalId: "dev.impl", podId: "pod-1", podNamespace: "dev",
+        canonicalSessionName: "dev-impl@test-rig", nodeKind: "agent", runtime: "pi",
+        sessionStatus: "running", startupStatus: "ready", restoreOutcome: "n-a",
+        tmuxAttachCommand: null, resumeCommand: null, latestError: null,
+        turnResults: { state: "failed", source: "pi-usage", observedAt: "2026-12-03T08:00:00.000Z",
+          episode: 1, counts: { failed: 1, succeeded: 0, stopped: 0 },
+          history: { sampled: 1, limit: 32, oldestAt: "2026-12-03T08:00:00.000Z" }, attempts: [],
+          failureNotices: { owed: 2, reasons: ["ambiguous escalation owner", "escalation owner unavailable"] } },
+      },
+    ];
+    const { logs } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A"]);
+    });
+    expect(logs.join("\n")).toContain("Turn results (dev-impl@test-rig): failed (pi-usage at 2026-12-03T08:00:00.000Z)");
+    expect(logs.join("\n")).toContain("2 failure notices owed (ambiguous escalation owner, escalation owner unavailable)");
+  });
+
   it("ps --nodes includes infrastructure nodes (compact shows session)", async () => {
     psData = [
       { rigId: "rig-1", name: "test-rig", nodeCount: 1, runningCount: 1, status: "running", uptime: "1m", latestSnapshot: null },
@@ -493,6 +523,23 @@ describe("Ps CLI", () => {
     const output = logs.join("\n");
     expect(output).toContain("infra-daemon@test-rig");
     expect(output).toContain("test-rig");
+  });
+
+  it.each(["compact", "full"])("aligns the %s ps --nodes session column after a wide rig name", async (mode) => {
+    const name = "演示".repeat(9);
+    psData = [{ rigId: "rig-1", name, nodeCount: 1, runningCount: 1, status: "running" }];
+    nodesData["rig-1"] = [{
+      rigId: "rig-1", rigName: name, logicalId: "dev.impl", podNamespace: "dev",
+      canonicalSessionName: "dev-impl@test-rig", nodeKind: "agent", runtime: "claude-code",
+      sessionStatus: "running", startupStatus: "ready", restoreOutcome: "n-a",
+    }];
+    const { logs } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A", ...(mode === "full" ? ["--full"] : [])]);
+    });
+    const header = logs.find((line) => line.startsWith("RIG"))!;
+    const row = logs.find((line) => line.startsWith("演示"))!;
+    expect(row).toContain("dev-impl@test-rig");
+    expect(stringWidth(row.slice(0, row.indexOf("dev-impl@test-rig")))).toBe(header.indexOf("SESSION"));
   });
 
   it("ps --nodes truncates long rig and session names so the table stays aligned", async () => {
@@ -643,6 +690,13 @@ describe("Ps CLI", () => {
         sessionStatus: "detached", startupStatus: "ready", restoreOutcome: "n-a", lifecycleState: "detached",
         tmuxAttachCommand: null, resumeCommand: null, latestError: null,
       },
+      // A seat attached from an outside program (rig attach): OpenRig can't see whether it runs.
+      {
+        rigId: "rig-1", rigName: "mixed-rig", logicalId: "dev.desk", podId: "pod-1", podNamespace: "dev",
+        canonicalSessionName: "dev-desk@mixed-rig", nodeKind: "agent", runtime: "claude-code",
+        sessionStatus: "attached", startupStatus: "ready", restoreOutcome: "n-a", lifecycleState: "unknown",
+        tmuxAttachCommand: null, resumeCommand: null, latestError: null,
+      },
     ];
     const { logs } = await captureLogs(async () => {
       await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A"]);
@@ -652,6 +706,7 @@ describe("Ps CLI", () => {
     expect(output).toContain("run");
     expect(output).toContain("rec");
     expect(output).toContain("det");
+    expect(logs.find((l) => l.includes("dev-desk@mixed-rig"))).toMatch(/\bunk\b/);
   });
 
   it("ps --nodes --json includes lifecycleState per node", async () => {
@@ -807,6 +862,48 @@ describe("Ps CLI", () => {
     });
 
     // C9a: --fields UX rejection alignment with --filter pattern.
+
+    it("ps --nodes --json --fields canonicalSessionName,activityState preserves the whole native object, null and omission", async () => {
+      const working = { activity: "working", display: "working", needsInput: { count: 1, reason: "approval" }, decidedBy: "hook", seq: 7 };
+      const unknown = { activity: "unknown", display: "unknown", needsInput: { count: 0, reason: null }, decidedBy: null };
+      psData = [{ rigId: "rig-1", name: "test-rig", status: "running" }];
+      nodesData = { "rig-1": [working, unknown, null, undefined].map((activityState, index) => ({
+        canonicalSessionName: `dev-worker${index}@test-rig`, sessionStatus: "running",
+        ...(activityState === undefined ? {} : { activityState }), resumeToken: "DO-NOT-PROJECT",
+      })) };
+      requests = [];
+      const { logs, exitCode } = await captureLogs(async () => {
+        process.env.OPENRIG_SESSION_NAME = "dev-worker0@test-rig";
+        try {
+          await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "--json", "--fields", "canonicalSessionName,activityState"]);
+        } finally {
+          delete process.env.OPENRIG_SESSION_NAME;
+        }
+      });
+      expect(logs.join("\n")).not.toContain("Unknown --fields");
+      expect(exitCode).toBeUndefined();
+      expect(JSON.parse(logs.join(""))).toEqual({
+        entries: [
+          { canonicalSessionName: "dev-worker0@test-rig", activityState: working },
+          { canonicalSessionName: "dev-worker1@test-rig", activityState: unknown },
+          { canonicalSessionName: "dev-worker2@test-rig", activityState: null },
+          { canonicalSessionName: "dev-worker3@test-rig" },
+        ], totalNodes: 4, truncated: false,
+      });
+      expect(requests.filter((path) => path.includes("/nodes"))).toEqual(["/api/rigs/rig-1/nodes"]);
+      expect(logs.join("")).not.toContain("DO-NOT-PROJECT");
+    });
+
+    it.each([
+      ["rig-level", ["--json", "--fields", "activityState"], "activityState"],
+      ["dotted path", ["--nodes", "-A", "--json", "--fields", "activityState.activity"], "activityState.activity"],
+    ])("ps keeps rejecting activityState at %s", async (_label, flags, field) => {
+      const { logs, exitCode } = await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "ps", ...flags]);
+      });
+      expect(exitCode).toBe(1);
+      expect(logs.join("\n")).toContain(`Unknown --fields key '${field}'`);
+    });
 
     it("ps --json --fields rejects unknown field with sorted supported list (rig-level)", async () => {
       psData = [];
@@ -1017,6 +1114,56 @@ describe("Ps CLI", () => {
       expect(parsed.truncated).toBe(true);
       expect(parsed.hint).toContain("--nodes");
       expect(parsed.hint).toContain("--full");
+    });
+
+    it("ps --nodes --json, --full, and --fields project launchWrapper array when configured and omit when absent without adding table columns", async () => {
+      psData = [
+        { rigId: "rig-1", name: "test-rig", rigName: "test-rig", nodeCount: 2, runningCount: 2, status: "running", lifecycleState: "running", uptime: "1m", latestSnapshot: null },
+      ];
+      nodesData["rig-1"] = [
+        {
+          rigId: "rig-1", rigName: "test-rig", logicalId: "dev.pi", podId: "pod-1", podNamespace: "dev",
+          canonicalSessionName: "dev-pi@test-rig", nodeKind: "agent", runtime: "pi",
+          launchWrapper: ["mtn", "sandbox", "exec", "--seat", "synthetic", "--"],
+          sessionStatus: "running", startupStatus: "ready", restoreOutcome: "n-a", lifecycleState: "running",
+          tmuxAttachCommand: null, resumeCommand: null, latestError: null,
+        },
+        {
+          rigId: "rig-1", rigName: "test-rig", logicalId: "dev.codex", podId: "pod-1", podNamespace: "dev",
+          canonicalSessionName: "dev-codex@test-rig", nodeKind: "agent", runtime: "codex",
+          sessionStatus: "running", startupStatus: "ready", restoreOutcome: "n-a", lifecycleState: "running",
+          tmuxAttachCommand: null, resumeCommand: null, latestError: null,
+        },
+      ];
+
+      const { logs: compactLogs } = await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A", "--json"]);
+      });
+      const compactParsed = JSON.parse(compactLogs.join(""));
+      expect(compactParsed[0].launchWrapper).toEqual(["mtn", "sandbox", "exec", "--seat", "synthetic", "--"]);
+      expect("launchWrapper" in compactParsed[1]).toBe(false);
+
+      const { logs: fullLogs } = await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A", "--json", "--full"]);
+      });
+      const fullParsed = JSON.parse(fullLogs.join(""));
+      expect(fullParsed[0].launchWrapper).toEqual(["mtn", "sandbox", "exec", "--seat", "synthetic", "--"]);
+      expect("launchWrapper" in fullParsed[1]).toBe(false);
+
+      const { logs: fieldsLogs, exitCode } = await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A", "--json", "--fields", "logicalId,launchWrapper"]);
+      });
+      expect(exitCode).toBeUndefined();
+      const fieldsParsed = JSON.parse(fieldsLogs.join(""));
+      expect(fieldsParsed.entries).toEqual([
+        { logicalId: "dev.pi", launchWrapper: ["mtn", "sandbox", "exec", "--seat", "synthetic", "--"] },
+        { logicalId: "dev.codex" },
+      ]);
+
+      const { logs: tableLogs } = await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A"]);
+      });
+      expect(tableLogs.join("\n")).not.toContain("WRAPPER");
     });
   });
 });

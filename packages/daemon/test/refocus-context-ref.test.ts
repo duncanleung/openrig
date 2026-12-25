@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,6 +20,26 @@ const REF = "packs/r5-contributing-knowledge-20260824";
 // change in the daemon cannot leave these tests asserting a stale string.
 const NO_BATON = deriveCurrentWork([], "/missions").currentWorkBasis;
 const AMBIGUOUS = "2 distinct typed work nodes — refusing to guess";
+// The daemon's own refusals over a real two-slice tree (#4260): every typed row resolved, but to two work nodes; and one row
+// naming two missions (malformed). Taken from the derivation, as NO_BATON is, so a wording change fails these tests.
+const [PLURAL, CONFLICTING] = (() => {
+  const dir = mkdtempSync(join(tmpdir(), "refocus-plural-"));
+  try {
+    const missions = join(dir, "missions");
+    for (const slice of ["01-a", "02-b"]) {
+      mkdirSync(join(missions, "release", "slices", slice), { recursive: true });
+      writeFileSync(join(missions, "release", "slices", slice, "SPEC.md"), `---\nintent: ${slice}\n---\n`, "utf8");
+    }
+    writeFileSync(join(missions, "release", "SPEC.md"), "---\nintent: release\n---\n", "utf8");
+    const row = (qitemId: string, tags: string[]) => ({ qitemId, state: "in-progress", tags });
+    return [
+      deriveCurrentWork([row("q1", ["mission:release", "slice:01-a"]), row("q2", ["mission:release", "slice:02-b"])], missions).currentWorkBasis,
+      deriveCurrentWork([row("q1", ["mission:release", "mission:other", "slice:01-a"])], missions).currentWorkBasis,
+    ];
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+})();
 
 let root: string | undefined;
 afterEach(() => {
@@ -154,7 +174,11 @@ describe("openrig-core refocus hook — context library refs", () => {
     const bundle = "# Minimal-PATH context\n";
     const result = runHook({ nodeRig: true, ref: REF, capturePython: true, rigStdout: bundle,
       whoamiStdout: JSON.stringify({ currentWorkBasis: "fixture has no current work" }),
-      extraEnv: { OPENRIG_REFOCUS_WORK_NODE: undefined, OPENRIG_WORKSPACE_ROOT: undefined, OPENRIG_REFOCUS_WORK_PACKET: "1" } });
+      extraEnv: {
+        // Test budget pin: this case tests the fallback, not the hook's time budget.
+        OPENRIG_REFOCUS_BUDGET_MS: "52000",
+        OPENRIG_REFOCUS_WORK_NODE: undefined, OPENRIG_WORKSPACE_ROOT: undefined, OPENRIG_REFOCUS_WORK_PACKET: "1",
+      } });
     expect(result.status).toBe(0);
     expect(result.payload?.hookSpecificOutput.additionalContext.endsWith(bundle)).toBe(true);
     expect(result.rigVerbs().trim().split("\n")).toEqual([
@@ -204,6 +228,22 @@ describe("openrig-core refocus hook — context library refs", () => {
     const file = runHook({ fileContent: "FILE CONTENT", instanceContent: "INSTANCE MUST NOT WIN" });
     expect(file.payload?.hookSpecificOutput.additionalContext.endsWith("FILE CONTENT")).toBe(true);
     expect(file.payload?.hookSpecificOutput.additionalContext).not.toContain("INSTANCE MUST NOT WIN");
+  });
+
+  it("opens with a header that guides the next action without asking for the checklist out loud; a ref failure keeps its own opening", () => {
+    const header = /^REFOCUS \([^\n]+\)\. Use these checks to guide your next action without reciting the checklist\. Report relevant findings, progress or blockers as usual\.$/;
+    for (const result of [runHook({}), runHook({ fileContent: "FILE CONTENT" }), runHook({ ref: REF, rigStdout: "ref bytes\n" })]) {
+      const context = result.payload?.hookSpecificOutput.additionalContext || "";
+      expect(context.split("\n")[0]).toMatch(header);
+      expect(context).not.toContain("Answer briefly, out loud");
+    }
+
+    const reason = `Context pack '${REF}' not found in library.`;
+    const failed = runHook({ ref: REF, rigStderr: `${reason}\n`, rigStatus: 1 }).payload?.hookSpecificOutput.additionalContext || "";
+    expect(failed.split("\n").slice(0, 3)).toEqual([
+      `REFOCUS CONTENT REF FAILED: ${REF} — ${reason}`, "", "The configured source failed; use the shipped default below for this turn.",
+    ]);
+    expect(failed).not.toMatch(/^REFOCUS \(/m);
   });
 });
 
@@ -425,6 +465,64 @@ exit 1
     expect(result.stdout).not.toContain("Build useful things");
   });
 
+  it("reports an unresolved typed mission and supplies only broad orientation without failing the hook check", () => {
+    const f = fixture();
+    const basis = "typed work did not resolve: row q1 — mission missing resolves to 0 directories";
+    const result = trace(["--trees", "work", "--check", "--unresolved-work-advisory", "--work-basis", basis], unpinned(f.env), f.workStart);
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain(`TRACE GAP — no single current work node: ${basis}`);
+    expect(result.stdout).toContain("a broad orientation, not evidence of a current mission");
+    expect(result.stdout).not.toContain("Deliver refocus");
+    const strict = trace(["--trees", "work", "--check", "--work-basis", basis], unpinned(f.env), f.workStart);
+    expect(strict.status).not.toBe(0);
+  });
+
+  it("reports a timed-out work lookup as an advisory with broad orientation, and keeps other unknowns strict (#2581)", () => {
+    const f = fixture();
+    const reason = "queue whoami failed: spawnSync rig ETIMEDOUT";
+    const advisory = ["--trees", "work", "--check", "--unresolved-work-advisory", "--work-unknown", reason, "--work-unknown-timed-out"];
+    const result = trace(advisory, unpinned(f.env), f.workStart);
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain(`TRACE GAP — current work node UNKNOWN: ${reason}`);
+    expect(result.stdout).toContain("the work lookup timed out, which says nothing about this seat's work");
+    expect(result.stdout).toContain("a broad orientation, not evidence of a current mission");
+    expect(result.stdout).not.toContain("Deliver refocus");
+    const withoutAdvisory = trace(["--trees", "work", "--check", "--work-unknown", reason, "--work-unknown-timed-out"], unpinned(f.env), f.workStart);
+    expect(withoutAdvisory.status).not.toBe(0);
+    const otherUnknown = trace(["--trees", "work", "--check", "--unresolved-work-advisory", "--work-unknown", "queue whoami answer was not JSON"], unpinned(f.env), f.workStart);
+    expect(otherUnknown.status).not.toBe(0);
+  });
+
+  // #4260 (Kayhusk): a seat holding work on two slices is ordinary. The daemon rightly refuses to choose; the hook names that
+  // and orients broadly instead of counting a failed refocus. Malformed and unknown evidence stays strict.
+  it("reports work on two resolved nodes as the same advisory as unresolved work, without failing the hook check", () => {
+    const f = fixture();
+    expect(PLURAL).toBe(AMBIGUOUS);
+    for (const basis of [PLURAL, "3 distinct typed work nodes — refusing to guess"]) {
+      const result = trace(["--trees", "work", "--check", "--unresolved-work-advisory", "--work-basis", basis], unpinned(f.env), f.workStart);
+      expect(result.status, basis).toBe(0);
+      expect(result.stdout).toContain(`TRACE GAP — no single current work node: ${basis}`);
+      expect(result.stdout).toContain("OpenRig does not choose between them; `rig queue whoami` names each one");
+      expect(result.stdout).toContain("a broad orientation, not evidence of a current mission");
+      expect(result.stdout).toContain("Build useful things");
+      expect(result.stdout).not.toContain("Deliver refocus");
+    }
+    const withoutAdvisory = trace(["--trees", "work", "--check", "--work-basis", PLURAL], unpinned(f.env), f.workStart);
+    expect(withoutAdvisory.status).not.toBe(0);
+  });
+
+  it("keeps conflicting tags, a near-miss plural text and other bases strict under the hook's advisory flag", () => {
+    const f = fixture();
+    expect(CONFLICTING).toMatch(/^conflicting typed tags: /);
+    for (const basis of [CONFLICTING, `${PLURAL}; and more`, `before ${PLURAL}`, "no missions root configured",
+      "no typed in-progress work resolved to a work node"]) {
+      const result = trace(["--trees", "work", "--check", "--unresolved-work-advisory", "--work-basis", basis], unpinned(f.env), f.workStart);
+      expect(result.status, basis).not.toBe(0);
+      expect(result.stdout).toContain(`TRACE GAP — no single current work node: ${basis}`);
+      expect(result.stdout).not.toContain("broad orientation");
+    }
+  });
+
   it("names an ambiguous basis as the gap even when the working directory is inside the workspace", () => {
     const f = fixture();
     const result = trace(["--trees", "work", "--work-basis", AMBIGUOUS], unpinned(f.env), f.workStart);
@@ -470,6 +568,18 @@ exit 1
     expect(outside.stdout).toContain(
       "TRACE GAP — current work node is unresolved; pass --work-start with a literal absolute path (or configure OPENRIG_REFOCUS_WORK_NODE separately)",
     );
+  });
+
+  it("keeps the trace script's plural-work match equal to the daemon's refusal, for any count", () => {
+    const loaded = spawnSync("python3", ["-B", "-c", [
+      "import importlib.util, sys",
+      "spec = importlib.util.spec_from_file_location('trace_to_root', sys.argv[1])",
+      "module = importlib.util.module_from_spec(spec)",
+      "spec.loader.exec_module(module)",
+      "print(all(module.DISTINCT_WORK_NODES_BASIS.fullmatch(b) for b in sys.argv[2:]))",
+    ].join("\n"), TRACE, PLURAL, PLURAL.replace(/^2 /, "12 ")], { encoding: "utf8" });
+    expect(loaded.status, loaded.stderr).toBe(0);
+    expect(loaded.stdout.trim()).toBe("True");
   });
 
   it("keeps the trace script's no-baton text equal to the daemon's refusal", () => {
@@ -553,8 +663,9 @@ exit 1
       expect(typedFire.context).toContain("Builder learned");
       expect(typedFire.context).toContain("Deliver refocus");
       expect(typedFire.context).not.toContain("CONFIG-FIELD-NOT-FOR-OUTPUT");
+      // With the packet off, the one lookup also asks for held and pending work; the daemon adds it only with nothing in progress.
       expect(typedFire.calls).toEqual([
-        "queue whoami --json",
+        "queue whoami --json --held-work",
         "config --json",
       ]);
 
@@ -562,7 +673,24 @@ exit 1
       expect(fallback.status).toBe(0);
       expect(fallback.context).toContain(`FALLBACK — no current typed baton (${NO_BATON})`);
       expect(fallback.context).toContain("Builder learned");
-      expect(fallback.calls).toEqual(["queue whoami --json", "config --json"]);
+      expect(fallback.calls).toEqual(["queue whoami --json --held-work", "config --json"]);
+    });
+
+    it("delivers a parked seat's mission as labelled context from the same 2 rig processes, with the packet off", () => {
+      const f = fixture();
+      const mission = join(f.workspace, "missions/release");
+      const parked = { qitemId: "q-parked", summary: "waiting on review", blockedOn: "q-review", continuation: "ship it",
+        missions: ["release"], slice: "feature", missionPath: mission, slicePath: f.workStart, unresolved: null };
+      const fire = hook(f, { RIG_QUEUE_WHOAMI_STDOUT: JSON.stringify({ currentWork: null, currentWorkBasis: NO_BATON,
+        heldAndPendingWork: { missionsRoot: join(f.workspace, "missions"), held: [parked], next: [], heldTruncated: false, nextTruncated: false } }) });
+      expect(fire.status, fire.stderr).toBe(0);
+      expect(fire.context).toContain("CONTEXT FROM HELD AND PENDING WORK — nothing is in progress, and every held and pending row (1 held, 0 pending) resolves to this slice.");
+      expect(fire.context).toContain("Ship the release");
+      expect(fire.context).toContain("Deliver refocus");
+      expect(fire.context).toContain("- q-parked — waiting on review — blocked on q-review — continuation: ship it [mission: release / slice: feature]");
+      expect(fire.context).not.toContain("FALLBACK");
+      expect(fire.context).not.toContain("TRACE GAP");
+      expect(fire.calls).toEqual(["queue whoami --json --held-work", "config --json"]);
     });
 
     it("local notes avoid a delayed CLI inside the unchanged default trace cap", () => {
@@ -650,7 +778,7 @@ exit 1
       expect(elapsed).toBeLessThan(5_000);
       expect(result.context).toContain("REFOCUS (on demand)");
       expect(result.context).toContain("TRACE GAP");
-      expect(result.calls[0]).toBe("queue whoami --json");
+      expect(result.calls[0]).toBe("queue whoami --json --held-work");
       expect(result.calls.filter((call) => call === "config --json").length).toBeLessThanOrEqual(1);
     }, 20_000);
 
@@ -685,6 +813,53 @@ exit 1
       );
       expect(result.context).not.toContain("Deliver refocus");
     }, 20_000);
+
+    // #2581: a whoami that times out says nothing about the seat's work, so it must not count toward "Refocus failed".
+    it("does not count a queue whoami timeout as a refocus failure, while an unreadable answer still counts", () => {
+      const failures = () => {
+        const dir = join(root!, "hook-home", "refocus");
+        return existsSync(dir)
+          ? readdirSync(dir).filter((name) => name.endsWith(".health.json"))
+            .map((name) => Number((JSON.parse(readFileSync(join(dir, name), "utf8")) as { failures?: number }).failures || 0))
+          : [];
+      };
+      const slow = hook(fixture(), { RIG_QUEUE_WHOAMI_SLEEP: "6" });
+      expect(slow.status).toBe(0);
+      expect(slow.context).toContain("TRACE GAP — current work node UNKNOWN: queue whoami failed: spawnSync rig ETIMEDOUT");
+      expect(slow.context).toContain("a broad orientation, not evidence of a current mission");
+      expect(failures().filter((n) => n > 0)).toEqual([]);
+      const unreadable = hook(fixture(), { RIG_QUEUE_WHOAMI_STDOUT: "not json at all" });
+      expect(unreadable.context).toContain("TRACE GAP — current work node UNKNOWN: queue whoami answer was not JSON");
+      expect(failures()).toEqual([1]);
+    }, 20_000);
+
+    // #4260: through the real hook and trace, a seat on two slices gets a truthful orientation and no failed refocus, three
+    // fires in a row raise no issue; a row with conflicting tags still counts.
+    it("does not count work on two slices as a refocus failure, while conflicting tags still count", () => {
+      const failures = () => {
+        const dir = join(root!, "hook-home", "refocus");
+        return existsSync(dir)
+          ? readdirSync(dir).filter((name) => name.endsWith(".health.json"))
+            .map((name) => Number((JSON.parse(readFileSync(join(dir, name), "utf8")) as { failures?: number }).failures || 0))
+          : [];
+      };
+      const plural = fixture();
+      const answer = JSON.stringify({ currentWork: null, currentWorkBasis: PLURAL });
+      for (let fire = 0; fire < 3; fire++) {
+        const result = hook(plural, { RIG_QUEUE_WHOAMI_STDOUT: answer });
+        expect(result.status).toBe(0);
+        expect(result.context).toContain(`TRACE GAP — no single current work node: ${PLURAL}`);
+        expect(result.context).toContain("`rig queue whoami` names each one");
+        expect(result.context).toContain("a broad orientation, not evidence of a current mission");
+        expect(result.context).not.toContain("trace exited");
+        expect(result.calls.some((call) => call.startsWith("stream emit"))).toBe(false);
+      }
+      expect(failures().filter((n) => n > 0)).toEqual([]);
+      const conflicting = hook(fixture(), { RIG_QUEUE_WHOAMI_STDOUT: JSON.stringify({ currentWork: null, currentWorkBasis: CONFLICTING }) });
+      expect(conflicting.context).toContain(`TRACE GAP — no single current work node: ${CONFLICTING}`);
+      expect(conflicting.context).toContain("trace exited 1");
+      expect(failures()).toEqual([1]);
+    }, 30_000);
 
     // Vectors from the daemon's session-name parity set (session-name-parity.test.ts).
     const topologyTrace = (f: ReturnType<typeof fixture>, env: NodeJS.ProcessEnv, args: string[] = []) => {

@@ -5,6 +5,7 @@
 // freshness fallback). Detector covered on BOTH the fresh-runtime-hook path and the capture-pane
 // fallback (Codex's sole prompt guard — exact render from qa-codex-approval-render-research-20260627).
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { readFileSync } from "node:fs";
 import type Database from "better-sqlite3";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -14,6 +15,7 @@ import { RunnerCore } from "../src/adapters/pi-runner.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import type { TmuxAdapter, TmuxResult } from "../src/adapters/tmux.js";
 import { createFullTestDb } from "./helpers/test-app.js";
+import type { PreparedInput } from "../src/domain/runtime-adapter.js";
 
 // The open ship-authorizing AskUserQuestion from the 2026-06-20 incident (highlighted default first).
 const SHIP_PROMPT = [
@@ -105,9 +107,11 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     withBus?: boolean;
     now?: () => Date;
     activityEndpointFile?: () => { baseUrl: string; token: string } | null;
+    prepareInput?: (session: string, text: string) => PreparedInput;
   }) {
     return new SessionTransport({
       db, rigRepo, sessionRegistry, tmuxAdapter: tmux, agentActivityStore,
+      runtimeAdapters: { "omp-tui": { prepareInput: opts?.prepareInput ?? (() => async () => {}) } },
       ...(opts?.withBus === false ? {} : { eventBus }),
       ...(opts?.now ? { now: opts.now } : {}),
       ...(opts?.activityEndpointFile ? { activityEndpointFile: opts.activityEndpointFile } : {}),
@@ -124,6 +128,206 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     const rows = db.prepare("SELECT payload FROM events WHERE type = 'transport.prompt_override' ORDER BY seq").all() as Array<{ payload: string }>;
     return rows.map((r) => JSON.parse(r.payload) as Record<string, unknown>);
   }
+
+  function seedOmp() {
+    const seat = "omp-input@my-rig";
+    const node = rigRepo.addNode(rigId, "omp.input", { role: "worker", runtime: "omp-tui" });
+    const session = sessionRegistry.registerSession(node.id, seat);
+    sessionRegistry.updateStatus(session.id, "running");
+    sessionRegistry.updateBinding(node.id, { tmuxSession: seat });
+    agentActivityStore.recordHookEvent({ runtime: "omp-tui", sessionName: seat, hookEvent: "Stop", subtype: "end_turn" });
+    return seat;
+  }
+
+  it.each([["\x1b[B", "Down"], ["\x1bOA", "Up"]])("sends the named OMP menu key for %j once without pasting or submitting", async (sequence, key) => {
+    const seat = seedOmp();
+    agentActivityStore.recordHookEvent({ runtime: "omp-tui", sessionName: seat, hookEvent: "Notification", subtype: "permission_prompt" });
+    const { sendText, sendKeys } = spies();
+    const transport = makeTransport(mockTmux({ sendText, sendKeys }));
+    const result = await transport.send(seat, sequence, { dangerouslyInteract: true, verify: true, reason: "Inspect the next menu choice" });
+    expect(result).toMatchObject({ ok: true, sent: true, verified: false, promptInteraction: "unverified" });
+    expect(overrideEvents()).toHaveLength(1);
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys.mock.calls).toHaveLength(1);
+    expect(sendKeys).toHaveBeenCalledWith(seat, [key], expect.any(Function), expect.any(Object));
+  });
+
+  it("recognizes the OMP approval choices when the activity hook has aged out", async () => {
+    const seat = seedOmp();
+    const { sendText, sendKeys } = spies();
+    const menu = ["│ ❯ Approve │", "│   Approve bash for this session │", "│   Deny │",
+      "│ ↑/↓ choose · enter select · ctrl+y approve · esc deny · type to deny and steer │"].join("\n");
+    const transport = makeTransport(mockTmux({ capturePaneContent: async () => menu, sendText, sendKeys }),
+      { now: () => new Date(Date.now() + 600_000) });
+    expect(await transport.send(seat, "\x1b[B", { dangerouslyInteract: true, reason: "Inspect next choice" }))
+      .toMatchObject({ ok: true, promptInteraction: "unverified" });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).toHaveBeenCalledTimes(1);
+  });
+
+  // Stock OMP 18.22.0 docks the key hints below a full-width divider.
+  const ompApprovalFooter = "│ ↑/↓ choose · ⏎ select · Ctrl+⏎/Ctrl+Q approve · ⎋ deny · Ctrl+O details · type to deny and steer │";
+  const ompApprovalChoices = [
+    "╭─ Allow tool: bash ─────╮", "│ Command: pwd │",
+    "│ ❯ Approve │", "│   Approve bash for this session │", "│   Deny │",
+  ];
+  it("checks a visible native approval after an idle hook and permits a menu quoted above the editor", async () => {
+    const seat = seedOmp();
+    const { sendText, sendKeys } = spies();
+    let pane = [...ompApprovalChoices, "├────────────────────────┤", ompApprovalFooter, "╰────────────────────────╯"].join("\n");
+    const transport = makeTransport(mockTmux({ capturePaneContent: async () => pane, sendText, sendKeys }));
+    expect(await transport.send(seat, "first")).toMatchObject({ ok: false, reason: "target_needs_input" });
+    expect(sendText).not.toHaveBeenCalled();
+    pane += "\nThe operator quoted the old menu above.\n❯ ";
+    expect(await transport.send(seat, "second")).toMatchObject({ ok: true });
+    expect(sendText).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["Switch Model", "Configuration error", "↓/↑ models · ⏎ use for this session · ⇥ provider · type to search · @ quick roles · ⎋ close"],
+    ["Switch Task Model", "Task subagent switch — spawned task agents use this model", "↑/↓ models · ⏎ use for Task subagents · ⇥ provider · type to search · ⎋ close"],
+    ["Switch Model", "Quick role switch — applies its model and thinking for this session", "↑/↓ roles · ⏎ apply role model · type to search · ⎋ close"],
+    ["Switch Model", "Session-only switch — role…", "↑/↓ models · ⏎ use for…"],
+  ])("blocks an ordinary send at a current OMP %s picker after an idle hook (%s)", async (title, status, hints) => {
+    const seat = seedOmp();
+    const { sendText, sendKeys } = spies();
+    let pane = ["╭─ " + title + " ─────────╮", "│ " + status + " │", "│ ❯ provider/model │", "│ " + hints + " │", "╰──────────────────╯"].join("\n");
+    const transport = makeTransport(mockTmux({ capturePaneContent: async () => pane, sendText, sendKeys }));
+    expect(await transport.send(seat, "hello")).toMatchObject({
+      ok: false, reason: "target_needs_input", activity: { reason: "selection_prompt" },
+    });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+    pane += "\nHere is the menu we saw.\n❯ ";
+    expect(await transport.send(seat, "hello")).toMatchObject({ ok: true });
+  });
+
+  // Stock OMP 18.22 draws its running timer and empty composer gutter below an open approval.
+  const ompApprovalFrame = [...ompApprovalChoices, "├────────────────────────┤", ompApprovalFooter, "╰────────────────────────╯"];
+  const ompStatusBand = "⠇ 1m > ◔ example-model > 📁 /project > $0.00 ▶─2%────────1M─";
+  it.each([
+    [15_000, [ompStatusBand, "╰─"], "runtime_hook"],
+    [15_001, [ompStatusBand, "╰─"], "pane_heuristic"],
+    [100_845, [ompStatusBand, "╰─"], "pane_heuristic"],
+    [84_903, [], "pane_heuristic"],
+  ] as const)("guards the OMP approval at hook age %d ms with trailer %j", async (age, trailer, evidenceSource) => {
+    const seat = seedOmp();
+    const occurredAt = new Date();
+    agentActivityStore.recordHookEvent({ runtime: "omp-tui", sessionName: seat, hookEvent: "Notification",
+      subtype: "permission_prompt", occurredAt: occurredAt.toISOString() });
+    const menu = [...ompApprovalFrame, ...trailer].join("\n");
+    const { sendText, sendKeys } = spies();
+    const transport = makeTransport(mockTmux({ capturePaneContent: async () => menu, sendText, sendKeys }),
+      { now: () => new Date(occurredAt.getTime() + age) });
+    expect(await transport.send(seat, "ordinary message")).toMatchObject({
+      ok: false, reason: "target_needs_input", activity: { reason: "permission_prompt", evidenceSource },
+    });
+    expect(await transport.send(seat, "\x1b[B", { dangerouslyInteract: true, reason: "Inspect next choice" }))
+      .toMatchObject({ ok: true, sent: true, promptInteraction: "unverified" });
+    expect(overrideEvents()).toHaveLength(1);
+    expect(sendKeys).toHaveBeenCalledExactlyOnceWith(seat, ["Down"], expect.any(Function), expect.any(Object));
+    expect(sendText).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["new output", "The tool finished.", ompStatusBand, "╰─"],
+    ["operator draft", ompStatusBand, "╰─ working on this"],
+    ["ordinary text above the gutter", "The tool finished.", "╰─"],
+  ])("does not read an old OMP approval as current with %s below it", (_label, ...tail) => {
+    const pane = [...ompApprovalFrame, ...tail].join("\n");
+    expect(classifyPaneActivity(pane, { runtime: "omp-tui" }).reason).not.toBe("permission_prompt");
+  });
+
+  it.each([
+    ["├────────────────────────┤", "│ ⏎ deny and send · Ctrl+Q approve · ⎋ deny │"],
+    ["│ unrelated output │", ompApprovalFooter],
+  ])("sends an explicit delayed OMP arrow even when the pane no longer shows navigable choices (%s, %s)", async (separator, footer) => {
+    const seat = seedOmp();
+    agentActivityStore.recordHookEvent({ runtime: "omp-tui", sessionName: seat, hookEvent: "Notification", subtype: "permission_prompt" });
+    const menu = [...ompApprovalChoices, separator, footer, "╰────────────────────────╯"].join("\n");
+    const { sendText, sendKeys } = spies();
+    const transport = makeTransport(mockTmux({ capturePaneContent: async () => menu, sendText, sendKeys }),
+      { now: () => new Date(Date.now() + 84_903) });
+    expect(await transport.send(seat, "\x1b[B", { dangerouslyInteract: true, reason: "Inspect next choice" }))
+      .toMatchObject({ ok: true, sent: true, warning: expect.any(String) });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).toHaveBeenCalledExactlyOnceWith(seat, ["Down"], expect.any(Function), expect.any(Object));
+    expect(overrideEvents()).toHaveLength(1);
+  });
+
+  it("refuses a single OMP arrow at an unrecognized pane when the audit cannot be persisted", async () => {
+    const seat = seedOmp();
+    const { sendText, sendKeys } = spies();
+    const transport = makeTransport(mockTmux({ capturePaneContent: async () => "Unrecognized pane", sendText, sendKeys }), {
+      withBus: false, now: () => new Date(Date.now() + 10 * 60_000),
+    });
+    const result = await transport.send(seat, "\x1b[B", { dangerouslyInteract: true, reason: "Inspect next choice" });
+    expect(result).toMatchObject({ ok: false, reason: "prompt_override_audit_unavailable", activity: { state: "unknown" },
+      sent: false, inputPhase: "not_reached" });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  it("keeps OMP navigation out of ordinary sends, non-menu prompts and combined input", async () => {
+    const seat = seedOmp();
+    const { sendText, sendKeys } = spies();
+    const transport = makeTransport(mockTmux({ sendText, sendKeys }));
+    const opts = { dangerouslyInteract: true, reason: "Inspect a menu choice" };
+    expect(await transport.send(seat, "\x1b[B", opts)).toMatchObject({ ok: true, sent: true });
+    expect(overrideEvents()).toHaveLength(1);
+    sendKeys.mockClear();
+    agentActivityStore.recordHookEvent({ runtime: "omp-tui", sessionName: seat, hookEvent: "Notification", subtype: "permission_prompt" });
+    expect(await transport.send(seat, "\x1b[B")).toMatchObject({ ok: false, reason: "target_needs_input" });
+    for (const input of ["\x1b[B\r", "\x1b[B\x1b[A", "x\x1b[B", "\x1b[Bx"]) {
+      expect(await transport.send(seat, input, opts)).toMatchObject({ ok: false, sent: false, reason: "omp_menu_navigation_unavailable" });
+    }
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  it("waits for OMP ingestion beyond the old delay before submitting a message", async () => {
+    const seat = seedOmp();
+    const { sendText, sendKeys } = spies();
+    let acknowledge!: () => void;
+    const receipt = new Promise<void>(resolve => { acknowledge = resolve; });
+    const prepareInput = vi.fn(() => async () => { await receipt; return "OMP normalized tabs or line endings in the staged text."; });
+    const transport = makeTransport(mockTmux({ sendText, sendKeys }), { prepareInput });
+    const delivered = transport.send(seat, "slow message\r\nsecond line");
+    await vi.waitFor(() => expect(sendText).toHaveBeenCalledTimes(1));
+    await new Promise(resolve => setTimeout(resolve, 350));
+    expect(sendKeys).not.toHaveBeenCalled();
+    expect(prepareInput).toHaveBeenCalledWith(seat, "slow message\r\nsecond line");
+    acknowledge();
+    expect(await delivered).toMatchObject({ ok: true, warning: expect.stringContaining("normalized") });
+    expect(sendKeys).toHaveBeenCalledExactlyOnceWith(seat, ["Enter"]);
+  });
+
+  it("reports a staged OMP paste on receipt failure without Enter or duplicate delivery", async () => {
+    const seat = seedOmp();
+    const { sendText, sendKeys } = spies();
+    const transport = makeTransport(mockTmux({ sendText, sendKeys }), {
+      prepareInput: () => async () => { throw new Error("OMP paste was not acknowledged"); },
+    });
+    expect(await transport.send(seat, "queued work")).toMatchObject({
+      ok: false, sent: true, inputPhase: "written", reason: "submit_failed",
+    });
+    expect(sendText).toHaveBeenCalledTimes(1);
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  it("disarms the OMP request when paste fails", async () => {
+    const seat = seedOmp();
+    const cancel = vi.fn();
+    const receipt = Object.assign(vi.fn(async () => {}), { cancel });
+    const sendKeys = vi.fn(async () => ({ ok: true as const }));
+    const transport = makeTransport(mockTmux({ sendText: async () => ({ ok: false, code: "tmux_error", message: "pane gone" }), sendKeys }), {
+      prepareInput: () => receipt,
+    });
+    expect((await transport.send(seat, "text")).ok).toBe(false);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(receipt).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
 
   // Real runner -> real hook normalization/store -> real ordinary-send guard.
   it.each([
@@ -241,6 +445,229 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
       expect(sendKeys).not.toHaveBeenCalled();
     }
     expect(mirror).toContain("[omp-runner] ERROR 529 overloaded");
+  });
+
+  // Reconstructed from a filtered Pi 1.4 capture (blank lines removed, columns cut).
+  // The help footer is followed by one divider, cwd/session and token/model status.
+  const piConfirmation = [
+    " Allow?", " → Yes", "   No",
+    " ↑↓ navigate  enter select  escape/ctrl+c cancel",
+    "────────────────────────────────────",
+    "~/project • tui",
+    "↑3.6k ↓1.6k R24k CH95.0% $0.026 (sub) 0.8%/500k (auto)    gpt-6.1-sol • low",
+  ].join("\n");
+
+  // Pi v1.4.0 extension-selector.ts draws this chrome independently of footer metadata.
+  const piSelectors = [
+    ["named session", piConfirmation],
+    ["48-column selector with wrapped hints", piConfirmation.replaceAll("─".repeat(36), "─".repeat(48)).replace("escape/ctrl+c cancel", "escape/ctrl+c\n cancel")],
+    ["unnamed in git", piConfirmation.replace("~/project • tui", "~/project (main)")],
+    ["unnamed outside git", piConfirmation.replace("~/project • tui", "~/project")],
+    ["extension status", `${piConfirmation}\nplan: on`],
+    ["widget below selector", piConfirmation.replace("~/project • tui", "Widget below editor\n~/project")],
+    ["absent usage counters", piConfirmation.replace(/↑3\.6k ↓1\.6k R24k CH95\.0% /, "")],
+    ["Allow/Deny choices", piConfirmation.replace("→ Yes\n   No", "→ Allow\n   Deny")],
+    ["three choices", piConfirmation.replace("   No", "   No\n   Always")],
+    ["described choice", piConfirmation.replace("→ Yes", "→ Yes — this operation only")],
+    ["rebound keys", piConfirmation.replace("enter select  escape/ctrl+c cancel", "ctrl+y select  ctrl+n cancel")],
+  ] as const;
+  it.each(piSelectors.flatMap(([layout, pane]) => [null, "unknown", "pi"].map(runtime => [layout, runtime, pane] as const)))(
+    "plain send refuses the adopted Pi selector (%s) with runtime %s", async (_layout, runtime, pane) => {
+    const node = rigRepo.addNode(rigId, "adopted.worker", { role: "worker" });
+    db.prepare("UPDATE nodes SET runtime = ? WHERE id = ?").run(runtime, node.id);
+    const seat = "adopted-tui";
+    sessionRegistry.registerClaimedSession(node.id, seat);
+    sessionRegistry.updateBinding(node.id, { tmuxSession: seat, tmuxPane: "%42" });
+    const { sendText, sendKeys } = spies();
+    const capturePaneContent = vi.fn(async () => pane);
+    const result = await makeTransport(mockTmux({ capturePaneContent, sendText, sendKeys })).send(seat, "hello?");
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe("target_needs_input");
+    expect(result.error).toContain("A message must not select or approve it");
+    expect(result.activity?.state).toBe("needs_input");
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+    expect(capturePaneContent).toHaveBeenCalledWith("%42", 20);
+  });
+
+  // Reconstructed from Pi v1.4.0 extension-input/editor source, not a native capture.
+  const piDialogBorder = "─".repeat(100);
+  const piInput = [piDialogBorder, "", " Your response", "", "> ", "", " enter submit  escape/ctrl+c cancel", "", piDialogBorder, "~/project"].join("\n");
+  const piEditor = [piDialogBorder, "", " Edit response", "", piDialogBorder, "draft line", "", piDialogBorder, "", " enter submit  shift+enter/ctrl+j newline  escape/ctrl+c cancel  ctrl+g external editor", "", piDialogBorder, "~/project"].join("\n");
+  // Text(paddingX=1) wraps default hints at width-2; Editor renders 30% of terminal rows.
+  const piEditor80 = piEditor.replaceAll(piDialogBorder, "─".repeat(80)).replace(
+    "ctrl+g external editor", "ctrl+g\n external editor");
+  const piEditor67 = piEditor.replaceAll(piDialogBorder, "─".repeat(67)).replace(
+    "ctrl+g external editor", "\n ctrl+g external editor");
+  const piTallEditor = piEditor.replace("draft line\n\n", Array.from({ length: 15 }, (_, i) => `line ${i}\n`).join(""));
+  const piScrolledTail = piTallEditor.replace(`\n${piDialogBorder}\n\n enter submit`,
+    `\n${"─".repeat(45)} ↓ 3 more ${"─".repeat(45)}\n\n enter submit`).split("\n").slice(-20).join("\n");
+  const piTextDialogs = [
+    ["empty input", piInput],
+    ["input with text and description", piInput.replace("Your response", "Your response (10s)\n\n Description").replace("> ", "> existing answer")],
+    ["input rebound keys", piInput.replace("enter submit  escape/ctrl+c cancel", "ctrl+y submit  ctrl+n cancel")],
+    ["editor with blank line", piEditor],
+    ["empty editor", piEditor.replace("draft line", "")],
+    ["editor rebound keys", piEditor.replace("enter submit  shift+enter/ctrl+j newline  escape/ctrl+c cancel  ctrl+g external editor", "ctrl+y submit  alt+n newline  ctrl+n cancel  ctrl+e external editor")],
+    ["scrolling editor", piEditor.replace(`draft line\n\n${piDialogBorder}`, `draft line\nrow 2\nrow 3\nrow 4\n\n${"─".repeat(45)} ↓ 3 more ${"─".repeat(45)}`)],
+    ["80x24 editor with wrapped default hints", piEditor80],
+    ["67x17 editor with wrapped default hints", piEditor67],
+    ["40-column editor with three hint rows", piEditor.replaceAll(piDialogBorder, "─".repeat(40))
+      .replace("ctrl+j newline", "ctrl+j\n newline").replace("ctrl+g external editor", "ctrl+g\n external editor")],
+    ["100x50 editor with 15-row body", piTallEditor],
+    ["100x50 scrolled editor from 20-line capture", piScrolledTail],
+    ["editor opening clipped", piEditor.slice(piEditor.indexOf("draft line"))],
+    ["30-column input with wrapped hints", piInput.replaceAll(piDialogBorder, "─".repeat(30)).replace("escape/ctrl+c cancel", "escape/ctrl+c\n cancel")],
+    ["widget and named footer", `${piInput} • named\ncustom status\nwidget below editor`],
+  ] as const;
+  it.each(piTextDialogs.flatMap(([layout, pane]) => [null, "unknown", "pi"].map(runtime => [layout, runtime, pane] as const)))(
+    "plain send refuses the current Pi text dialog (%s) with runtime %s", async (_layout, runtime, pane) => {
+      const node = rigRepo.addNode(rigId, "adopted.worker", { role: "worker" });
+      db.prepare("UPDATE nodes SET runtime = ? WHERE id = ?").run(runtime, node.id);
+      const seat = "adopted-tui";
+      sessionRegistry.registerClaimedSession(node.id, seat);
+      sessionRegistry.updateBinding(node.id, { tmuxSession: seat, tmuxPane: "%42" });
+      const { sendText, sendKeys } = spies();
+      const result = await makeTransport(mockTmux({ capturePaneContent: async () => pane, sendText, sendKeys })).send(seat, "a peer message");
+      expect(result.reason).toBe("target_needs_input");
+      expect(result.activity?.state).toBe("needs_input");
+      expect(sendText).not.toHaveBeenCalled();
+      expect(sendKeys).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["80-column wrapped help", "─".repeat(80), " enter submit  shift+enter/ctrl+j newline  escape/ctrl+c cancel  ctrl+g\n external editor"],
+    ["100-column single-line help", piDialogBorder, " enter submit  shift+enter/ctrl+j newline  escape/ctrl+c cancel  ctrl+g external editor"],
+  ].flatMap(([layout, border, draft]) => [null, "unknown", "pi"].map(runtime =>
+    [layout, runtime, [border, draft, border, "~/project"].join("\n")] as const)))(
+    "ordinary send does not treat a main-editor help draft as a dialog (%s), runtime %s", async (_layout, runtime, pane) => {
+      const node = rigRepo.addNode(rigId, "adopted.worker", { role: "worker" });
+      db.prepare("UPDATE nodes SET runtime = ? WHERE id = ?").run(runtime, node.id);
+      const seat = "adopted-tui";
+      sessionRegistry.registerClaimedSession(node.id, seat);
+      sessionRegistry.updateBinding(node.id, { tmuxSession: seat, tmuxPane: "%42" });
+      const { sendText, sendKeys } = spies();
+      const result = await makeTransport(mockTmux({ capturePaneContent: async () => pane, sendText, sendKeys })).send(seat, "a peer message");
+      expect(result.ok).toBe(true);
+      expect(classifyPaneActivity(pane, { runtime }).state).not.toBe("attention");
+      expect(sendText).toHaveBeenCalledTimes(1);
+      expect(sendKeys).toHaveBeenCalledWith(seat, ["Enter"]);
+      expect(overrideEvents()).toHaveLength(0);
+    },
+  );
+
+  it.each([piInput, piEditor])("keeps deliberate, audited input available for a Pi text dialog (%#)", async (pane) => {
+    const node = rigRepo.addNode(rigId, "adopted.worker", { role: "worker" });
+    const seat = "adopted-tui";
+    sessionRegistry.registerClaimedSession(node.id, seat);
+    sessionRegistry.updateBinding(node.id, { tmuxSession: seat, tmuxPane: "%42" });
+    const { sendText, sendKeys } = spies();
+    const result = await makeTransport(mockTmux({ capturePaneContent: async () => pane, sendText, sendKeys }))
+      .send(seat, "intentional answer", { dangerouslyInteract: true, reason: "operator answers this dialog" });
+    expect(result.ok).toBe(true);
+    expect(sendText).toHaveBeenCalledTimes(1);
+    expect(overrideEvents()).toHaveLength(1);
+  });
+
+  it.each(piTextDialogs.flatMap(([kind, pane]) => [
+    [`${kind} followed by a later composer`, `${pane}\n────────────────────────────────────\nordinary draft\n────────────────────────────────────\n~/project`],
+    [`${kind} in fenced output`, `\`\`\`text\n${pane}\n\`\`\``],
+    [`${kind} in a blockquote`, pane.split("\n").map(line => `> ${line}`).join("\n")],
+    [`${kind} beyond the footer bound`, `${pane}\n${Array.from({ length: 8 }, (_, i) => `later output ${i}`).join("\n")}`],
+  ]))("keeps %s out of current Pi dialog recognition", (_name, pane) => {
+    expect(classifyPaneActivity(pane, { runtime: "unknown" }).state).not.toBe("attention");
+  });
+
+  // Claude Code 2.1.309's Resume session picker (dev50-qa's native 100×80 capture): a paste goes into its search and
+  // Enter resumes the focused card, so a plain send refuses and types nothing.
+  const resumePicker = (JSON.parse(readFileSync(new URL("./fixtures/claude-resume-picker-2.1.309.json", import.meta.url), "utf8")) as
+    Record<string, string>).first100x80!;
+  const pickerRows = resumePicker.trimEnd();
+  it.each([
+    ["the native 100×80 frame", resumePicker],
+    ["the native frame in a 100×24 pane", `${pickerRows}\n${Array<string>(11).fill("").join("\n")}`],
+    ["a card titled exactly like Claude's header", resumePicker.replace("probe-claude@q2010-native", "Claude Code v2.1.309")],
+  ].flatMap(([layout, pane]) => [null, "claude-code"].map(runtime => [layout, runtime, pane] as const)))(
+    "plain send refuses Claude's Resume session picker (%s) with runtime %s", async (_layout, runtime, pane) => {
+      const node = rigRepo.addNode(rigId, "adopted.worker", { role: "worker" });
+      db.prepare("UPDATE nodes SET runtime = ? WHERE id = ?").run(runtime, node.id);
+      const seat = "adopted-tui";
+      sessionRegistry.registerClaimedSession(node.id, seat);
+      sessionRegistry.updateBinding(node.id, { tmuxSession: seat, tmuxPane: "%42" });
+      const { sendText, sendKeys } = spies();
+      const result = await makeTransport(mockTmux({ capturePaneContent: async () => pane, sendText, sendKeys })).send(seat, "a peer message");
+      expect(result.reason).toBe("target_needs_input");
+      expect(result.activity?.state).toBe("needs_input");
+      expect(sendText).not.toHaveBeenCalled();
+      expect(sendKeys).not.toHaveBeenCalled();
+    },
+  );
+  it.each(["codex", "pi"])("doesn't read a picker printed in a %s pane as Claude's dialog", (runtime) => {
+    expect(classifyPaneActivity(resumePicker, { runtime }).reason).not.toBe("selection_prompt");
+  });
+  it("doesn't read an old Resume session picker above Claude's live composer as a dialog", () => {
+    const rule = "─".repeat(100);
+    const pane = `${pickerRows}\n\nClaude Code v2.1.309\n\n● Picked up where we left off.\n\n${rule}\n❯ \n${rule}\n  ⏵⏵ accept edits on (shift+tab to cycle)\n`;
+    expect(classifyPaneActivity(pane, { runtime: "claude-code" }).reason).not.toBe("selection_prompt");
+  });
+
+  it.each([
+    ["editor missing spacer before help", piEditor80.replace("\n\n enter submit", "\n enter submit")],
+    ["editor missing spacer after help", piEditor80.replace(`external editor\n\n${"─".repeat(80)}`, `external editor\n${"─".repeat(80)}`)],
+    ["editor missing bottom rule", piEditor.replace(`${piDialogBorder}\n\n enter submit`, "\n enter submit")],
+    ["editor hint exceeds three rows", piEditor.replaceAll(piDialogBorder, "─".repeat(30))
+      .replace("submit  shift+enter", "submit\n shift+enter").replace("newline  escape", "newline\n escape")
+      .replace("ctrl+g external editor", "ctrl+g\n external editor")],
+    ["editor partial hint", piEditor.replace("ctrl+g external editor", "external editor")],
+    ["editor hint split by blank row", piEditor80.replace("ctrl+g\n external editor", "ctrl+g\n\n external editor")],
+    ["input opening clipped", piInput.slice(piInput.indexOf(" Your response"))],
+    ["input opening past scan bound", piInput.replace("Your response", Array.from({ length: 14 }, () => "description").join("\n"))],
+  ])("does not infer a Pi dialog from incomplete or oversized bodies: %s", (_name, pane) => {
+    expect(classifyPaneActivity(pane, { runtime: "unknown" }).state).not.toBe("attention");
+  });
+
+  it("recognizes the Pi confirmation when No is selected", () => {
+    expect(classifyPaneActivity(piConfirmation.replace(" → Yes\n   No", "   Yes\n → No")))
+      .toMatchObject({ state: "attention", reason: "selection_prompt", evidence: "→ No" });
+  });
+
+  it("keeps the audited deliberate-input path for an adopted Pi dialog", async () => {
+    const node = rigRepo.addNode(rigId, "adopted.worker", { role: "worker" });
+    const seat = "adopted-tui";
+    sessionRegistry.registerClaimedSession(node.id, seat);
+    sessionRegistry.updateBinding(node.id, { tmuxSession: seat, tmuxPane: "%42" });
+    const { sendText, sendKeys } = spies();
+    const result = await makeTransport(mockTmux({ capturePaneContent: async () => piConfirmation, sendText, sendKeys }))
+      .send(seat, "n", { dangerouslyInteract: true, reason: "operator deliberately declines" });
+    expect(result.ok).toBe(true);
+    expect(sendText).toHaveBeenCalledWith(seat, "n", undefined, { bracketed: false });
+    expect(sendKeys).not.toHaveBeenCalled();
+    expect(overrideEvents()).toHaveLength(1);
+  });
+
+  it.each([
+    ["historical dialog above a later input", `${piConfirmation}\n────────────────────────────────────\nhello\n────────────────────────────────────\n~/project • tui\n↑3.6k ↓1.6k R24k CH95.0% $0.026 (sub) 0.8%/500k (auto)    gpt-6.1-sol • low`],
+    ["footer quoted in output", "The hint is: ↑↓ navigate  enter select  escape/ctrl+c cancel"],
+    ["question without the select UI", "Allow?\nYes or No\nReady for messages"],
+  ])("does not treat %s as a current Pi confirmation", (_name, pane) => {
+    expect(classifyPaneActivity(pane, { runtime: "unknown" }).state).not.toBe("attention");
+  });
+
+  // Adopted TUI seats have no managed runner hooks and may retain an unknown runtime.
+  it.each([null, "unknown", "pi"])("ordinary send still reaches a quiet adopted seat with runtime %s", async (runtime) => {
+    const node = rigRepo.addNode(rigId, "adopted.worker", { role: "worker" });
+    db.prepare("UPDATE nodes SET runtime = ? WHERE id = ?").run(runtime, node.id);
+    const seat = "adopted-tui";
+    sessionRegistry.registerClaimedSession(node.id, seat);
+    sessionRegistry.updateBinding(node.id, { tmuxSession: seat, tmuxPane: "%42" });
+    const { sendText, sendKeys } = spies();
+    const capturePaneContent = vi.fn(async () => "Ready for another message.");
+    const result = await makeTransport(mockTmux({ capturePaneContent, sendText, sendKeys })).send(seat, "hello");
+    expect(result.ok).toBe(true);
+    expect(sendText).toHaveBeenCalledTimes(1);
+    expect(sendKeys).toHaveBeenCalledWith(seat, ["Enter"]);
+    expect(capturePaneContent).toHaveBeenCalledWith("%42", 20);
   });
 
   // K-1: default send to a pane at an interactive prompt → refused, nothing typed/submitted.
@@ -417,9 +844,12 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
       return captureKind === "empty" ? "" : "unrecognized provider content";
     };
     const transport = makeTransport(mockTmux({ capturePaneContent: capture, sendText, sendKeys }), { now: () => fixedNow });
-    expect(await transport.send(seat, "follow up", { force: true })).toMatchObject({
+    const refused = await transport.send(seat, "follow up", { force: true });
+    expect(refused).toMatchObject({
       ok: false, reason: "target_needs_input", activity: { reason: "permission_request_unverified" },
     });
+    // Only the retained request says so: the refusal names the way out for a prompt that's gone.
+    expect(refused.error).toContain(`rig seat clear-attention ${seat} --reason "<what you saw>"`);
     expect(sendText).not.toHaveBeenCalled();
     expect(sendKeys).not.toHaveBeenCalled();
   });
@@ -606,6 +1036,26 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     expect(sendKeys).not.toHaveBeenCalled();
   });
 
+  it("a prompt declined with no hook after it: the refusal says how to clear it, and once cleared the send goes", async () => {
+    const fixedNow = new Date("2026-10-08T06:47:16.000Z");
+    // The activity poller's own record of the prompt it saw, ten minutes ago; nothing newer was recorded.
+    agentActivityStore.recordHookEvent({ runtime: "claude-code", sessionName: "dev-impl@my-rig", hookEvent: "PermissionPromptConfirmed",
+      occurredAt: new Date(fixedNow.getTime() - 600_000).toISOString() });
+    const { sendText } = spies();
+    const t = makeTransport(mockTmux({ capturePaneContent: async () => UNRECOGNIZED_PANE, sendText }), { now: () => fixedNow });
+    const refused = await t.send("dev-impl@my-rig", "hi");
+    expect(refused).toMatchObject({ ok: false, reason: "target_needs_input" });
+    expect(refused.error).toContain("(PermissionPromptConfirmed; latest hook, pane unrecognized)");
+    expect(refused.error).toContain(`Look first: rig capture dev-impl@my-rig. If that prompt is gone (declined or answered), clear it: rig seat clear-attention dev-impl@my-rig --reason "<what you saw>".`);
+    expect(sendText).not.toHaveBeenCalled();
+    // What clear-attention --reason records: the prompt cleared, after the hook that named it.
+    agentActivityStore.recordHookEvent({ runtime: "claude-code", sessionName: "dev-impl@my-rig", hookEvent: "PermissionPromptCleared",
+      occurredAt: new Date(fixedNow.getTime() - 5_000).toISOString() });
+    const sent = await t.send("dev-impl@my-rig", "hi");
+    expect(sent.ok).toBe(true);
+    expect(sendText).toHaveBeenCalled();
+  });
+
   it("a stale permission_prompt hook + a recognized empty composer sends (no new refusal at an idle prompt)", async () => {
     const fixedNow = new Date("2026-10-08T06:47:16.000Z");
     seedPersonWaitingHook(fixedNow, 36_000);
@@ -730,6 +1180,41 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     expect(sendText).toHaveBeenCalled();
   });
 
+  it("--wait-for-idle sends to an idle Codex seat whose finished turn ended with 'Working tree is clean' right above the prompt (#3544)", async () => {
+    const fixedNow = new Date("2026-06-27T12:00:00.000Z");
+    const seat = seedCodexSeat();
+    seedCodexHook(fixedNow, "UserPromptSubmit", 330_000, seat);
+    const idlePane = [
+      "• Working tree is clean; ready for an assignment.",
+      "",
+      CODEX_PLACEHOLDER_PANE,
+    ].join("\n");
+    const { sendText } = spies();
+    const t = makeTransport(mockTmux({ capturePaneContent: async () => idlePane, sendText }), { now: () => fixedNow });
+    const r = await t.send(seat, "hi", { waitForIdleMs: 50 });
+    expect(r.ok).toBe(true);
+    expect(r.activity?.state).toBe("idle");
+    expect(sendText).toHaveBeenCalled();
+  });
+
+  it("--wait-for-idle does not send under the prompt while a clipped 'Working on … (6m 12s' header sits right above it, hook aged out", async () => {
+    const fixedNow = new Date("2026-06-27T12:00:00.000Z");
+    const seat = seedCodexSeat();
+    seedCodexHook(fixedNow, "UserPromptSubmit", 330_000, seat);
+    const busyPane = [
+      "• Working on the test fixtures (6m 12s",
+      "",
+      CODEX_PLACEHOLDER_PANE,
+    ].join("\n");
+    const { sendText } = spies();
+    const t = makeTransport(mockTmux({ capturePaneContent: async () => busyPane, sendText }), { now: () => fixedNow });
+    const r = await t.send(seat, "hi", { waitForIdleMs: 50 });
+    expect(r.ok).toBe(false);
+    expect(r.reason).toBe("wait_for_idle_timeout");
+    expect(r.activity?.state).toBe("running");
+    expect(sendText).not.toHaveBeenCalled();
+  });
+
   it("Claude Code is unchanged: a bare ❯ pane still sends past a send-stale running hook", async () => {
     const fixedNow = new Date("2026-06-27T12:00:00.000Z");
     agentActivityStore.recordHookEvent({
@@ -835,6 +1320,74 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     expect(r.warning).toContain("seat-env UNKNOWN — OPENRIG_RUNTIME absent from the tmux session environment");
     expect(r.warning).not.toContain("relay URL,");
     expect(sendText).toHaveBeenCalled();
+  });
+
+  describe("one session-environment listing per producer diagnosis", () => {
+    const names = ["OPENRIG_URL", "RIGGED_URL", "OPENRIG_PORT", "RIGGED_PORT", "OPENRIG_ACTIVITY_HOOK_TOKEN", "RIGGED_ACTIVITY_HOOK_TOKEN", "OPENRIG_RUNTIME", "RIGGED_RUNTIME"];
+    const all = (value: boolean | null) => Object.fromEntries(names.map((n) => [n, value]));
+    function withBatch(batch: (session: string, wanted: readonly string[]) => Promise<Record<string, boolean | null>>, overrides?: Parameters<typeof mockTmux>[0]) {
+      const { sendText } = spies();
+      const hasSessionEnvBatch = vi.fn(batch), hasSessionEnv = vi.fn(async () => true);
+      const tmux = Object.assign({}, mockTmux({ capturePaneContent: async () => "xyzzy no prompt here", sendText, ...overrides }), { hasSessionEnvBatch, hasSessionEnv }) as unknown as TmuxAdapter;
+      return { sendText, hasSessionEnvBatch, hasSessionEnv, tmux };
+    }
+
+    it("reads all eight names in one listing per send, freshly for each send, for an unknown Claude seat", async () => {
+      const b = withBatch(vi.fn().mockResolvedValueOnce(all(false)).mockResolvedValueOnce(all(true)));
+      const t = makeTransport(b.tmux);
+      const first = await t.send("dev-impl@my-rig", "hi");
+      expect(first.ok).toBe(true);
+      expect(first.warning).toContain("seat-env UNKNOWN — relay URL, activity token, OPENRIG_RUNTIME absent from the tmux session environment");
+      const second = await t.send("dev-impl@my-rig", "hi");
+      expect(second.ok).toBe(true);
+      expect(second.warning).toContain("no activity hook is stored for this seat");
+      expect(second.warning).not.toContain("seat-env");
+      expect(b.hasSessionEnvBatch).toHaveBeenCalledTimes(2);
+      expect(b.hasSessionEnvBatch).toHaveBeenNthCalledWith(1, "dev-impl@my-rig", names);
+      expect(b.hasSessionEnv).not.toHaveBeenCalled();
+      expect(b.sendText).toHaveBeenCalledTimes(2);
+    });
+
+    it("keeps a failed listing unknown, once, with no name-by-name retry and no error text", async () => {
+      const b = withBatch(async () => { throw new Error("lookup failed: token=sk-private-value"); });
+      const r = await makeTransport(b.tmux).send("dev-impl@my-rig", "hi");
+      expect(r.ok).toBe(true);
+      expect(r.warning).toContain("session-environment lookup failed for relay URL, activity token, OPENRIG_RUNTIME");
+      expect(r.warning).not.toContain("absent from the tmux session environment");
+      expect(r.warning).not.toContain("sk-private");
+      expect(b.hasSessionEnvBatch).toHaveBeenCalledTimes(1);
+      expect(b.hasSessionEnv).not.toHaveBeenCalled();
+    });
+
+    it("lets any present alias win, and keeps a missing or unknown entry unknown rather than absent", async () => {
+      const b = withBatch(async () => ({ OPENRIG_URL: null, RIGGED_URL: false, OPENRIG_PORT: false, RIGGED_PORT: true,
+        OPENRIG_ACTIVITY_HOOK_TOKEN: null, RIGGED_ACTIVITY_HOOK_TOKEN: false, OPENRIG_RUNTIME: false }));
+      const r = await makeTransport(b.tmux).send("dev-impl@my-rig", "hi");
+      // The URL is covered by a present alias: only the token and runtime are unread, and nothing is called absent.
+      expect(r.warning).toContain("seat-env UNKNOWN — session-environment lookup failed for activity token, OPENRIG_RUNTIME;");
+      expect(r.warning).not.toContain("absent from the tmux session environment");
+    });
+
+    it("keeps the endpoint file's cover for the URL and token, and gives an unknown Codex seat the same one read", async () => {
+      const seat = seedCodexSeat();
+      const b = withBatch(async () => all(false));
+      const r = await makeTransport(b.tmux, { activityEndpointFile: () => ({ baseUrl: "http://127.0.0.1:1", token: "file-token-value" }) }).send(seat, "hi");
+      expect(r.ok).toBe(true);
+      // The endpoint file covers the URL and token, never the runtime.
+      expect(r.warning).toContain("seat-env UNKNOWN — OPENRIG_RUNTIME absent from the tmux session environment;");
+      expect(r.warning).not.toContain("file-token-value");
+      expect(b.hasSessionEnvBatch).toHaveBeenCalledTimes(1);
+    });
+
+    it("does no environment read when a fresh hook shows a prompt: refused before any input", async () => {
+      agentActivityStore.recordHookEvent({ runtime: "claude-code", sessionName: "dev-impl@my-rig", hookEvent: "Notification", subtype: "permission_prompt" });
+      const b = withBatch(async () => all(true), { capturePaneContent: async () => "❯ \n  ⏵⏵ accept edits on" });
+      const r = await makeTransport(b.tmux).send("dev-impl@my-rig", "hi");
+      expect(r.ok).toBe(false);
+      expect(r.reason).toBe("target_needs_input");
+      expect(b.hasSessionEnvBatch).not.toHaveBeenCalled();
+      expect(b.sendText).not.toHaveBeenCalled();
+    });
   });
 
   describe("B1: a hook's age is checked before it is called recent; its generation verdict is kept", () => {
@@ -1054,14 +1607,16 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     expect(c.reason).toBe("selection_prompt");
   });
 
-  it("FORWARD-FIX 1: a default send to a footer-pushed prompt is refused (no false-idle send)", async () => {
+  // This layout came from other projects' research: a prompt with Claude's empty input box drawn under it. Native checks on
+  // Claude Code 2.1.309, 2.1.330 and 2.1.339 saw every dialogue drawn in place of the input box instead, so to a Claude
+  // seat's send it is a reply quoting a prompt, and it is delivered (#4648). The read without a runtime above still
+  // catches it in the 12-line window; real Claude dialogues stay refused (claude-quoted-prompt-veto.test.ts).
+  it("FORWARD-FIX 1: a default send to a Claude seat whose empty input box sits under the constructed prompt is delivered (#4648)", async () => {
     const { sendText, sendKeys } = spies();
     const t = makeTransport(mockTmux({ capturePaneContent: async () => FOOTER_PUSHED_PROMPT, sendText, sendKeys }));
     const r = await t.send("dev-impl@my-rig", "looks good");
-    expect(r.ok).toBe(false);
-    expect(r.reason).toBe("target_needs_input");
-    expect(sendText).not.toHaveBeenCalled();
-    expect(sendKeys).not.toHaveBeenCalled();
+    expect(r.ok, JSON.stringify(r)).toBe(true);
+    expect(sendText).toHaveBeenCalledTimes(1);
   });
 
   // Idle/busy activity does not establish native identity: this fixture has no bound pane or PID.

@@ -24,6 +24,9 @@ vi.mock("../src/daemon-lifecycle.js", async () => {
 vi.mock("../src/daemon-auto-start.js", () => ({
   prepareDaemonAutoStart: vi.fn(async () => ({ options: {}, preflight: { ready: true, checks: [] } })),
 }));
+// rig start runs its own preflight before a start (start.ts), which checks that the daemon's port is free. It's stubbed
+// ready, as in the other start-path tests, so a port another process holds or takes can't stop a start before the spy.
+vi.mock("../src/system-preflight.js", () => ({ SystemPreflight: class { run = async () => ({ ready: true, checks: [] }); }, quietPreflightExec: async () => "" }));
 
 const { upCommand } = await import("../src/commands/up.js");
 const { startCommand } = await import("../src/commands/start.js");
@@ -62,6 +65,24 @@ describe("auto-start only for a daemon confirmed down", () => {
       await cmd.parseAsync(argv as unknown as string[]).catch(() => {});
       expect(lifecycle.startDaemon).not.toHaveBeenCalled();
       expect(c.requests.length).toBeGreaterThan(0);
+    });
+
+    it.each(["EPERM", "EACCES"])(`${name}: a blocked health probe reaches the shared start path (%s)`, async (code) => {
+      lifecycle.status = { state: "unverified", host: "127.0.0.1", port: 7433, probeErrorCode: code };
+      const c = client();
+      const cmd = (command as (d: unknown) => import("commander").Command)({ lifecycleDeps: {}, clientFactory: c.factory, preflightExec: async () => "" });
+      cmd.exitOverride();
+      await cmd.parseAsync(argv as unknown as string[]).catch(() => {});
+      expect(lifecycle.startDaemon).toHaveBeenCalledOnce();
+    });
+
+    it.each(["EPERM", "EACCES"])(`${name}: a blocked explicit remote target never starts a local daemon (%s)`, async (code) => {
+      lifecycle.status = { state: "unverified", host: "remote.example", port: 7433, probeErrorCode: code, explicitRemote: true };
+      const c = client();
+      const cmd = (command as (d: unknown) => import("commander").Command)({ lifecycleDeps: {}, clientFactory: c.factory, preflightExec: async () => "" });
+      cmd.exitOverride();
+      await cmd.parseAsync(argv as unknown as string[]).catch(() => {});
+      expect(lifecycle.startDaemon).not.toHaveBeenCalled();
     });
 
   }

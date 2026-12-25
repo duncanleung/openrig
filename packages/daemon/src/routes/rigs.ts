@@ -1,3 +1,4 @@
+import { readRestorePoolState } from "../domain/seat-pool-slots.js";
 import { inventoryCaptureOptions, type ShadowCapture } from "../domain/shadow-capture.js";
 import { DeliveryGuardError } from "../domain/seat-delivery-guard.js";
 import { Hono } from "hono";
@@ -18,6 +19,8 @@ import {
   getNodeInventoryWithContext,
   attachAgentActivity,
   attachTerminalActivityAndWork,
+  countAssignedWorkForEntry,
+  readAssignedWorkBySession,
 } from "../domain/node-inventory.js";
 import { projectionLane } from "../domain/projection-lane.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
@@ -28,6 +31,7 @@ import { deriveRigLifecycleState, deriveRigLifecycleFromInventory } from "../dom
 import { identityVerdictConfirmsSessionMissing } from "../domain/types.js";
 import { assessCurrentStateRehydrateEligibility, snapshotMatchesCurrentOccupants } from "../domain/rehydrate-eligibility.js";
 import { buildRestorePlanPreview, collectPreviewSessionRows } from "../domain/restore-plan-preview.js";
+import { seatsStoppedBeforeStart } from "../domain/seat-stop-before-start.js";
 import { readFreshOccupantRelations } from "../domain/fresh-occupant-relation.js";
 import { composeRigStatus, type SeatLifecycleInput } from "../domain/rig-status-compose.js";
 import { createRestoreCheckService } from "./restore-check.js";
@@ -43,6 +47,7 @@ import type { EdgeOpOutcome } from "../domain/rig-edge-ops.js";
 import type { RigLifecycleService } from "../domain/rig-lifecycle-service.js";
 import type { SelfAttachService } from "../domain/self-attach-service.js";
 import { reserveOperation, validOperationId } from "../domain/operation-correlation.js";
+import { projectRigNodesPayload } from "./sessions.js";
 
 export const rigsRoutes = new Hono();
 
@@ -94,99 +99,9 @@ function normalizeExpansionPodFragment(raw: Record<string, unknown>): ExpansionP
     id,
     label: typeof label === "string" ? label : id,
     summary: typeof raw["summary"] === "string" ? raw["summary"] : undefined,
-    members: members.map((member) => {
-      const m = (member ?? {}) as Record<string, unknown>;
-      // OPR.0.5.6.3 presence invariant: track KEY PRESENCE, not value shape —
-      // any present sessionSource/session_source (null, primitive, mode-only,
-      // ref:null, unknown mode, malformed ref fields) must reach the ONE
-      // canonical validator; only a truly absent key stays absent (the
-      // permission_policy R2 precedent, applied to session_source).
-      const hasSessionSource = "sessionSource" in m || "session_source" in m;
-      const rawSessionSource: unknown = "sessionSource" in m ? m["sessionSource"] : m["session_source"];
-      let sessionSource: import("../domain/types.js").SessionSourceSpec | undefined;
-      if (rawSessionSource !== undefined && rawSessionSource !== null && typeof rawSessionSource === "object") {
-        const ss = rawSessionSource as Record<string, unknown>;
-        const mode = ss["mode"];
-        const ref = ss["ref"];
-        if (ref !== null && typeof ref === "object") {
-          const refRec = ref as Record<string, unknown>;
-          const kind = refRec["kind"];
-          if (mode === "fork" && (kind === "native_id" || kind === "artifact_path" || kind === "name" || kind === "last")) {
-            const value = typeof refRec["value"] === "string" ? (refRec["value"] as string) : undefined;
-            sessionSource = { mode: "fork", ref: { kind, ...(value !== undefined ? { value } : {}) } };
-          } else if (mode === "rebuild" && kind === "artifact_set" && Array.isArray(refRec["value"])) {
-            const paths: string[] = [];
-            for (const p of refRec["value"] as unknown[]) {
-              if (typeof p === "string" && p.trim() !== "") paths.push(p);
-            }
-            if (paths.length > 0) {
-              sessionSource = { mode: "rebuild", ref: { kind: "artifact_set", value: paths } };
-            }
-          } else if (mode === "agent_image") {
-            // OPR.0.5.6.3 repair: agent_image rides the ingress like fork/rebuild.
-            // Valid v0 shape (image_name kind, non-empty string value, string|number
-            // version) constructs typed with SCHEMA-PARITY String() coercion, exactly
-            // like rigspec-schema.ts normalize (YAML `version: 3` arrives as a JSON
-            // number; omitting it would recreate the silent-default defect).
-            const versionRaw = refRec["version"];
-            const validValue = kind === "image_name"
-              && typeof refRec["value"] === "string" && refRec["value"].trim() !== "";
-            const validVersion = versionRaw === undefined
-              || typeof versionRaw === "string" || typeof versionRaw === "number";
-            if (validValue && validVersion) {
-              const version = versionRaw === undefined ? undefined : String(versionRaw);
-              sessionSource = {
-                mode: "agent_image",
-                ref: { kind: "image_name", value: refRec["value"] as string, ...(version !== undefined ? { version } : {}) },
-              };
-            }
-          }
-        }
-      }
-      // Presence fallthrough: a present value that did not normalize to a valid
-      // typed shape carries RAW so the canonical validator rejects it structurally
-      // — never converted to absence.
-      if (hasSessionSource && sessionSource === undefined) {
-        sessionSource = rawSessionSource as import("../domain/types.js").SessionSourceSpec;
-      }
-      return {
-        id: typeof m["id"] === "string" ? m["id"] : "",
-        runtime: typeof m["runtime"] === "string" ? m["runtime"] : "",
-        agentRef:
-          typeof m["agentRef"] === "string"
-            ? m["agentRef"]
-            : typeof m["agent_ref"] === "string"
-              ? m["agent_ref"]
-              : undefined,
-        profile: typeof m["profile"] === "string" ? m["profile"] : undefined,
-        codexConfigProfile:
-          typeof m["codexConfigProfile"] === "string"
-            ? m["codexConfigProfile"]
-            : typeof m["codex_config_profile"] === "string"
-              ? m["codex_config_profile"]
-              : undefined,
-        cwd: typeof m["cwd"] === "string" ? m["cwd"] : undefined,
-        model: typeof m["model"] === "string" ? m["model"] : undefined,
-        // R2 (4ac243c3): PRESERVE raw presence — a present-invalid value (null, number,
-        // object, …) must reach the canonical RigSpec validator as-is and reject there;
-        // only a truly ABSENT key stays absent. No route-local validation, no coercion.
-        ...("permissionPolicy" in m
-          ? { permissionPolicy: m["permissionPolicy"] }
-          : "permission_policy" in m
-            ? { permissionPolicy: m["permission_policy"] }
-            : {}),
-        restorePolicy:
-          typeof m["restorePolicy"] === "string"
-            ? m["restorePolicy"]
-            : typeof m["restore_policy"] === "string"
-              ? m["restore_policy"]
-              : undefined,
-        label: typeof m["label"] === "string" ? m["label"] : undefined,
-        // Presence-governed, never truthiness: null/false/primitive raw values
-        // must survive to canonical validation, not vanish at a truthy check.
-        ...(hasSessionSource ? { sessionSource } : {}),
-      };
-    }),
+    // Preserve the member as authored; the service translates legacy aliases and
+    // the canonical RigSpec validator decides its shape and accepted fields.
+    members: members as ExpansionPodFragment["members"],
     edges: Array.isArray(raw["edges"])
       ? raw["edges"].map((edge) => {
           const e = (edge ?? {}) as Record<string, unknown>;
@@ -233,9 +148,10 @@ rigsRoutes.get("/summary", (c) => {
   return projectionLane.run(() => {
     const summaries = repo.getRigSummaries({ includeArchived, archivedOnly });
     const invByRig = getNodeInventoryForRigs(repo.db, new Set(summaries.map((s) => s.id)));
+    const assignedByDest = readAssignedWorkBySession(repo.db);
     const enriched = summaries.map((s) => {
       const inventory = invByRig.get(s.id) ?? [];
-      const lifecycleState = deriveRigLifecycleFromInventory(inventory);
+      const lifecycleState = deriveRigLifecycleFromInventory(inventory, (node) => countAssignedWorkForEntry(node, assignedByDest).assignedWorkCount);
       // Restore eligibility still accounts for every seat, including intentional stops.
       const restoreLifecycleState = deriveRigLifecycleState(inventory.map((entry) => entry.lifecycleState));
       const agents = inventory.filter((e) => e.nodeKind === "agent");
@@ -246,6 +162,56 @@ rigsRoutes.get("/summary", (c) => {
     });
     return c.json(enriched);
   });
+});
+
+// GET /api/rigs/nodes — bulk node inventory projection across rigs (optional ?ids=a,b).
+// Must be registered before /:id to avoid Hono resolving "nodes" as a rig ID.
+// Selection rules:
+// - Omitted or whitespace-only ?ids= selects all non-archived rigs (or includes archived when ?includeArchived=true).
+// - Non-empty ?ids= splits on ',', trims, drops empty tokens, deduplicates preserving first-seen order
+//   (so ?ids=, selects none), omits unknown rig IDs, and includes existing empty or archived rigs by ID.
+rigsRoutes.get("/nodes", observeInventoryHandler, async (c) => {
+  const repo = getRepo(c);
+  const refresh = c.req.query("refresh") === "true";
+  if (refresh) {
+    const monitor = c.get("contextMonitor" as never) as { pollOnce(): Promise<void> } | undefined;
+    if (monitor) {
+      try {
+        await monitor.pollOnce();
+      } catch (err) {
+        return c.json({
+          error: "Context refresh failed. Stale data may be returned.",
+          code: "context_refresh_failed",
+          detail: err instanceof Error ? err.message : String(err),
+        }, 502);
+      }
+    }
+  }
+  const idsParam = c.req.query("ids");
+  let rigIds: string[];
+  if (idsParam !== undefined && idsParam.trim() !== "") {
+    const requested = [...new Set(idsParam.split(",").map((id) => id.trim()).filter(Boolean))];
+    if (requested.length === 0) {
+      rigIds = [];
+    } else {
+      const existing = new Set(
+        (repo.db.prepare(`SELECT id FROM rigs WHERE id IN (${requested.map(() => "?").join(",")})`).all(...requested) as Array<{ id: string }>)
+          .map((row) => row.id),
+      );
+      rigIds = requested.filter((id) => existing.has(id));
+    }
+  } else {
+    const includeArchived = c.req.query("includeArchived") === "true";
+    rigIds = repo.listRigs({ includeArchived }, observeInventoryQuery(c)).map((r) => r.id);
+  }
+  const full = c.req.query("full") === "true" || refresh;
+  const skipModel = c.req.query("model") === "false";
+  const assignedByDest = rigIds.length > 0 ? readAssignedWorkBySession(repo.db) : undefined;
+  const rigs: Record<string, unknown[]> = {};
+  for (const rigId of rigIds) {
+    rigs[rigId] = await projectRigNodesPayload(c, rigId, { full, skipModel, assignedByDest });
+  }
+  return c.json({ rigs });
 });
 
 // OPR.0.4.3.22 — GET /api/rigs/:id/status — the composed rig-status object.
@@ -262,7 +228,7 @@ rigsRoutes.get("/:id/status", (c) => {
   const snapshotRepo = c.get("snapshotRepo" as never) as SnapshotRepository;
   const snapshot = snapshotRepo.findLatestRestoreUsable(rig.rig.id) ?? null;
   // Read-only per-seat forecast (mutated:false) — the restore-plan signal.
-  const plan = buildRestorePlanPreview(rig, snapshot, collectPreviewSessionRows(repo.db, rig, snapshot), undefined, Date.now(), readFreshOccupantRelations(repo.db, rig.rig.id));
+  const plan = buildRestorePlanPreview(rig, snapshot, collectPreviewSessionRows(repo.db, rig, snapshot), undefined, Date.now(), readFreshOccupantRelations(repo.db, rig.rig.id), undefined, undefined, readRestorePoolState(repo.db, rig.nodes), seatsStoppedBeforeStart(repo.db, rig.nodes.map((node) => node.id)));
 
   // ps-lifecycle — per-node lifecycleState (never from pane text).
   const nodes: SeatLifecycleInput[] = getNodeInventory(repo.db, rig.rig.id).map((e) => ({
@@ -315,7 +281,7 @@ rigsRoutes.post("/:id/launch-plan", async (c) => {
   const snapshotRepo = c.get("snapshotRepo" as never) as SnapshotRepository;
   const snapshot = snapshotRepo.findLatestRestoreUsable(rig.rig.id) ?? null;
   return c.json(
-    buildRestorePlanPreview(rig, snapshot, collectPreviewSessionRows(repo.db, rig, snapshot), freshLogicalIds, Date.now(), readFreshOccupantRelations(repo.db, rig.rig.id)),
+    buildRestorePlanPreview(rig, snapshot, collectPreviewSessionRows(repo.db, rig, snapshot), freshLogicalIds, Date.now(), readFreshOccupantRelations(repo.db, rig.rig.id), undefined, undefined, readRestorePoolState(repo.db, rig.nodes), seatsStoppedBeforeStart(repo.db, rig.nodes.map((node) => node.id))),
     200,
   );
 });
@@ -396,6 +362,7 @@ rigsRoutes.get("/:id/graph", async (c) => {
   const inventoryWithActivity = attachTerminalActivityAndWork(inventoryWithActivityOnly, {
     db: getRepo(c).db,
     seatActivity: seatActivityService,
+    agentActivity: agentActivityStore,
   });
 
   // PL-019 item 5: read-side join for active-qitem enrichment. Cheap by
@@ -419,11 +386,16 @@ rigsRoutes.get("/:id/graph", async (c) => {
     restoreOutcome: n.restoreOutcome,
     oriented: n.oriented,
     contextUsedPercentage: n.contextUsage?.usedPercentage ?? null,
+    contextConfiguredBudget: n.contextUsage?.configuredBudget ?? null,
+    contextCompactionUsedPercentage: n.contextUsage?.compactionUsedPercentage ?? null,
     contextFresh: n.contextUsage?.fresh ?? false,
     contextAvailability: n.contextUsage?.availability ?? "unknown",
     contextTotalInputTokens: n.contextUsage?.totalInputTokens ?? null,
     contextTotalOutputTokens: n.contextUsage?.totalOutputTokens ?? null,
+    needsAttention: n.needsAttention,
     agentActivity: n.agentActivity ?? null,
+    // The oracle's decision, as rig ps renders it: the graph's glyph reads it before the older agentActivity.
+    activityState: n.activityState ?? null,
     currentQitems: n.canonicalSessionName
       ? currentQitemsBySession.get(n.canonicalSessionName) ?? []
       : [],
@@ -595,6 +567,7 @@ rigsRoutes.post("/:id/attach-self", async (c) => {
   const tmuxSession = typeof body["tmuxSession"] === "string" ? body["tmuxSession"].trim() : "";
   const tmuxWindow = typeof body["tmuxWindow"] === "string" ? body["tmuxWindow"].trim() : "";
   const tmuxPane = typeof body["tmuxPane"] === "string" ? body["tmuxPane"].trim() : "";
+  const tmuxSocketPath = typeof body["tmuxSocketPath"] === "string" ? body["tmuxSocketPath"] : undefined;
 
   const hasNodeTarget = logicalId.length > 0;
   const hasPodFields = podNamespace.length > 0 || memberName.length > 0;
@@ -621,6 +594,7 @@ rigsRoutes.post("/:id/attach-self", async (c) => {
         tmuxSession,
         tmuxWindow: tmuxWindow || undefined,
         tmuxPane: tmuxPane || undefined,
+        tmuxSocketPath,
       }
     : undefined;
 
@@ -644,6 +618,7 @@ rigsRoutes.post("/:id/attach-self", async (c) => {
     case "duplicate_logical_id":
     case "invalid_member_name":
     case "runtime_mismatch":
+    case "tmux_server_mismatch":
       return c.json(result, 409);
     default:
       return c.json(result, 500);
@@ -705,7 +680,7 @@ rigsRoutes.post("/:id/up", async (c) => {
   // OPR.0.3.4.4 — read-only plan gate BEFORE the auto-rehydrate capture
   // (the capture is itself a mutation) and before restoreOrch.restore().
   if (plan) {
-    return c.json(buildRestorePlanPreview(rig, snapshot ?? null, collectPreviewSessionRows(repo.db, rig, snapshot ?? null, true), freshLogicalIds, Date.now(), readFreshOccupantRelations(repo.db, rig.rig.id)), 200);
+    return c.json(buildRestorePlanPreview(rig, snapshot ?? null, collectPreviewSessionRows(repo.db, rig, snapshot ?? null, true), freshLogicalIds, Date.now(), readFreshOccupantRelations(repo.db, rig.rig.id), undefined, undefined, readRestorePoolState(repo.db, rig.nodes), seatsStoppedBeforeStart(repo.db, rig.nodes.map((node) => node.id))), 200);
   }
 
   if (!snapshot) {
@@ -773,6 +748,8 @@ async function renderExplorerRestore(
     snapshotKind: snapshot.kind,
     rigResult: result.result.rigResult,
     nodes: result.result.nodes,
+    // Seats this restore left stopped on purpose (a drained seat pool agent), outside `nodes` and the rig result.
+    keptDown: result.result.keptDown,
     warnings: [...joinedWarning, ...(capturedCurrentState
       ? [staleSnapshot
           ? "Existing restore snapshots named an older occupant; captured current DB state as auto-rehydrate snapshot for reboot recovery."

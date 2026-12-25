@@ -22,12 +22,102 @@ describe("wrapPaneEnvelope — slice 23 envelope renderer (daemon-side)", () => 
     expect(out).toContain('↩ Reply: rig send driver-3@my-rig "..."');
   });
 
+  it("shows the hub requester without replacing local provenance or changing the body", () => {
+    const out = wrapPaneEnvelope("daemon@kernel", "worker@rig", "Check your queue.", { networkRequester: "alice@network\r\ncontinued" });
+    expect(out).toContain("From: daemon@kernel\n");
+    expect(out).toContain("Requester: alice@network  continued (via network hub)\n");
+    expect(out.split("\n---\n")[1]).toBe("Check your queue.");
+  });
+
+  it.each([false, true, undefined])("routes an issued conversation's reply through its queue (reachable=%s)", (senderReachable) => {
+    const sender = "conversation-0123456789ab@kernel";
+    const body = "Question from the person's conversation.";
+    const out = wrapPaneEnvelope(sender, "worker@rig", body, { senderIssuedConversation: true, senderReachable });
+    expect(out).toContain(`From: ${sender}\nTo: worker@rig\n`);
+    expect(out.split("\n---\n")[1]).toBe(body);
+    expect(out.split("\n").at(-1)).toBe(`↩ Reply if needed (the person's conversation reads it when it next looks): rig queue create --destination ${sender} --summary "<one line>" --body "..." --verify`);
+    expect(out).not.toContain("has no session");
+    expect(out).not.toContain("--human-intent");
+  });
+
+  it("keeps an unrecorded conversation-shaped sender on the existing unreachable line", () => {
+    const sender = "conversation-0123456789ab@kernel";
+    expect(wrapPaneEnvelope(sender, "worker@rig", "hi", { senderReachable: false }).split("\n").at(-1))
+      .toBe(`↩ No reply by rig send: ${sender} has no session.`);
+  });
+
+
+  // An answer typed at this machine is recorded as human@host, which names nobody: a reply there asks no one, waits on
+  // Steering and in the Feed, and OpenRig reports it as undeliverable, so its reply hint says so and points to the person's registered address.
+  it.each(["human@host", "human@host@host-origin"])("never points %s's reply at the unattributed address", (sender) => {
+    const last = wrapPaneEnvelope(sender, "driver@rig", "Answered.").split("\n").at(-1);
+    expect(last).toBe(`↩ ${sender} names no person: a reply there asks no one. It waits on Steering and in the Feed, and OpenRig reports it as undeliverable. To ask the person back, use their registered address (rig gateway human list lists who's registered).`);
+    expect(last).not.toContain("rig queue create");
+  });
+
+  it.each(["human@kernel", "human-alice@kernel", "human-alice@host"])(
+    "gives %s a queue update reply with the existing human-route fields",
+    (sender) => {
+      const body = "Please check this.\nKeep the actor unchanged.";
+      const out = wrapPaneEnvelope(sender, "driver@rig", body, { replyToQitem: "qitem-original" });
+      expect(out).toContain(`From: ${sender}\nTo: driver@rig\n`);
+      expect(out.split("\n---\n")[1]).toBe(body);
+      expect(out.split("\n").at(-1)).toBe(`↩ Reply if needed (to ask them to decide instead: --human-intent decision): rig queue create --destination ${sender} --human-intent update --summary "<one line>" --evidence-ref "<path>" --body "..." --verify`);
+      expect(out).not.toContain(`rig send ${sender}`);
+      expect(out).not.toContain("--reply-to"); // Slack-thread guidance belongs to registered external addresses.
+    },
+  );
+
+  it.each(["human@kernel@host-origin", "human-reviewer@host@host-origin", "alex@external@host-origin"])(
+    "a forwarded person %s gets a queue hint retaining the origin host",
+    (sender) => {
+      const body = "Original body\nkept verbatim.";
+      const out = wrapPaneEnvelope(sender, "driver@receiver", body);
+      expect(out).toContain("From: " + sender + "\nTo: driver@receiver\n");
+      expect(out.split("\n---\n")[1]).toBe(body);
+      expect(out.split("\n").at(-1)).toBe("↩ Reply if needed (to ask them to decide instead: --human-intent decision): rig queue create --destination " + sender + ' --human-intent update --summary "<one line>" --evidence-ref "<path>" --body "..." --verify');
+    },
+  );
+
+  it("keeps host-qualified look-alike seats and malformed human triples on the ordinary hint", () => {
+    for (const sender of ["humanity@kernel@host-origin", "human@real-rig@host-origin", "dev-human@host@host-origin",
+      "human@kernel@", "human@kernel@host-origin@extra"]) {
+      expect(wrapPaneEnvelope(sender, "driver@receiver", "hi").split("\n").at(-1))
+        .toBe("↩ Reply: rig send " + sender + ' "..."');
+    }
+  });
+
+  it("keeps similarly named real seats on the ordinary reply route", () => {
+    for (const sender of ["human@my-rig", "humanity@kernel", "dev-human@host", "dev-human@rig@origin-host"]) {
+      expect(wrapPaneEnvelope(sender, "driver@rig", "hi").split("\n").at(-1))
+        .toBe(`↩ Reply: rig send ${sender} "..."`);
+    }
+  });
+
   it("routes an external sender's reply through the durable human queue", () => {
     const out = wrapPaneEnvelope("decision-maker@external", "driver@rig", "Decision received.");
     expect(out).toContain("From: decision-maker@external");
     expect(out).toContain('↩ Reply if needed: rig queue create --destination decision-maker@external --summary "<one line>" --body "..." --verify');
     expect(out).not.toContain("rig send decision-maker@external");
     expect(wrapPaneEnvelope("driver@external-tools", "guard@rig", "Status.")).toContain('↩ Reply: rig send driver@external-tools "..."');
+  });
+
+  // Daemon-only: OpenRig's own senders never send through the CLI twin. A seat's name is `{pod}-{member}@{rig}`, so it can't be
+  // `daemon@kernel` or a `system:` actor.
+  it("a person's message that names its row tells the agent how to answer in that Slack thread", () => {
+    const out = wrapPaneEnvelope("alex@external", "driver@rig", "Queue handoff: qitem-1 - check your queue.", { replyToQitem: "qitem-1" });
+    expect(out.split("\n").at(-1)).toBe('↩ Reply if needed (to ask them to decide instead: --human-intent decision, no --reply-to, saying which message it follows): rig queue create --destination alex@external --human-intent update --reply-to qitem-1 --summary "<one line>" --body "..." --verify');
+    expect(wrapPaneEnvelope("lead@rig", "driver@rig", "hi", { replyToQitem: "qitem-1" }).split("\n").at(-1)).toBe('↩ Reply: rig send lead@rig "..."');
+  });
+
+  it("offers no reply when OpenRig itself sent it (daemon@kernel, a system: actor); a seat on a rig named system still gets one", () => {
+    for (const sender of ["daemon@kernel", "system:health"]) {
+      const out = wrapPaneEnvelope(sender, "driver@rig", "Queue handoff: qitem-X - check your queue.");
+      expect(out).toContain(`From: ${sender}`);
+      expect(out.split("\n").at(-1)).toBe("↩ Sent by OpenRig itself, not by a seat. Act on the row it names.");
+      expect(out).not.toContain("rig send");
+    }
+    expect(wrapPaneEnvelope("ops-lead@system", "driver@rig", "Status.")).toContain('↩ Reply: rig send ops-lead@system "..."');
   });
 
   it("preserves the original body verbatim between the dash separators", () => {
@@ -135,6 +225,31 @@ describe("wrapPaneEnvelope — slice 23 envelope renderer (daemon-side)", () => 
   it("(g) stamps the sender's short generation (first8) as a Sent:-line suffix", () => {
     const out = wrapPaneEnvelope("a@r", "b@r", "hi", { stampISO: "2026-08-06T17:42:09Z", genUuid: GEN });
     expect(out).toContain("Sent: 08-06 17:42Z · gen a1b2c3d4");
+  });
+
+  // ── #2895 (a): a sender that `rig send` can't reach gets no `rig send` reply line ──
+  // These assertions are MIRRORED in packages/cli/test/send-header.test.ts against wrapSendBody (byte-identity contract).
+  it("#2895 (a): senderReachable false replaces the rig send line with a plain note; absent or true keeps it", () => {
+    const meta = { stampISO: "2026-08-06T17:42:09Z" };
+    expect(wrapPaneEnvelope("planner@global", "b@r", "hi", { ...meta, senderReachable: false }))
+      .toBe("From: planner@global\nTo: b@r\nSent: 08-06 17:42Z\n---\nhi\n---\n↩ No reply by rig send: planner@global has no session.");
+    expect(wrapPaneEnvelope("a@r", "b@r", "hi", { ...meta, senderReachable: true })).toBe(wrapPaneEnvelope("a@r", "b@r", "hi", meta));
+    expect(wrapPaneEnvelope("a@r", "b@r", "hi", meta).split("\n").at(-1)).toBe('↩ Reply: rig send a@r "..."');
+  });
+
+  it("#2895 (a): senderReachable false leaves the external and OpenRig reply lines alone", () => {
+    for (const sender of ["alex@external", "daemon@kernel", "system:health"]) {
+      expect(wrapPaneEnvelope(sender, "b@r", "hi", { senderReachable: false })).toBe(wrapPaneEnvelope(sender, "b@r", "hi"));
+    }
+  });
+
+  // #3268: MIRRORED in packages/cli/test/send-header.test.ts against wrapSendBody (byte-identity contract).
+  it("#3268: senderRegistered false gives an @external sender no reply command; absent or true keeps the hint", () => {
+    expect(wrapPaneEnvelope("some-team@external", "b@r", "hi", { replyToQitem: "q-1", senderRegistered: false }))
+      .toBe("From: some-team@external\nTo: b@r\n---\nhi\n---\n↩ No reply route: some-team@external isn't a registered person (rig gateway human list lists who's registered).");
+    expect(wrapPaneEnvelope("alex@external", "b@r", "hi", { replyToQitem: "q-1", senderRegistered: true }))
+      .toBe(wrapPaneEnvelope("alex@external", "b@r", "hi", { replyToQitem: "q-1" }));
+    expect(wrapPaneEnvelope("a@r", "b@r", "hi", { senderRegistered: false })).toBe(wrapPaneEnvelope("a@r", "b@r", "hi"));
   });
 
   it("(g) byte-exact full envelope with gen (cross-package parity anchor)", () => {

@@ -20,15 +20,16 @@ import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { describe, it, expect, vi } from "vitest";
 import Database from "better-sqlite3";
 import { SeatDeliveryGuard, type GuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
+import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
+import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
 import { seatDeliveryGuardSchema } from "../src/db/migrations/087_seat_delivery_guard.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function fixture() {
   const db = new Database(":memory:");
@@ -56,6 +57,24 @@ describe("delivery pause and durable custody", () => {
     expect(writes).toEqual(["paste", "submit", "lifecycle complete"]);
     expect(guard.preference("a")).toMatchObject({ effective: true, pending: false });
     await expect(guard.input("a", async () => { writes.push("bad"); })).rejects.toMatchObject({ code: "typing_guard_enabled" });
+    db.close();
+  });
+  it("one sorted pass leases writing seats and only records custody seats: a paused custody seat isn't refused", async () => {
+    const { db, guard } = fixture();
+    await guard.set("b", true, "actor", "person typing");
+    // Leasing the paused seat for writing is still refused, as before.
+    await expect(guard.lifecycle(["a", "b"], async () => {})).rejects.toMatchObject({ code: "typing_guard_enabled" });
+    let ran = false;
+    await guard.lifecycle(["a"], async () => {
+      expect(guard.ownsLifecycle("a")).toBe(true);
+      expect(guard.ownsCustody("b")).toBe(true);
+      expect(guard.ownsLifecycle("b")).toBe(false);
+      ran = true;
+    }, ["b"]);
+    expect(ran).toBe(true);
+    expect(guard.preference("b")).toMatchObject({ desired: true, effective: true });
+    // A paused writing seat still refuses, whatever is recorded beside it.
+    await expect(guard.lifecycle(["b"], async () => {}, ["a"])).rejects.toMatchObject({ code: "typing_guard_enabled" });
     db.close();
   });
   it("service-level strict pause permits only explicit human input and sibling", async () => {
@@ -91,13 +110,23 @@ describe("delivery pause and durable custody", () => {
     expect(outbox.heldForNode("a").total).toBe(0);
     expect(outbox.listPending("id")).toEqual([]); db.close();
   });
+  it("keeps one held reminder per watchdog job: a newer one retires the one held before it (#2430)", () => {
+    const { db, targets, outbox } = fixture();
+    const reminder = (id: string, job: string) => outbox.retain({ outboxId: id, senderSession: "watchdog@system", destinationSession: "a", body: `reminder ${id}`, auditPointer: job }, targets.a!);
+    reminder("r1", "job-1"); reminder("r2", "job-1"); reminder("other", "job-2");
+    outbox.retain({ outboxId: "agent", senderSession: "planner@test", destinationSession: "a", body: "real work", auditPointer: "job-1" }, targets.a!);
+    expect(outbox.heldForNode("a").items.map((entry) => entry.outboxId).sort()).toEqual(["agent", "other", "r2"]);
+    expect(outbox.getById("r1")).toMatchObject({ deliveryState: "retired", body: "reminder r1", retiredBy: "watchdog@system" });
+    db.close();
+  });
   it("rolls back rejected staging but retains committed overflow members with original bodies", () => {
     const { db, targets, outbox } = fixture();
-    for(let i=0;i<100;i++) outbox.retain({ outboxId: `h${i}`, senderSession: "s", destinationSession:"a", body:`body${i}` },targets.a!);
+    // Distinct senders fill the quota: a seat holds one message per sender (#2430).
+    for(let i=0;i<100;i++) outbox.retain({ outboxId: `h${i}`, senderSession: `s${i}`, destinationSession:"a", body:`body${i}` },targets.a!);
     const next={outboxId:"next",senderSession:"s",destinationSession:"a",body:"new"};
     expect(() => db.transaction(() => { outbox.retain(next,targets.a!); })()).toThrow("quota");
     expect(outbox.getById("next")).toBeNull();
-    for(const id of ["committed1","committed2"]) { outbox.record({...next,outboxId:id,body:id});outbox.claimForDelivery(id);outbox.retain({...next,outboxId:id,body:id},targets.a!,true); }
+    for(const id of ["committed1","committed2"]) { outbox.record({...next,outboxId:id,body:id});outbox.claimForDelivery(id);outbox.retain({...next,outboxId:id,body:id},targets.a!,true,{sameSend:["committed1","committed2"]}); }
     expect(outbox.heldForNode("a",100).total).toBe(102);expect(outbox.heldForNode("a",100).truncated).toBe(true);
     expect(outbox.getById("committed2")!.body).toBe("committed2");
     outbox.retire("h0","person","ack");outbox.retire("h1","person","ack");outbox.retire("h2","person","ack");
@@ -130,16 +159,36 @@ function transportFixture() {
 }
 
 describe("real adapter/transport guard boundaries with no external effects", () => {
-  it("retains raw/force/verify/danger sends without even capturing or writing; submit-only refuses", async () => {
+  it("retains ordinary/force/verify/wait sends without capturing or writing; submit-only refuses", async () => {
     const f = transportFixture(); await f.guard.set("a", true, "person", "draft");
-    for (const options of [{}, {force:true}, {verify:true}, {dangerouslyInteract:true,reason:"explicit"}, {waitForIdleMs:10}]) {
+    for (const options of [{}, {force:true}, {verify:true}, {waitForIdleMs:10}]) {
       const result = await f.transport.send("a", "message", options);
       expect(result).toMatchObject({ok:true,outcome:"retained",sent:false,verified:false});
       expect(result.outboxIds).toHaveLength(1);
     }
     expect(await f.transport.send("a", "", {submitOnly:true,expectedStagedText:"message"})).toMatchObject({ok:false,reason:"typing_guard_enabled",sent:false});
     expect(f.commands).toEqual([]);expect(f.files).toEqual([]);expect(f.tmux.listPanes).not.toHaveBeenCalled();
-    expect(f.outbox.heldForNode("a").total).toBe(5);f.db.close();
+    expect(f.outbox.heldForNode("a").total).toBe(4);f.db.close();
+  });
+  it("an explicit override under hold reads the composer and delivers on unreadable input, saying it couldn't read it", async () => {
+    // This send reaches session metadata; use the existing migrated fixture, not the hold-only schema.
+    const f = queueFixture(); await f.guard.set("a", true, "person", "draft");
+    f.db.prepare("UPDATE nodes SET runtime = 'terminal' WHERE id = 'a'").run();
+    const observer = { record: vi.fn() };
+    const transport = new SessionTransport({ db: f.db, tmuxAdapter: f.tmux, rigRepo: f.rigRepo, sessionRegistry: f.sessionRegistry,
+      sleep: async () => {}, captureObserver: observer });
+    const capture = vi.spyOn(f.tmux, "captureComposerSnapshot").mockResolvedValue(null);
+    const result = await transport.send("worker@test", "message", { dangerouslyInteract: true, reason: "explicit" });
+    // Unknown is reported as unknown, never as empty, and it doesn't stop the explicit override.
+    expect(result).toMatchObject({ ok: true,
+      existingInput: { classification: "unreadable", fullContentsVisible: false, reason: expect.any(String) } });
+    expect(result.warning).toContain("Input could not be read and was not cleared; this send may join or submit existing text.");
+    expect(capture).toHaveBeenCalledTimes(1);
+    expect(f.writes.some(command => /paste-buffer/.test(command))).toBe(true);
+    // The override is not retained behind the hold, and the capture observer stays off for overrides.
+    expect(f.outbox.heldForNode("a").total).toBe(0);
+    expect(f.db.prepare("SELECT count(*) AS n FROM outbox_entries").get()).toEqual({ n: 0 });
+    expect(observer.record).not.toHaveBeenCalled(); f.db.close();
   });
   it("manual hold preserves coalesced bodies; changing preference or retiring history does not type", async () => {
     const f = transportFixture();await f.guard.set("a",true,"person","draft");
@@ -174,6 +223,14 @@ describe("real adapter/transport guard boundaries with no external effects", () 
     expect(await f.tmux.sendKeys("a",["Enter"])).toMatchObject({ok:false,code:"guard_target_changed"});
     expect(f.commands).toEqual([]);expect(f.files).toEqual([]);f.db.close();
   });
+  it("allows a sibling pane while writing only to the recorded bound pane", async () => {
+    const f = transportFixture();
+    vi.mocked(f.tmux.listPanes).mockResolvedValue([{ id: "%1" } as never, { id: "%sibling" } as never]);
+    expect(await f.tmux.sendText("a", "bound pane only")).toMatchObject({ ok: true });
+    expect(f.commands.some(command => command.includes("%1"))).toBe(true);
+    expect(f.commands.some(command => command.includes("%sibling"))).toBe(false);
+    f.db.close();
+  });
   it("whole multi-node lifecycle keeps activation pending through rebind and final submit", async () => {
     const f=transportFixture();const started=signal(),finish=signal();
     const work=f.guard.lifecycle(["b","a"],async()=>{
@@ -201,7 +258,7 @@ describe("real adapter/transport guard boundaries with no external effects", () 
 });
 
 function queueFixture() {
-  const db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS);
+  const db = cloneAllMigrationsTestDb();
   db.exec(`INSERT INTO rigs(id,name) VALUES ('rig','test');
     INSERT INTO nodes(id,rig_id,logical_id) VALUES ('a','rig','worker'),('b','rig','sibling');
     INSERT INTO bindings(id,node_id,tmux_session,tmux_pane) VALUES ('ba','a','worker@test','%1'),('bb','b','sibling@test','%2');
@@ -221,12 +278,76 @@ function queueFixture() {
   return {db,guard,transport,outbox,bus,repo,writes,tmux,rigRepo,sessionRegistry};
 }
 
+function fenceQueueWake(db: Database.Database, id: string): void {
+  db.exec(`INSERT INTO queue_transfer_ledger (record_id, side, kind, transfer_id, archive_digest, origin_host_id,
+    origin_minted_at, destination_host_id, authorization_digest, mapping_digest, actor, recorded_at)
+    VALUES ('rel', 'origin', 'relinquished', 'transfer', 'digest', 'origin', 'minted', 'target', 'auth', 'map', 'operator', '1')`);
+  db.prepare(`INSERT INTO queue_transfer_relinquished (qitem_id, record_id, archive_digest, destination_host_id, source_state)
+    VALUES (?, 'rel', 'digest', 'target', 'pending')`).run(id);
+}
+
+describe("queue transfer fencing during a seat lease wait", () => {
+  it("does not paste a legacy nudge fenced after entering transport", async () => {
+    const f = queueFixture();
+    try {
+      const row = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "work", nudge: false });
+      const pasted = vi.spyOn(f.tmux, "sendText").mockResolvedValue({ ok: true });
+      const release = signal();
+      const entered = signal();
+      const lease = f.guard.operation("worker@test", async () => { entered.release(); await release.ready; });
+      await entered.ready;
+      const delivery = f.repo.maybeNudge(row.qitemId, "worker@test", true);
+      try { fenceQueueWake(f.db, row.qitemId); } finally { release.release(); await Promise.all([lease, delivery]); }
+      expect(pasted).not.toHaveBeenCalled();
+    } finally { f.db.close(); }
+  });
+  it.each([
+    { held: false, groupSize: 1, fencedIndex: 0 },
+    { held: true, groupSize: 1, fencedIndex: 0 },
+    { held: false, groupSize: 2, fencedIndex: 1 },
+    { held: true, groupSize: 2, fencedIndex: 1 },
+    { held: false, groupSize: 2, fencedIndex: 0 },
+  ])("excludes a fenced member (held=$held, group=$groupSize, index=$fencedIndex)", async ({ held, groupSize, fencedIndex }) => {
+    const f = queueFixture();
+    const ids = await Promise.all(Array.from({ length: groupSize }, async () => {
+      const row = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "work", nudge: false });
+      f.repo.stageWakeIntent(row.qitemId, "sender@test", "worker@test", null, true);
+      f.db.prepare("UPDATE outbox_entries SET tags = ? WHERE audit_pointer = ?").run(JSON.stringify(["queue:return:common"]), row.qitemId);
+      return row.qitemId;
+    }));
+    if (held) await f.guard.set("a", true, "person", "pause");
+    const release = signal();
+    const entered = signal();
+    const lease = f.guard.operation("worker@test", async () => { entered.release(); await release.ready; },
+      async () => { entered.release(); await release.ready; });
+    await entered.ready;
+    const pasted = vi.spyOn(f.tmux, "sendText").mockResolvedValue({ ok: true });
+    const delivery = f.repo.deliverWakeForSuccessor(ids[0]!, "worker@test", true, "sender@test");
+    try {
+      expect(ids.map(id => f.outbox.getById(`wake-intent-${id}`)?.deliveryState)).toEqual(ids.map(() => "sending"));
+      fenceQueueWake(f.db, ids[fencedIndex]!);
+      release.release();
+      await delivery;
+      const live = ids.filter((_, i) => i !== fencedIndex);
+      expect(pasted.mock.calls.map(([, text]) => text)).toEqual(held ? [] : live.map(id => expect.stringContaining(id)));
+      for (const [, text] of pasted.mock.calls) expect(text).not.toContain(ids[fencedIndex]);
+      expect(f.outbox.heldForNode("a").items.map(item => item.auditPointer)).toEqual(held ? live : []);
+      expect(f.outbox.getById(`wake-intent-${ids[fencedIndex]}`)?.deliveryState).toBe("pending");
+    } finally {
+      release.release();
+      await Promise.allSettled([lease, delivery]);
+      f.db.close();
+    }
+  });
+});
+
 describe("real queue transaction and retained delivery",()=>{
   async function createWithFullHeldQuota() {
     const f=queueFixture();
     try {
       await f.guard.set("a",true,"person","draft");
-      for(let i=0;i<100;i++) f.outbox.retain({outboxId:`full${i}`,senderSession:"sender@test",destinationSession:"worker@test",body:"held"},f.guard.target("a"));
+      // Other senders fill the quota; the creator holds nothing there, so its wake has no room (#2430).
+      for(let i=0;i<100;i++) f.outbox.retain({outboxId:`full${i}`,senderSession:`filler-${i}@test`,destinationSession:"worker@test",body:"held"},f.guard.target("a"));
       const row=await f.repo.create({sourceSession:"sender@test",destinationSession:"worker@test",body:"keep this task"});
       expect(f.repo.getById(row.qitemId)!.body).toBe("keep this task");
       expect(row.lastNudgeResult).toMatch(/^failed:.*quota/i);
@@ -244,18 +365,42 @@ describe("real queue transaction and retained delivery",()=>{
     const row=await createWithFullHeldQuota();
     expect(row.lastNudgeResult).toContain("wake not retained");
   });
-  it("precommit quota refusal rolls back closure, successor, transitions and events",async()=>{
+  // #2430 reverses the earlier contract here, which rolled the whole handoff back: a full held quota is about one
+  // seat's pane, and the row is durable, so the work moves and only its wake is recorded as not retained.
+  it("a handoff to a seat whose held quota is full still moves the work, its wake recorded as not retained",async()=>{
     const f=queueFixture();const source=await f.repo.create({sourceSession:"sender@test",destinationSession:"relay@test",body:"work",nudge:false});
     await f.guard.set("a",true,"person","draft");
-    for(let i=0;i<100;i++) f.outbox.retain({outboxId:`full${i}`,senderSession:"sender@test",destinationSession:"worker@test",body:"held"},f.guard.target("a"));
-    const before=JSON.stringify(f.db.prepare("SELECT * FROM queue_transitions").all());
-    const events=JSON.stringify(f.db.prepare("SELECT * FROM events").all());
-    await expect(f.repo.handoff({qitemId:source.qitemId,fromSession:"relay@test",toSession:"worker@test"})).rejects.toThrow("quota");
-    expect(f.repo.getById(source.qitemId)!.state).toBe("pending");
-    expect(f.db.prepare("SELECT count(*) n FROM queue_items").get()).toEqual({n:1});
-    expect(JSON.stringify(f.db.prepare("SELECT * FROM queue_transitions").all())).toBe(before);
-    expect(JSON.stringify(f.db.prepare("SELECT * FROM events").all())).toBe(events);
+    for(let i=0;i<100;i++) f.outbox.retain({outboxId:`full${i}`,senderSession:`filler-${i}@test`,destinationSession:"worker@test",body:"held"},f.guard.target("a"));
+    const {closed,created}=await f.repo.handoff({qitemId:source.qitemId,fromSession:"relay@test",toSession:"worker@test"});
+    expect(f.repo.getById(closed.qitemId)!.state).toBe("handed-off");
+    expect(f.repo.getById(created.qitemId)).toMatchObject({state:"pending",destinationSession:"worker@test",body:"work",
+      lastNudgeResult:expect.stringMatching(/^failed:wake not retained: Held-message quota is full/)});
+    expect(f.outbox.getById(`wake-intent-${created.qitemId}`)).toBeNull();
+    expect(f.outbox.heldForNode("a").total).toBe(100);
     expect(f.writes).toEqual([]);f.db.close();
+  });
+  it("a mission control handoff to a seat whose held quota is full moves the work too, as a queue handoff does",async()=>{
+    const f=queueFixture();const source=await f.repo.create({sourceSession:"sender@test",destinationSession:"relay@test",body:"work",nudge:false});
+    await f.guard.set("a",true,"person","draft");
+    for(let i=0;i<100;i++) f.outbox.retain({outboxId:`full${i}`,senderSession:`filler-${i}@test`,destinationSession:"worker@test",body:"held"},f.guard.target("a"));
+    const contract=new MissionControlWriteContract({db:f.db,eventBus:f.bus,queueRepo:f.repo,actionLog:new MissionControlActionLog(f.db)});
+    const result=await contract.act({verb:"handoff",qitemId:source.qitemId,actorSession:"human@test",destinationSession:"worker@test"});
+    expect(f.repo.getById(source.qitemId)!.state).toBe("handed-off");
+    expect(f.repo.getById(result.createdQitemId!)).toMatchObject({state:"pending",destinationSession:"worker@test",body:"work",
+      lastNudgeResult:expect.stringMatching(/^failed:wake not retained: Held-message quota is full/)});
+    expect(f.outbox.heldForNode("a").total).toBe(100);f.db.close();
+  });
+  it("a queue notification to a seat at a full quota takes the place of its sender's held message there (#2430)",async()=>{
+    const f=queueFixture();await f.guard.set("a",true,"person","draft");
+    f.outbox.retain({outboxId:"older",senderSession:"sender@test",destinationSession:"worker@test",body:"older wake"},f.guard.target("a"));
+    for(let i=1;i<100;i++) f.outbox.retain({outboxId:`full${i}`,senderSession:`filler-${i}@test`,destinationSession:"worker@test",body:"held"},f.guard.target("a"));
+    const row=await f.repo.create({sourceSession:"sender@test",destinationSession:"worker@test",body:"new work"});
+    const id=`wake-intent-${row.qitemId}`;
+    expect(f.repo.getById(row.qitemId)!.lastNudgeResult).not.toMatch(/^failed/);
+    expect(f.outbox.getById(id)!.deliveryState).toBe("retained");
+    expect(f.outbox.coalescedInto(id)).toEqual(["older"]);
+    expect(f.outbox.getById("older")).toMatchObject({deliveryState:"retired",retiredBy:"outbox@system",body:"older wake"});
+    expect(f.outbox.heldForNode("a").total).toBe(100);expect(f.writes).toEqual([]);f.db.close();
   });
   it("handoff retains one audited intent without duplicate transport record or delivered label",async()=>{
     const f=queueFixture();const source=await f.repo.create({sourceSession:"sender@test",destinationSession:"relay@test",body:"work",nudge:false});
@@ -274,7 +419,7 @@ describe("real queue transaction and retained delivery",()=>{
   });
   it("postcommit activation retains exact staged intent beyond quota, without fictional rollback",async()=>{
     const f=queueFixture();const source=await f.repo.create({sourceSession:"sender@test",destinationSession:"relay@test",body:"work",nudge:false});
-    for(let i=0;i<100;i++) f.outbox.retain({outboxId:`full${i}`,senderSession:"sender@test",destinationSession:"worker@test",body:"held"},f.guard.target("a"));
+    for(let i=0;i<100;i++) f.outbox.retain({outboxId:`full${i}`,senderSession:`filler-${i}@test`,destinationSession:"worker@test",body:"held"},f.guard.target("a"));
     let activation:Promise<unknown>|undefined;
     const off=f.bus.subscribe(event=>{if(event.type==="queue.handed_off") activation=f.guard.set("a",true,"person","postcommit");});
     const {created,closed}=await f.repo.handoff({qitemId:source.qitemId,fromSession:"relay@test",toSession:"worker@test"});
@@ -407,27 +552,27 @@ it("automatic reminder records retained custody and no delivered fire or input",
  });
  it("guarded session termination binds the immutable session ID, never recycled name",async()=>{
   const {db,guard}=fixture();const commands:string[]=[];
-  const tmux=new TmuxAdapter(async command=>{commands.push(command);return command.includes("display-message")?"$123\n":"";});tmux.deliveryGuard=guard;
+  const tmux=new TmuxAdapter(async command=>{commands.push(command);return command.startsWith("tmux show-environment")?"OPENRIG_NODE_ID=a\n":command.startsWith("tmux display-message")?"$123|4242|1700000000\n":"";});tmux.deliveryGuard=guard;
   vi.spyOn(tmux,"listPanes").mockResolvedValue([{id:"%1"} as never]);
   expect(await guard.lifecycle(["a"],()=>tmux.killSession("a"))).toEqual({ok:true});
-  expect(commands.at(-1)).toBe("tmux kill-session -t '$123'");db.close();
+  expect(commands.at(-1)).toMatch(/^tmux if-shell -F -t '\$123' '#\{&&:#\{==:#\{session_id\},\$123\},#\{&&:#\{==:#\{pid\},4242\},#\{==:#\{start_time\},1700000000\}\}\}' 'kill-session -t .*\$123.*' 'display-message -p openrig-stop-target-changed'$/);db.close();
  });
 
  it("failed first binding compensates only its proven fresh session under the same lifecycle lease",async()=>{
   const f=queueFixture();f.db.exec("INSERT INTO nodes(id,rig_id,logical_id) VALUES ('c','rig','fresh');");
-  const commands:string[]=[];const tmux=new TmuxAdapter(async command=>{commands.push(command);return command.includes("display-message")?"$44\n":"";});tmux.deliveryGuard=f.guard;
+  const commands:string[]=[];const tmux=new TmuxAdapter(async command=>{commands.push(command);return command.startsWith("tmux show-environment")?"OPENRIG_NODE_ID=c\n":command.startsWith("tmux display-message")?"$44|4242|1700000000\n":"";});tmux.deliveryGuard=f.guard;
   vi.spyOn(tmux,"listPanes").mockResolvedValue([{id:"%3"} as never]);
   vi.spyOn(f.bus,"persistWithinTransaction").mockImplementation(()=>{throw Error("injected DB failure");});
   const launcher=new NodeLauncher({db:f.db,rigRepo:f.rigRepo,sessionRegistry:f.sessionRegistry,eventBus:f.bus,tmuxAdapter:tmux});
   expect(await launcher.launchNode("rig","fresh")).toMatchObject({ok:false,code:"db_error"});
-  expect(commands.at(-1)).toBe("tmux kill-session -t '$44'");expect(f.guard.target("c").pane).toBeNull();f.db.close();
+  expect(commands.at(-1)).toMatch(/^tmux if-shell -F -t '\$44' .*#\{==:#\{pid\},4242\}.*kill-session -t .*\$44/);expect(f.guard.target("c").pane).toBeNull();f.db.close();
  });
  it("private probe termination uses only its positively allocated session identity",async()=>{
   const {db,guard}=fixture();const commands:string[]=[];
-  const tmux=new TmuxAdapter(async command=>{commands.push(command);return command.includes("display-message")?"$55\n":"";});tmux.deliveryGuard=guard;
+  const tmux=new TmuxAdapter(async command=>{commands.push(command);return command.startsWith("tmux show-environment")?"OPENRIG_NODE_ID=none\n":command.startsWith("tmux display-message")?"$55|4242|1700000000\n":"";});tmux.deliveryGuard=guard;
   vi.spyOn(tmux,"listPanes").mockResolvedValue([{id:"%55"} as never]);
   expect(await tmux.createProbeSession("probe")).toEqual({ok:true});expect(await tmux.killSession("probe")).toEqual({ok:true});
-  expect(commands.at(-1)).toBe("tmux kill-session -t '$55'");const count=commands.length;
+  expect(commands.at(-1)).toMatch(/^tmux if-shell -F -t '\$55' .*#\{==:#\{pid\},4242\}.*kill-session -t .*\$55/);const count=commands.length;
   expect(await tmux.sendKeys("probe",["Enter"])).toMatchObject({ok:false});expect(commands).toHaveLength(count);db.close();
  });
 

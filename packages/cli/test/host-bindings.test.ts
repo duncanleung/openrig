@@ -1,7 +1,8 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { loadHostBindings, recordHostObservation, describeBindingConflict } from "../src/host-bindings.js";
 import { mkdirSync as fs2Mkdir, utimesSync as fs2Utimes } from "node:fs";
 import { resolveHost, type HostRegistry } from "../src/host-registry.js";
@@ -26,10 +27,10 @@ const fixedNow = () => new Date("2026-08-21T02:00:00.000Z");
 describe("recordHostObservation — TOFU + loud-conflict", () => {
   it("first contact binds silently and persists (TOFU)", () => {
     const path = tmpPath();
-    const out = recordHostObservation({ alias: "mm2-host", observedHostId: "host-84c37990", now: fixedNow, path });
+    const out = recordHostObservation({ alias: "mock-host", observedHostId: "host-84c37990", now: fixedNow, path });
     expect(out.outcome).toBe("bound");
     const loaded = loadHostBindings(path);
-    expect(loaded.bindings["mm2-host"]).toEqual({
+    expect(loaded.bindings["mock-host"]).toEqual({
       hostId: "host-84c37990",
       firstObservedAt: "2026-08-21T02:00:00.000Z",
       lastObservedAt: "2026-08-21T02:00:00.000Z",
@@ -38,25 +39,25 @@ describe("recordHostObservation — TOFU + loud-conflict", () => {
 
   it("re-observing the same id confirms and refreshes lastObservedAt only", () => {
     const path = tmpPath();
-    recordHostObservation({ alias: "mm2-host", observedHostId: "host-84c37990", now: fixedNow, path });
+    recordHostObservation({ alias: "mock-host", observedHostId: "host-84c37990", now: fixedNow, path });
     const later = () => new Date("2026-08-22T03:00:00.000Z");
-    const out = recordHostObservation({ alias: "mm2-host", observedHostId: "host-84c37990", now: later, path });
+    const out = recordHostObservation({ alias: "mock-host", observedHostId: "host-84c37990", now: later, path });
     expect(out.outcome).toBe("confirmed");
-    const b = loadHostBindings(path).bindings["mm2-host"]!;
+    const b = loadHostBindings(path).bindings["mock-host"]!;
     expect(b.firstObservedAt).toBe("2026-08-21T02:00:00.000Z");
     expect(b.lastObservedAt).toBe("2026-08-22T03:00:00.000Z");
   });
 
   it("a CONTRADICTING observation is recorded and the stored binding is NEVER overwritten", () => {
     const path = tmpPath();
-    recordHostObservation({ alias: "mm2-host", observedHostId: "host-84c37990", now: fixedNow, path });
-    const out = recordHostObservation({ alias: "mm2-host", observedHostId: "host-deadbeef", now: fixedNow, path });
+    recordHostObservation({ alias: "mock-host", observedHostId: "host-84c37990", now: fixedNow, path });
+    const out = recordHostObservation({ alias: "mock-host", observedHostId: "host-deadbeef", now: fixedNow, path });
     expect(out.outcome).toBe("conflict");
-    const b = loadHostBindings(path).bindings["mm2-host"]!;
+    const b = loadHostBindings(path).bindings["mock-host"]!;
     expect(b.hostId).toBe("host-84c37990"); // the silent flip is the one forbidden move
     expect(b.conflict).toEqual({ hostId: "host-deadbeef", observedAt: "2026-08-21T02:00:00.000Z" });
-    expect(describeBindingConflict("mm2-host", b)).toContain("host-84c37990");
-    expect(describeBindingConflict("mm2-host", b)).toContain("host-deadbeef");
+    expect(describeBindingConflict("mock-host", b)).toContain("host-84c37990");
+    expect(describeBindingConflict("mock-host", b)).toContain("host-deadbeef");
   });
 
   it("re-observing the ORIGINAL id after a conflict keeps the conflict visible (flapping is worse)", () => {
@@ -98,20 +99,20 @@ describe("loadHostBindings — fail-open by contract", () => {
 describe("resolveHost — learned bindings join the match set", () => {
   const registry: HostRegistry = {
     hosts: [
-      { id: "mm2-host", transport: "http", url: "http://x:7433" },
+      { id: "mock-host", transport: "http", url: "http://x:7433" },
       { id: "declared", transport: "http", url: "http://y:7433", hostId: "host-declared" },
     ],
   };
 
   it("a suffix equal to a LEARNED self-id resolves the alias it was learned for", () => {
-    const res = resolveHost(registry, "host-84c37990", { "mm2-host": { hostId: "host-84c37990" } });
+    const res = resolveHost(registry, "host-84c37990", { "mock-host": { hostId: "host-84c37990" } });
     expect(res.ok).toBe(true);
-    if (res.ok) expect(res.host.id).toBe("mm2-host");
+    if (res.ok) expect(res.host.id).toBe("mock-host");
   });
 
   it("registry id and declared hostId outrank a learned binding", () => {
     // a learned binding claiming the DECLARED id for another alias must not shadow the declaration
-    const res = resolveHost(registry, "host-declared", { "mm2-host": { hostId: "host-declared" } });
+    const res = resolveHost(registry, "host-declared", { "mock-host": { hostId: "host-declared" } });
     expect(res.ok).toBe(true);
     if (res.ok) expect(res.host.id).toBe("declared");
   });
@@ -124,22 +125,22 @@ describe("resolveHost — learned bindings join the match set", () => {
 describe("resolveCrossHostTarget — the lived reply-hint scenario via the sidecar", () => {
   const registryLoader = () => ({
     ok: true as const,
-    registry: { hosts: [{ id: "mm2-host", transport: "http" as const, url: "http://x:7433" }] },
+    registry: { hosts: [{ id: "mock-host", transport: "http" as const, url: "http://x:7433" }] },
   });
 
   it("a pasted reply hint resolves through the LEARNED binding and normalizes to the alias", () => {
     const out = resolveCrossHostTarget("pm@some-rig@host-84c37990", undefined, registryLoader, undefined, () => ({
       version: 1,
-      bindings: { "mm2-host": { hostId: "host-84c37990", firstObservedAt: "x", lastObservedAt: "x" } },
+      bindings: { "mock-host": { hostId: "host-84c37990", firstObservedAt: "x", lastObservedAt: "x" } },
     }));
-    expect(out).toEqual({ ok: true, target: "pm@some-rig", sugarHost: "mm2-host", hint: undefined });
+    expect(out).toEqual({ ok: true, target: "pm@some-rig", sugarHost: "mock-host", hint: undefined });
   });
 
   it("resolution through an entry with a recorded contradiction carries a loud warning naming both ids", () => {
     const out = resolveCrossHostTarget("pm@some-rig@host-84c37990", undefined, registryLoader, undefined, () => ({
       version: 1,
       bindings: {
-        "mm2-host": {
+        "mock-host": {
           hostId: "host-84c37990",
           firstObservedAt: "x",
           lastObservedAt: "x",
@@ -168,7 +169,7 @@ describe("resolveCrossHostTarget — the lived reply-hint scenario via the sidec
 });
 
 describe("doctorLegs — Source-1 learning from the healthz body already in hand", () => {
-  const anonHost = { id: "mm2-host", transport: "http", url: "http://x:7433" } as const;
+  const anonHost = { id: "mock-host", transport: "http", url: "http://x:7433" } as const;
   const baseDeps = {
     run: async () => ({ ok: true as const, stdout: "", sshStderr: "", failedStep: null }),
     tcpProbe: async () => "open" as const,
@@ -185,7 +186,7 @@ describe("doctorLegs — Source-1 learning from the healthz body already in hand
         return { outcome: "bound", binding: { hostId: id, firstObservedAt: "x", lastObservedAt: "x" } };
       },
     } as never);
-    expect(calls).toEqual([["mm2-host", "host-84c37990"]]);
+    expect(calls).toEqual([["mock-host", "host-84c37990"]]);
     const row = rows.find((r) => r.step === "host-identity-binding");
     expect(row).toMatchObject({ status: "pass" });
     expect(row!.detail).toContain("first contact");
@@ -232,6 +233,80 @@ describe("doctorLegs — Source-1 learning from the healthz body already in hand
     } as never);
     expect(rows.find((r) => r.step === "host-identity-binding")).toBeUndefined();
   });
+
+  it("first contact where replies do resolve here keeps the claim and adds no route row", async () => {
+    const { doctorLegs } = await import("../src/commands/host.js");
+    const rows = await doctorLegs(anonHost, {
+      ...baseDeps,
+      httpGet: async () => ({ status: 200, body: JSON.stringify({ selfHostId: "host-84c37990" }) }),
+      learnHostBinding: (_alias: string, id: string) => ({ outcome: "bound", binding: { hostId: id, firstObservedAt: "x", lastObservedAt: "x" } }),
+      replyRoute: () => anonHost,
+    } as never);
+    expect(rows.find((r) => r.step === "host-identity-binding")!.detail).toContain("now resolve to 'mock-host'");
+    expect(rows.find((r) => r.step === "reply-route")).toBeUndefined();
+  });
+
+  // An earlier hosts.yaml entry that learned the same identity keeps the replies, even after its
+  // address stops answering. Real learner and real resolver over one sidecar file.
+  it("an earlier entry with the same identity: doctor names it on the working entry and fails it when dead", async () => {
+    const { doctorLegs } = await import("../src/commands/host.js");
+    const p = tmpPath();
+    const stale = { id: "old-box-b", transport: "http", url: "http://10.0.0.9:7433" } as const;
+    const working = { id: "box-b", transport: "http", url: "http://10.0.0.5:7433" } as const;
+    const registry: HostRegistry = { hosts: [stale, working] };
+    recordHostObservation({ alias: stale.id, observedHostId: "host-0b0b0b0b", observedUrl: stale.url, path: p });
+    const deps = {
+      ...baseDeps,
+      learnHostBinding: (alias: string, id: string, url: string) => recordHostObservation({ alias, observedHostId: id, observedUrl: url, path: p }),
+      replyRoute: (id: string) => {
+        const r = resolveHost(registry, id, loadHostBindings(p).bindings);
+        return r.ok ? r.host : null;
+      },
+      learnedHostId: (alias: string) => loadHostBindings(p).bindings[alias]?.hostId ?? null,
+    };
+
+    const live = await doctorLegs(working, { ...deps, httpGet: async () => ({ status: 200, body: JSON.stringify({ selfHostId: "host-0b0b0b0b" }) }) } as never);
+    const identity = live.find((r) => r.step === "host-identity-binding")!;
+    expect(identity.status).toBe("pass");
+    expect(identity.detail).not.toContain("now resolve to");
+    const route = live.find((r) => r.step === "reply-route")!;
+    expect(route.status).toBe("unknown");
+    expect(route.detail).toContain("go to 'old-box-b', not 'box-b'");
+    expect(route.fix).toContain("rig host doctor old-box-b");
+    // The entry doctor names is the one rig send's own resolver picks.
+    const sent = resolveCrossHostTarget("pm@some-rig@host-0b0b0b0b", undefined, () => ({ ok: true as const, registry }), undefined, () => loadHostBindings(p));
+    expect(sent).toMatchObject({ ok: true, sugarHost: "old-box-b" });
+
+    const dead = await doctorLegs(stale, { ...deps, httpGet: async () => { throw new Error("read ECONNRESET"); } } as never);
+    expect(dead.find((r) => r.step === "transport-reachability")!.status).toBe("fail");
+    const deadRoute = dead.find((r) => r.step === "reply-route")!;
+    expect(deadRoute.status).toBe("fail");
+    expect(deadRoute.detail).toContain("@host-0b0b0b0b resolve to 'old-box-b'");
+    expect(deadRoute.fix).toContain("delete 'old-box-b'");
+  });
+
+  it("an unreachable entry that replies don't resolve to adds no route row", async () => {
+    const { doctorLegs } = await import("../src/commands/host.js");
+    const rows = await doctorLegs(anonHost, {
+      ...baseDeps,
+      httpGet: async () => { throw new Error("connect ECONNREFUSED"); },
+      learnedHostId: () => "host-84c37990",
+      replyRoute: () => ({ id: "other-host", transport: "http", url: "http://y:7433" }),
+    } as never);
+    expect(rows.map((r) => r.step)).toEqual(["transport-reachability"]);
+  });
+
+  it("an unreachable ssh entry whose declared hostId replies resolve to gets the route row too", async () => {
+    const { doctorLegs } = await import("../src/commands/host.js");
+    const sshHost = { id: "vps-1", transport: "ssh", target: "vps-1.tailnet", user: "openrig", hostId: "host-84c37990" } as const;
+    const rows = await doctorLegs(sshHost, {
+      ...baseDeps,
+      run: async () => ({ ok: false, failedStep: "ssh-unreachable", sshStderr: "connect refused" }),
+      httpGet: async () => ({ status: 200, body: "" }),
+      replyRoute: (id: string) => (id === "host-84c37990" ? sshHost : null),
+    } as never);
+    expect(rows.find((r) => r.step === "reply-route")).toMatchObject({ status: "fail" });
+  });
 });
 
 describe("F2 — concurrency guard: conflict records survive concurrent writers", () => {
@@ -257,7 +332,7 @@ describe("F2 — concurrency guard: conflict records survive concurrent writers"
       const child = spawn(process.execPath, ["--import", "tsx", "-e",
         `import { recordHostObservation } from ${JSON.stringify(new URL("../src/host-bindings.ts", import.meta.url).href)};` +
         `recordHostObservation({ alias: ${JSON.stringify(alias)}, observedHostId: ${JSON.stringify(id)}, path: ${JSON.stringify(path)} });`,
-      ], { cwd: new URL("..", import.meta.url).pathname, stdio: "ignore" });
+      ], { cwd: fileURLToPath(new URL("..", import.meta.url)), stdio: "ignore" });
       child.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`writer ${alias} exited ${code}`))));
       child.on("error", reject);
     });
@@ -272,6 +347,33 @@ describe("F2 — concurrency guard: conflict records survive concurrent writers"
     expect(loaded.bindings["seed"]?.hostId).toBe("host-orig"); // never silently adopted
     expect(loaded.bindings["seed"]?.conflict?.hostId).toBe("host-CONTRA"); // the record SURVIVED the race
   }, 30_000);
+
+  it("a writer behind a slow holder waits for it, rather than writing over it unguarded", async () => {
+    const path = tmpPath();
+    const lockDir = `${path}.lock`;
+    const { spawn } = await import("node:child_process");
+    recordHostObservation({ alias: "seed", observedHostId: "host-orig", now: fixedNow, path });
+    // The holder does what a descheduled writer does on a loaded machine: takes the lock, loads, stalls 600 ms
+    // (past a short wait budget, well inside the stale threshold), then writes what it loaded plus its own binding.
+    const holder = spawn(process.execPath, ["-e", `
+      const fs = require("node:fs");
+      fs.mkdirSync(${JSON.stringify(lockDir)});
+      const file = JSON.parse(fs.readFileSync(${JSON.stringify(path)}, "utf-8"));
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 600);
+      file.bindings.holder = { hostId: "host-hold", firstObservedAt: "x", lastObservedAt: "x" };
+      fs.writeFileSync(${JSON.stringify(`${path}.tmp-holder`)}, JSON.stringify(file));
+      fs.renameSync(${JSON.stringify(`${path}.tmp-holder`)}, ${JSON.stringify(path)});
+      fs.rmdirSync(${JSON.stringify(lockDir)});
+    `], { stdio: "ignore" });
+    let done = false;
+    const exited = new Promise<number | null>((resolve) => holder.on("exit", (code) => { done = true; resolve(code); }));
+    while (!existsSync(lockDir) && !done) await new Promise((r) => setTimeout(r, 2));
+    recordHostObservation({ alias: "w1", observedHostId: "host-1111", now: fixedNow, path });
+    expect(await exited).toBe(0);
+    const loaded = loadHostBindings(path);
+    expect(loaded.bindings["holder"]?.hostId).toBe("host-hold");
+    expect(loaded.bindings["w1"]?.hostId).toBe("host-1111");
+  }, 10_000);
 
   it("a stale lock (crashed writer) is taken over, not waited on forever", () => {
     const path = tmpPath();
@@ -289,7 +391,7 @@ describe("F2 — concurrency guard: conflict records survive concurrent writers"
 describe("sidecar file hygiene", () => {
   it("the write is whole-file JSON a human can read and delete (the disposable contract)", () => {
     const path = tmpPath();
-    recordHostObservation({ alias: "mm2-host", observedHostId: "host-84c37990", now: fixedNow, path });
+    recordHostObservation({ alias: "mock-host", observedHostId: "host-84c37990", now: fixedNow, path });
     const raw = readFileSync(path, "utf-8");
     expect(raw.endsWith("\n")).toBe(true);
     expect(JSON.parse(raw).version).toBe(1);

@@ -85,6 +85,17 @@ describe("rig provider status — usage windows", () => {
   afterAll(() => new Promise<void>((resolve) => server.close(() => resolve())));
   beforeEach(() => { model = MODEL; posts.length = 0; refreshByProvider = {}; });
 
+  it("an explicitly selected labelled token refresh sends its reference once and ordinary status never probes it", async () => {
+    const args = ["status", "--refresh", "--provider", "claude", "--claude-token-file", "/private/selected.token", "--credential-label", "Personal"];
+    const result = await run(args, port);
+    expect(posts).toEqual([{ provider: "claude", claudeToken: { label: "Personal", tokenFile: "/private/selected.token" } }]);
+    expect(result.err).toContain("spends one model turn");
+    posts.length = 0;
+    await run(["status"], port); expect(posts).toEqual([]);
+    const invalid = await run([...args, "--all-hosts"], port);
+    expect(invalid.exitCode).toBe(1); expect(posts).toEqual([]);
+  });
+
   it("switch off (no usage key): no USAGE section", async () => {
     const { out } = await run(["status"], port);
     expect(out).not.toContain("USAGE");
@@ -470,6 +481,23 @@ describe("rig provider status — usage windows", () => {
       "    CLAUDE_CONFIG_DIR is set but empty: it resolves to each seat's working directory",
       "    observed: status-line samples were not available to this read",
     ].join("\n"));
+  });
+
+  it("a Claude seat's own token or API key renders as its configured credential, with the next-launch note", async () => {
+    const note = "the seat's own credential file, read when it next launches; not proof the running process uses it, and the label is the operator's name for it";
+    model = { ...MODEL, seatAccounts: [
+      { seatSession: "dev-build@r", rigName: "r", runtime: "claude-code",
+        configured: { source: "claude_token", label: "team-a", note }, allowance: { linked: false, reason: "r" } },
+      { seatSession: "dev-ci@r", rigName: "r", runtime: "claude-code",
+        configured: { source: "claude_token", label: "ci-key", kind: "api-key", note }, allowance: { linked: false, reason: "r" } },
+    ] };
+    const { out } = await run(["status"], port);
+    expect(out).toContain([
+      "  dev-build@r  claude-code  configured: token team-a (the seat's own credential file) · allowance not linked",
+      `    ${note}`,
+    ].join("\n"));
+    expect(out).toContain("  dev-ci@r  claude-code  configured: API key ci-key (the seat's own credential file) · allowance not linked");
+    expect(out).not.toContain("configured: unknown");
   });
 
   it("no seatAccounts key (switch off): no SEATS section", async () => {

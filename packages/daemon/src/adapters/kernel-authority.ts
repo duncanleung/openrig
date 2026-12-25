@@ -1,58 +1,54 @@
+import { literalPath } from "../domain/managed-restore-read-access.js";
+import { validateClaudePermissionRules } from "../domain/claude-permission-rules.js";
+import { claudeAutoModeForLaunch, validateClaudeAutoMode } from "../domain/claude-auto-mode.js";
 import type { NodeBinding } from "../domain/runtime-adapter.js";
 import { nonInterruptiveArgs } from "./non-interruptive.js";
 import { isValidThresholdPercent } from "../domain/claude-compaction-enforcer.js";
 import { SettingsStore } from "../domain/user-settings/settings-store.js";
 import { shellQuote } from "./shell-quote.js";
 import { fileURLToPath } from "node:url";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
+import path from "node:path";
+import { HOOK_BRIDGE_TIMEOUT_SECONDS } from "../domain/hook-bridge.js";
+import { vendoredCorePluginDir } from "../domain/claude-core-plugin-env.js";
+import { durableNodeExecutable } from "../domain/durable-node-executable.js";
 
-// Command families used for rig lifecycle, substrate inspection, remote operations and upgrades.
-// These are tool allowances, not containment: node/npm/python/ssh can themselves run arbitrary code.
-export const KERNEL_CLAUDE_ALLOW = [
-  "Skill", "Read", "Edit", "Write", "Glob", "Grep", "WebFetch",
-  ...["rig", "tmux", "node", "npm", "git", "ssh", "scp", "rsync", "curl",
-    "uname", "ps", "pgrep", "lsof", "df", "du", "ls", "cat", "head", "tail", "rg", "grep",
-    "find", "stat", "date", "sleep", "mkdir", "cp", "mv", "chmod", "tar", "shasum",
-    "cd", "pwd", "echo", "printf", "wc", "sort", "python", "python3"]
-    .map(command => `Bash(${command}:*)`),
-  "Bash(command -v:*)",
-  // Read-only provider login checks, so the operator can check a chosen team's provider without a prompt.
-  "Bash(claude auth status:*)", "Bash(codex login status:*)",
-  "Read(~/**)",
-];
+import { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK, RECEIVING_AGENT_NO_ASK } from "../../assets/claude-permission-policies.cjs";
+export { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK, RECEIVING_AGENT_NO_ASK };
 
-// Team defaults are command allowances, not containment. A project's test runner can run code.
-// Native deny/ask rules remain in force. The session hook owns generated lifecycle
-// asks so that a help invocation is not caught by an unconditional ask prefix.
-// Team agents run most rig commands without a prompt. The commands that start, stop or remove teams or
-// agents ask, and so do six kept for a person: import (its --instantiate mode launches nodes, and a
-// prefix can't tell its modes apart), seat set-permissions and policy apply under both spellings (an
-// explicit permission choice stays with a person), setup (its --policy option records one, and a prefix
-// can't tell that from ordinary setup), and compact (it replaces a peer's working context). Other rig
-// commands (archive, attach, config set, seat set-model and the like) fall under the Bash(rig:*) allowance.
-export const TEAM_CLAUDE_ALLOW = [
-  "Skill", "Read(./**)",
-  // Operator-approved seat prompt allow-list: example/sample env files and RECAP.md, readable from any depth.
-  "Read(**/.env.local.example)", "Read(**/.env.local.sample)", "Read(**/RECAP.md)",
-  "Glob", "Grep", "Bash(rig:*)",
-  // Explicit allow for read-only queue inspection (narrower supplement to Bash(rig:*), for documentation clarity).
-  "Bash(rig queue list*)",
-  ...["pwd", "ls", "cat", "head", "tail", "rg", "grep", "find"].map(command => `Bash(${command}:*)`),
-  ...["npm test", "npm run test", "pnpm test", "pnpm run test", "yarn test", "yarn run test",
-    "bun test", "bun run test", "node --test", "npx vitest", "npx jest", "pytest", "python -m pytest",
-    "python3 -m pytest", "go test", "cargo test", "make test"].map(command => `Bash(${command}:*)`),
-];
-export const TEAM_CLAUDE_ASK = [
-  "up", "down", "start", "launch", "restore", "fork", "bootstrap", "create", "add", "remove",
-  "grow", "shrink", "expand", "destroy", "handover", "env down",
-  "daemon start", "daemon stop", "bundle install", "seat launch", "seat stop", "seat handover", "seat restart",
-  "import", "seat set-permissions", "policy apply", "policy permissions apply", "setup", "compact",
-].map(command => `Bash(rig ${command}:*)`);
-
-type LaunchChoice = Pick<NodeBinding, "kernelAuthority" | "teamPermissionDefault" | "nonInterruptive" | "launchPosture" | "permissionMode"> & {
+type LaunchChoice = Pick<NodeBinding, "kernelAuthority" | "teamPermissionDefault" | "nonInterruptive" | "launchPosture" | "permissionMode" | "claudePermissions" | "claudeAutoMode"> & {
   /** Whether OpenRig's managed compaction acts on this Claude launch; read from the policy when absent. */
   managedCompaction?: boolean;
+  /** Slice 13: the seat opted in to its hook bridge, so this launch adds the bridge's hooks. */
+  hookBridge?: boolean;
+  /** #3416 (3): the throttled status line of a seat that opted in, set in this launch's --settings value. */
+  statusLine?: Record<string, unknown>;
+  /** #3871: the seat's `claude_remote_control`, sent as `remoteControlAtStartup`; null/absent sends nothing. */
+  remoteControl?: boolean | null;
 };
+
+/** Slice 13: an opted-in Claude seat's hook bridge, merged into the session's one --settings value beside any hooks
+ *  already there. SessionStart and Stop run the waiter as `asyncRewake` command hooks (Claude Code 2.1.322's schema:
+ *  "runs in background and wakes the model on exit code 2"), with a timeout past an hour idle, and so does StopFailure,
+ *  which Claude Code sends instead of Stop when an API error ends the turn; UserPromptSubmit runs the quick turn marker. Each command is this daemon's node and the bundled script, quoted for the shell. */
+export function withHookBridge(args: string[], on: boolean, script = fileURLToPath(new URL("../../assets/claude-hook-bridge.cjs", import.meta.url))): string[] {
+  if (!on || !existsSync(script)) return args;
+  const node = durableNodeExecutable();
+  const command = (mode: string) => [node, script, mode].map(shellQuote).join(" ");
+  const waiter = { type: "command", command: command("waiter"), asyncRewake: true, timeout: HOOK_BRIDGE_TIMEOUT_SECONDS };
+  const bridge: Record<string, unknown[]> = {
+    SessionStart: [{ hooks: [waiter] }],
+    Stop: [{ hooks: [waiter] }],
+    StopFailure: [{ hooks: [waiter] }],
+    UserPromptSubmit: [{ hooks: [{ type: "command", command: command("turn"), timeout: 5 }] }],
+  };
+  const at = args.indexOf("--settings");
+  const settings = at < 0 ? {} : JSON.parse(args[at + 1]!) as Record<string, unknown>;
+  const hooks = { ...((settings.hooks ?? {}) as Record<string, unknown[]>) };
+  for (const [event, entries] of Object.entries(bridge)) hooks[event] = [...(hooks[event] ?? []), ...entries];
+  const value = JSON.stringify({ ...settings, hooks });
+  return at < 0 ? [...args, "--settings", value] : [...args.slice(0, at + 1), value, ...args.slice(at + 2)];
+}
 
 /** OpenRig's managed compaction acts on Claude seats while its policy is on with a threshold the enforcer accepts (it
  *  treats any other threshold as off). Read fresh at each launch; an unreadable policy reads as off. */
@@ -76,12 +72,39 @@ function withIdleCompactionOff(args: string[], on: boolean): string[] {
   return [...args.slice(0, at + 1), JSON.stringify({ ...settings, idleCompaction: false }), ...args.slice(at + 2)];
 }
 
-function claudeCommandSettings(allow: string[], ask: string[] = []): string[] {
-  const permissions = { allow, ...(ask.length ? { ask } : {}) };
+/** The Press writer's own operations, so an installed Press duty (the daily post, a workstream's journal, the front page) runs
+ *  without asking each time: the bundled digests script's draft and write of each, by the vendored plugin's absolute path, as
+ *  the digests skill runs them (`node <skill folder>/scripts/digests.mjs draft post --out <absolute path>/draft.json`). Exactly
+ *  these, never node itself or a wildcard command. None when digests isn't vendored (left out), or when the path holds a
+ *  character that would change the rule's meaning. */
+const PRESS_OPERATIONS = ["draft post", "write post", "draft journal", "write journal", "draft front-page", "write front-page"];
+function teamPressAllow(): string[] {
+  const plugin = vendoredCorePluginDir();
+  const script = plugin && path.join(plugin, "skills", "digests", "scripts", "digests.mjs");
+  if (!script || !existsSync(script)) return [];
+  let real = script;
+  try { real = realpathSync(script); } catch { /* the path as vendored */ }
+  return [...new Set([script, real])].filter(at => !/[\s*()]/.test(at))
+    // Bare as well as with arguments: the duty passes --pod, and a lead running one by hand may pass nothing.
+    .flatMap(at => PRESS_OPERATIONS.flatMap(operation => [`Bash(node ${at} ${operation})`, `Bash(node ${at} ${operation} *)`]));
+}
+
+/** The team default's Claude allowances: the shared list, then the Press writer's operations. The team's roster file comes with
+ *  the launch itself (teamRosterEditRules), which replaced this line's earlier roster-folder rule. */
+export function teamClaudeAllow(): string[] {
+  return [...TEAM_CLAUDE_ALLOW, ...teamPressAllow()];
+}
+
+/** Selects a built-in hook policy; keeps native allow/ask settings when the optional hook is absent. */
+function claudeCommandSettings(kind: "kernel" | "team"): string[] {
+  // The hook's presence first: reading the roster folder's setting below reads files too.
   const hook = fileURLToPath(new URL("../../assets/claude-team-permissions.cjs", import.meta.url));
-  if (!existsSync(hook)) return ["--settings", JSON.stringify({ permissions })];
-  const policy = Buffer.from(JSON.stringify({ allow, ask })).toString("base64");
-  const command = [process.execPath, hook, policy].map(shellQuote).join(" ");
+  const hookPresent = existsSync(hook);
+  const allow = kind === "kernel" ? KERNEL_CLAUDE_ALLOW : teamClaudeAllow();
+  const ask = kind === "kernel" ? [] : TEAM_CLAUDE_ASK;
+  const permissions = { allow, ...(ask.length ? { ask } : {}) };
+  if (!hookPresent) return ["--settings", JSON.stringify({ permissions })];
+  const command = [durableNodeExecutable(), hook, kind].map(shellQuote).join(" ");
   return ["--settings", JSON.stringify({
     permissions: { allow },
     hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command, timeout: 5 }] }] },
@@ -96,17 +119,87 @@ export function operationalLaunchArgs(runtime: string, choice: LaunchChoice): st
     return ["-c", "check_for_update_on_startup=false", ...nonInterruptiveArgs(runtime,
       choice.kernelAuthority ? { launchPosture: "full_bypass", nonInterruptive: true } : choice)];
   }
-  if (runtime === "claude-code") return withIdleCompactionOff(
-    [...claudeOperationalArgs(choice), "--disallowedTools", "AskUserQuestion"],
-    choice.managedCompaction ?? managedCompactionActive(),
-  );
+  if (runtime === "claude-code") {
+    let args = withHookBridge(withIdleCompactionOff([...claudeOperationalArgs(choice), "--disallowedTools", "AskUserQuestion"], choice.managedCompaction ?? managedCompactionActive()), choice.hookBridge === true);
+    if (choice.claudePermissions !== undefined) {
+      const rules = validateClaudePermissionRules(choice.claudePermissions);
+      args = withSettings(args, settings => {
+        const permissions = (settings.permissions ?? {}) as { allow?: string[]; ask?: string[]; deny?: string[] };
+        // A seat's asks go in Claude's native permissions.ask field, beside any the defaults already list.
+        return { ...settings, permissions: { ...permissions,
+          allow: [...(permissions.allow ?? []), ...rules.allow], deny: [...(permissions.deny ?? []), ...rules.deny],
+          ...(rules.ask ? { ask: [...(permissions.ask ?? []), ...rules.ask] } : {}) } };
+      });
+    }
+    if (choice.statusLine !== undefined) {
+      const statusLine = choice.statusLine;
+      args = withSettings(args, settings => ({ ...settings, statusLine }));
+    }
+    if (typeof choice.remoteControl === "boolean") {
+      // Claude Code (2.1.334) reads this key from policy, then --settings, then user settings. A project or local
+      // `false` still wins over the launch's `true`.
+      const remoteControlAtStartup = choice.remoteControl;
+      args = withSettings(args, settings => ({ ...settings, remoteControlAtStartup }));
+    }
+    const { block } = claudeAutoModeForLaunch(choice.claudeAutoMode);
+    if (block !== undefined) {
+      const autoMode = validateClaudeAutoMode(block);
+      args = withSettings(args, settings => ({ ...settings, autoMode }));
+    }
+    return args;
+  }
   return choice.kernelAuthority ? [] : nonInterruptiveArgs(runtime, choice);
 }
 
+/** The team default's one write outside the project: the team's roster, `<workspace.root>/rosters/<rig>.json`, which a starter
+ *  or factory lead writes on its first move. JSON files directly in that folder only, as an Edit rule (Claude's rule for every
+ *  file-writing tool), at the root as configured and where it resolves. Only a seat on the team default gets it; none
+ *  without an absolute workspace root. */
+export function teamRosterEditRules(choice: Pick<LaunchChoice, "teamPermissionDefault" | "kernelAuthority" | "permissionMode" | "launchPosture">,
+  workspaceRoot: string | null | undefined): string[] {
+  if (choice.kernelAuthority || !choice.teamPermissionDefault || choice.permissionMode
+    || (choice.launchPosture && choice.launchPosture !== "floor")) return [];
+  // `//` anchors a Claude path rule at the filesystem root. The directory is literal; only the JSON suffix is a glob.
+  return rosterDirectories(workspaceRoot).map(dir => `Edit(/${literalPath(path.join(dir, "rosters"))}/*.json)`);
+}
+
+function rosterDirectories(root: string | null | undefined): string[] {
+  if (!root || !path.isAbsolute(root)) return [];
+  let real = root;
+  try { real = realpathSync(root); } catch { /* not there yet: the configured spelling only */ }
+  return [...new Set([root, real])];
+}
+
+/** Exact automatic rules a captured launch may carry for this workspace. Reconcile them before applying the current
+ *  selection, including the earlier unescaped, trimmed spelling; unrelated authored rules are left alone. */
+export function replacedTeamRosterEditRules(workspaceRoot: string | null | undefined): string[] {
+  return [...new Set([
+    ...rosterDirectories(workspaceRoot).map(dir => `Edit(/${literalPath(path.join(dir, "rosters"))}/*.json)`),
+    ...rosterDirectories(workspaceRoot?.trim()).map(dir => `Edit(/${path.join(dir, "rosters")}/*.json)`),
+  ])];
+}
+
+/** Adds allow rules to the launch's one --settings value, beside any already there. Native deny and ask rules still win. */
+export function withAllowRules(args: string[], rules: readonly string[] | undefined): string[] {
+  if (!rules?.length) return args;
+  return withSettings(args, settings => {
+    const permissions = (settings.permissions ?? {}) as { allow?: string[] };
+    return { ...settings, permissions: { ...permissions, allow: [...new Set([...(permissions.allow ?? []), ...rules])] } };
+  });
+}
+
+/** Rewrites the launch's one --settings value, or adds it. */
+function withSettings(args: string[], change: (settings: Record<string, unknown>) => Record<string, unknown>): string[] {
+  const at = args.indexOf("--settings");
+  const value = JSON.stringify(change(at < 0 ? {} : JSON.parse(args[at + 1]!) as Record<string, unknown>));
+  return at < 0 ? [...args, "--settings", value] : [...args.slice(0, at + 1), value, ...args.slice(at + 2)];
+}
+
+/** Applies kernel or eligible team defaults before falling back to the explicit launch posture. */
 function claudeOperationalArgs(choice: LaunchChoice): string[] {
-  if (choice.kernelAuthority) return claudeCommandSettings(KERNEL_CLAUDE_ALLOW);
+  if (choice.kernelAuthority) return claudeCommandSettings("kernel");
   if (choice.teamPermissionDefault && !choice.permissionMode && (!choice.launchPosture || choice.launchPosture === "floor")) {
-    return claudeCommandSettings(TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK);
+    return claudeCommandSettings("team");
   }
   return nonInterruptiveArgs("claude-code", choice);
 }

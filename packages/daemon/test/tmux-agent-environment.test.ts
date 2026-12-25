@@ -9,7 +9,48 @@ import { describe, it, expect, vi } from "vitest";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
+import { NO_SESSION_BUS } from "../src/domain/seat-runtime-dir.js";
 const exec = promisify(execFile);
+async function respawnExitedFixture(tmux: (args: string[]) => Promise<string>): Promise<string> {
+  // macOS CI sometimes refuses forkpty for this disposable setup command. The real adapter respawn below is never
+  // retried: preserve all #1178 assertions, and retry only this exact pre-fork refusal, at most twice (50 ms total).
+  for (let attempt = 0; ; attempt++) {
+    try { return await tmux(["respawn-pane", "-k", "-t", "=seat:", "/bin/sh", "-c", "exit"]); }
+    catch (error) {
+      const stderr = (error as { stderr?: string }).stderr?.trim();
+      if (process.platform !== "darwin" || attempt >= 2 || stderr !== "respawn pane failed: fork failed: Device not configured") throw error;
+      console.warn(`macOS fixture PTY allocation refused; retrying owned setup respawn (${attempt + 1}/2).`);
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+  }
+}
+
+describe.skipIf(process.platform !== "darwin")("macOS fixture PTY allocation", () => {
+  const noPty = () => Object.assign(new Error("fixture command failed"), { stderr: "respawn pane failed: fork failed: Device not configured\n" });
+  it("retries only the owned setup respawn's allocation error, then still performs the setup", async () => {
+    const calls: string[][] = [];
+    await respawnExitedFixture(async args => {
+      calls.push(args);
+      if (calls.length < 3) throw noPty();
+      return "";
+    });
+    expect(calls).toEqual(Array(3).fill(["respawn-pane", "-k", "-t", "=seat:", "/bin/sh", "-c", "exit"]));
+  });
+  it("stops after three refused allocations and preserves the last error", async () => {
+    const failure = noPty();
+    let calls = 0;
+    await expect(respawnExitedFixture(async () => { calls++; throw failure; })).rejects.toBe(failure);
+    expect(calls).toBe(3);
+  });
+  it("does not retry a different error or an allocation that already succeeded", async () => {
+    const failure = Object.assign(new Error("fixture command failed"), { stderr: "can't find pane: seat" });
+    let calls = 0;
+    await expect(respawnExitedFixture(async () => { calls++; throw failure; })).rejects.toBe(failure);
+    expect(calls).toBe(1);
+    await respawnExitedFixture(async () => { calls++; return ""; });
+    expect(calls).toBe(2);
+  });
+});
 const waitFile = async (file: string) => {
   // Redirection creates the file before printf writes it; the final newline marks completion.
   for (let i = 0; i < 100; i++) {
@@ -64,7 +105,7 @@ describe.skipIf(process.platform === "win32")("#1178 initial-shell environment p
         if (successor) {
           await tmux(["new-session","-d","-s","seat","sleep 60"]);
           await tmux(["set-window-option","-t","=seat:","remain-on-exit","on"]);
-          await tmux(["respawn-pane","-k","-t","=seat:","/bin/sh","-c","exit"]);
+          await respawnExitedFixture(tmux);
           for(let i=0;i<100 && await tmux(["display-message","-p","-t","=seat:","#{pane_dead}"])!=="1";i++) await new Promise(r=>setTimeout(r,25));
           expect((await adapter.respawnPane(await tmux(["display-message","-p","-t","=seat:","#{pane_id}"]),custom,{cwd:home,env:selected})).ok).toBe(true);
         } else expect((await adapter.createSession("seat",home,selected)).ok).toBe(true);
@@ -164,6 +205,43 @@ describe.skipIf(process.platform === "win32")("#1178 initial-shell environment p
     } finally { warn.mockRestore(); await tmux(["kill-server"]).catch(() => {}); rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }); }
   });
 
+  // #2030: a seat gets the runtime directory with the bus address that can't connect, unless it has its own value.
+  it.each([
+    ["the runtime directory and the bus address", "create", {}, undefined, false, "/run/daemon-dir", ["/run/daemon-dir", NO_SESSION_BUS]],
+    ["the same for a handover successor's pane", "respawn", {}, undefined, false, "/run/daemon-dir", ["/run/daemon-dir", NO_SESSION_BUS]],
+    ["its own runtime directory, and no bus address", "create", { XDG_RUNTIME_DIR: "/seat/dir" }, undefined, false, "/run/daemon-dir", ["/seat/dir", "absent"]],
+    ["its own bus address beside the runtime directory", "create", { DBUS_SESSION_BUS_ADDRESS: "unix:path=/seat/bus" }, undefined, false, "/run/daemon-dir", ["/run/daemon-dir", "unix:path=/seat/bus"]],
+    ["a runtime directory from update-environment, and no bus address", "create", {}, "/updated/dir", false, "/run/daemon-dir", ["/updated/dir", "absent"]],
+    ["the tmux environment unchanged when it is inherited", "create", {}, undefined, true, "/run/daemon-dir", ["/server/dir", "unix:path=/server/bus"]],
+    ["neither name when the daemon has no runtime directory", "create", {}, undefined, false, undefined, ["absent", "absent"]],
+  ] as const)("gives a seat %s", async (_label, mode, seatEnv, updated, inherited, runtimeDir, expected) => {
+    const home=mkdtempSync(path.join(tmpdir(),"tmux-runtime-dir-")),socket=path.join(home,"owned.sock"),observed=path.join(home,"observed");
+    vi.stubEnv("XDG_RUNTIME_DIR",updated);vi.stubEnv("DBUS_SESSION_BUS_ADDRESS",undefined);
+    const env={...process.env,HOME:home};delete env.TMUX;delete env.TMUX_TMPDIR;
+    const tmux=async(args:string[])=>(await exec("tmux",["-S",socket,...args],{env})).stdout.trim();
+    const adapter=new TmuxAdapter(async()=>"",undefined,args=>tmux(args.slice(1)));
+    adapter.launchEnvironment=()=>({inheritTmuxEnvironment:inherited,env:{HOME:home,PATH:process.env.PATH!},runtimeDir});
+    try {
+      await tmux(["-f","/dev/null","new-session","-d","-s","anchor","sleep 60"]);
+      await tmux(["set-environment","-g","XDG_RUNTIME_DIR","/server/dir"]);
+      await tmux(["set-environment","-g","DBUS_SESSION_BUS_ADDRESS","unix:path=/server/bus"]);
+      if (updated) await tmux(["set-option","-g","update-environment","XDG_RUNTIME_DIR"]);
+      await tmux(["set-option","-g","default-shell","/bin/bash"]);
+      const script=path.join(home,"observe.sh");
+      writeFileSync(script,`export HISTFILE=/dev/null\nprintf '%s|%s\\n' "\${XDG_RUNTIME_DIR-absent}" "\${DBUS_SESSION_BUS_ADDRESS-absent}" > ${shellQuote(observed)}\nexec /bin/bash --noprofile --norc\n`);
+      await tmux(["set-option","-g","default-command",`exec /bin/bash ${shellQuote(script)}`]);
+      const selected={OPENRIG_NODE_ID:"owned-node",...seatEnv};
+      if (mode==="respawn") {
+        await tmux(["new-session","-d","-s","seat","sleep 60"]);
+        await tmux(["set-window-option","-t","=seat:","remain-on-exit","on"]);
+        await respawnExitedFixture(tmux);
+        for(let i=0;i<100 && await tmux(["display-message","-p","-t","=seat:","#{pane_dead}"])!=="1";i++) await new Promise(r=>setTimeout(r,25));
+        expect((await adapter.respawnPane(await tmux(["display-message","-p","-t","=seat:","#{pane_id}"]),undefined,{cwd:home,env:selected})).ok).toBe(true);
+      } else expect((await adapter.createSession("seat",home,selected)).ok).toBe(true);
+      expect(await waitFile(observed)).toEqual(expected);
+    } finally {await tmux(["kill-server"]).catch(()=>{});vi.unstubAllEnvs();rmSync(home,{recursive:true,force:true,maxRetries:5,retryDelay:20});}
+  });
+
   it.each(["create","respawn"])("returns the scoped-environment fallback warning to %s callers",async mode=>{
     const adapter=new TmuxAdapter(async()=>"",undefined,async args=>{
       if(args.includes("default-shell"))throw Error("unavailable inspection");
@@ -175,6 +253,36 @@ describe.skipIf(process.platform === "win32")("#1178 initial-shell environment p
       const result=mode==="create"?await adapter.createSession("owned",undefined,{OPENRIG_NODE_ID:"node"}):await adapter.respawnPane("%1","sleep 60",{env:{OPENRIG_NODE_ID:"node"}});
       expect(result).toMatchObject({ok:true,warnings:[expect.stringContaining("Scoped tmux environment unavailable")]});
     } finally {vi.restoreAllMocks();}
+  });
+
+  // #2041 (reported by @AdamWhitehurst): with no tmux server running yet, the options couldn't be read, so the first
+  // seat on a new server was launched with the daemon's inherited environment and every later seat with the scoped one.
+  it("the first seat on a new tmux server gets the scoped environment, with the person's tmux config", async () => {
+    const home=mkdtempSync(path.join(tmpdir(),"tmux-first-")), socket=path.join(home,"first.sock"), observed=path.join(home,"observed");
+    vi.stubEnv("Q2041_DAEMON_ONLY","daemon");
+    const env={...process.env, HOME:home}; delete env.TMUX; delete env.TMUX_TMPDIR;
+    // tmux's own message, as the adapter's exec reports it, so "no server" reads as no server.
+    const tmux=async(args:string[]) => (await exec("tmux",["-S",socket,...args],{env}).catch((error:{stderr?:string}) => {
+      throw Object.assign(new Error(error.stderr ?? String(error)), {execStderr:error.stderr});
+    })).stdout.trim();
+    // The person's config, which any start of this server loads.
+    const script=path.join(home,"observe.sh");
+    writeFileSync(script,`export HISTFILE=/dev/null\nprintf '%s|%s\\n' "\${Q2041_DAEMON_ONLY-absent}" "\${Q2041_SELECTED-absent}" > ${shellQuote(observed)}\nexec /bin/bash --noprofile --norc\n`);
+    writeFileSync(path.join(home,".tmux.conf"),`set -g default-shell /bin/bash\nset -g default-command ${shellQuote(`exec /bin/bash ${shellQuote(script)}`)}\n`);
+    const adapter=new TmuxAdapter(async command=>{
+      // startServer's empty server, on this test's socket.
+      if (command.startsWith("tmux -D")) execFile("tmux",["-S",socket,"-D"],{env},()=>{});
+      return "";
+    },undefined,args=>tmux(args.slice(1)));
+    adapter.launchEnvironment=()=>({inheritTmuxEnvironment:false,env:{HOME:home,PATH:process.env.PATH!,Q2041_SELECTED:"selected"}});
+    const warn=vi.spyOn(console,"warn").mockImplementation(()=>{});
+    try {
+      await expect(tmux(["list-sessions"])).rejects.toThrow();
+      const result=await adapter.createSession("seat",home,{OPENRIG_NODE_ID:"first-node"});
+      expect(result.ok).toBe(true);
+      expect(await waitFile(observed)).toEqual(["absent","selected"]);
+      expect(warn).not.toHaveBeenCalledWith(expect.stringContaining("Scoped tmux environment unavailable"));
+    } finally {await tmux(["kill-server"]).catch(()=>{});vi.restoreAllMocks();vi.unstubAllEnvs();rmSync(home,{recursive:true,force:true,maxRetries:5,retryDelay:20});}
   });
 
 });

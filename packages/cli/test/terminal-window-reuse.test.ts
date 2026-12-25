@@ -2,6 +2,7 @@ import { Command } from "commander";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { terminalCommand, type TerminalDeps } from "../src/commands/terminal.js";
 import type { WindowDeps } from "../src/terminal-window.js";
+import { composeView } from "../../daemon/src/domain/terminal/view-composer.js";
 
 vi.mock("../src/daemon-lifecycle.js", async () => ({
   ...await vi.importActual<Record<string, unknown>>("../src/daemon-lifecycle.js"),
@@ -13,10 +14,12 @@ const planId = "0123456789abcdef".repeat(4);
 const label = (id = "kernel", token = "l1") => `openrig:${id}#${planId.slice(0, 16)}#${token}`;
 interface Tab { workspace_id: string; tab_id: string; label: string }
 const spaceLabels: Record<string, string> = { "openrig-kernel": "openrig kernel", "old-name": "switchboard" };
-function fixture(tabs: Tab[] = [], id = "kernel", session?: string) {
+function fixture(tabs: Tab[] = [], id = "kernel", session?: string, localTmuxServer?: string[]) {
   const socketPath = session === undefined ? "/daemon home/herdr.sock" : `/daemon home/sessions/${session}/herdr.sock`;
-  const panes = ["tui", "advisor", "operator"].map(seat => ({ seat, label: seat, paneCommand: `tmux attach -t 'fixture-${seat}'` }));
-  const composed = { id, opened: panes, pages: [panes], absent: [] as Array<{ seat: string; host: string | null; reason: string }>, degraded: [] as Array<{ seat: string; host: string; reason: string }> };
+  const panes = composeView(id, ["tui", "advisor", "operator"].map(seat => ({ seat, label: seat,
+    tmuxSession: `fixture-${seat}`, host: null, readOnly: false, alive: true,
+  })), { resolveHost: () => null, localTmux: "/fixture/bin/tmux", localTmuxServer }).opened;
+  const composed = { id, localTmuxServer, opened: panes, pages: [panes], absent: [] as Array<{ seat: string; host: string | null; reason: string }>, degraded: [] as Array<{ seat: string; host: string; reason: string }> };
   const get = vi.fn(async (url: string) => ({ status: 200, data: url.includes("preview") ? {
     planId, composed, ...(session !== undefined ? { session } : {}),
     status: { launch: { socketPath, ...(session !== undefined ? { session } : {}) } },
@@ -54,7 +57,7 @@ function fixture(tabs: Tab[] = [], id = "kernel", session?: string) {
   };
   const deps: TerminalDeps = {
     lifecycleDeps: {} as TerminalDeps["lifecycleDeps"], windowDeps,
-    clientFactory: () => ({ baseUrl: "http://localhost:7433", get, post }) as unknown as ReturnType<TerminalDeps["clientFactory"]>,
+    clientFactory: () => ({ baseUrl: "http://localhost:7433", isLocalInstance: vi.fn(async () => true), get, post }) as unknown as ReturnType<TerminalDeps["clientFactory"]>,
   };
   return { tabs, composed, workspaces, list, focus, paneList, processInfo, clients, exec, post, get, socketPath, windowDeps, run: (args: string[] = ["--json"]) => new Command().addCommand(terminalCommand(deps)).parseAsync(["terminal", "open", `saved:${id}`, ...args], { from: "user" }) };
 }
@@ -69,6 +72,42 @@ describe("reopening a Herdr view in a desktop window", () => {
     vi.spyOn(console, "log").mockImplementation((...args) => logs.push(args.join(" ")));
   });
   afterEach(() => { process.exitCode = originalExit; vi.restoreAllMocks(); });
+
+  it("confirms Herdr clients only on the daemon's selected server", async () => {
+    const socket = "/private/openrig instance.sock";
+    const f = fixture([{ workspace_id: "old", tab_id: "first", label: label() }], "kernel", undefined, ["-S", socket]);
+    await f.run();
+    expect(f.focus).toHaveBeenCalledExactlyOnceWith("first");
+    expect(f.post).not.toHaveBeenCalled();
+    expect(f.exec).toHaveBeenCalledWith("/fixture/bin/tmux", ["-S", socket, "list-clients", "-F", "#{client_pid}\t#{session_name}\t#{client_readonly}\t#{client_flags}"]);
+  });
+
+  it.each([[undefined, true], ["daemon-named", true], [undefined, false], ["daemon-named", false]] as const)("following binds the exact custom endpoint before tab selection (session=%s matches=%s)", async (session, matches) => {
+    const f = fixture([{ workspace_id: "follow-w", tab_id: "follow-t", label: "following" }], "kernel", session);
+    const namedSocket = "/run private/custom.sock";
+    f.get.mockImplementation(async (url: string) => ({ status: 200, data: url.includes("preview")
+      ? { ...(session ? { session } : {}), planId, composed: f.composed, status: { launch: { socketPath: namedSocket, session: "daemon-named" } } }
+      : { ...(session ? { session } : {}), providers: [{ liveness: { alive: true }, status: { launch: { socketPath: namedSocket, session: "daemon-named" } } }] } }) as never);
+    f.post.mockResolvedValue({ status: 200, data: { provider: "herdr", ok: true, workspaceId: "follow-w", opened: ["operator"], absent: [], degraded: [], pages: 1,
+      ...(session ? { session } : {}),
+      following: { id: "same", enabled: true, state: "following", maxTiles: 8, tiles: [], events: [], overflow: [] } } } as never);
+    const original = f.exec.getMockImplementation()!;
+    f.exec.mockImplementation(async (file, args) => args.includes("status") && args.includes("server")
+      ? JSON.stringify({ result: { running: true, socket: matches ? namedSocket : "/wrong/default.sock" } }) : original(file, args));
+    await f.run(["--follow", "--json", ...(session ? ["--session", session] : [])]);
+    const parsed = JSON.parse(logs[0]!);
+    if (matches) {
+      expect(parsed).toMatchObject({ ok: true, workspaceId: "follow-w" });
+      expect(f.focus).toHaveBeenCalledExactlyOnceWith("follow-t");
+      for (const [, args] of f.exec.mock.calls.filter(([, args]) => args.includes("status") || args.includes("tab"))) {
+        expect(args).toContain(`HERDR_SOCKET_PATH=${namedSocket}`);
+        expect(args).not.toContain("--session");
+      }
+    } else {
+      expect(parsed.ok).toBe(false); expect(f.focus).not.toHaveBeenCalled(); expect(f.list).not.toHaveBeenCalled();
+      expect(parsed.error).toContain("exact following endpoint");
+    }
+  });
 
   it("a named session scopes every reuse inventory and focus command to the selected socket", async () => {
     const f = fixture([{ workspace_id: "existing", tab_id: "existing-tab", label: label() }], "kernel", "prod");
@@ -168,9 +207,19 @@ describe("reopening a Herdr view in a desktop window", () => {
     }
   });
 
+  it("also reuses live viewers with the legacy writable attach spelling", async () => {
+    const f = fixture([{ workspace_id: "old", tab_id: "first", label: label() }]);
+    for (const pane of f.composed.opened) {
+      pane.recoveryCommand = pane.recoveryCommand!.replace("-f ignore-size ", "");
+    }
+    await f.run();
+    expect(f.focus).toHaveBeenCalledExactlyOnceWith("first");
+    expect(f.post).not.toHaveBeenCalled();
+  });
+
   it("confirms an absolute tmux command, quoted session alias and read-only attachment", async () => {
     const f = fixture([{ workspace_id: "old", tab_id: "first", label: label() }]);
-    f.composed.opened[0]!.paneCommand = "'/fixture/bin/tmux' attach -r -t 'alias'\"'\"'s session'";
+    f.composed.opened[0]!.recoveryCommand = "'/fixture/bin/tmux' attach -r -t 'alias'\"'\"'s session'";
     f.clients.mockResolvedValue("101\talias's session\t1\n102\tfixture-advisor\t0\n103\tfixture-operator\t0");
     await f.run();
     expect(f.focus).toHaveBeenCalledExactlyOnceWith("first");
@@ -190,7 +239,7 @@ describe("reopening a Herdr view in a desktop window", () => {
 
   it("creates a fresh SSH view when local attachment inventory cannot prove it", async () => {
     const f = fixture([{ workspace_id: "old", tab_id: "first", label: label() }]);
-    f.composed.opened[0]!.paneCommand = "ssh 'remote' 'tmux attach -t remote-seat'";
+    f.composed.opened[0]!.recoveryCommand = "ssh 'remote' 'tmux attach -t remote-seat'";
     await f.run();
     expect(f.focus).not.toHaveBeenCalled();
     expect(f.post).toHaveBeenCalledTimes(1);
@@ -324,6 +373,16 @@ describe("reopening a Herdr view in a desktop window", () => {
     expect(JSON.parse(logs[0]!)).toMatchObject({ ok: true, notes: expect.arrayContaining([expect.stringContaining("Could not check existing Herdr workspaces")]) });
   });
 
+  it("pins cleanup guidance to the inventory's socket with no session selected, whatever the caller's shell names (CodeRabbit, PR 3560)", async () => {
+    const f = fixture([{ workspace_id: "old", tab_id: "old-tab", label: label() }]);
+    f.windowDeps.env = { ...f.windowDeps.env, HERDR_SOCKET_PATH: "/other/server.sock", HERDR_SESSION: "elsewhere" };
+    f.processInfo.mockResolvedValue(JSON.stringify({ result: { process_info: { pane_id: "unrelated", foreground_processes: [] } } }));
+    await f.run();
+    const notes: string[] = JSON.parse(logs[0]!).notes;
+    expect(notes.join("\n")).toContain("env -u HERDR_SESSION HERDR_SOCKET_PATH='/daemon home/herdr.sock' '/fixture/bin/herdr' workspace close 'old'");
+    expect(notes.join("\n")).not.toMatch(/(^|: )herdr workspace close/m);
+  });
+
   it.each(["openrig:kernel#l1", "openrig:kernel#fedcba9876543210#l1/1"])("creates the current plan and names the retained stale workspace for %s", async oldLabel => {
     const old = { workspace_id: "old-space", tab_id: "old-tab", label: oldLabel };
     const f = fixture([old]);
@@ -331,7 +390,38 @@ describe("reopening a Herdr view in a desktop window", () => {
     expect(f.post).toHaveBeenCalledTimes(1);
     expect(f.focus).not.toHaveBeenCalled();
     expect(f.tabs[0]).toEqual(old);
-    expect(JSON.parse(logs[0]!)).toMatchObject({ ok: true, notes: expect.arrayContaining([expect.stringContaining("herdr workspace close 'old-space'")]) });
+    expect(JSON.parse(logs[0]!)).toMatchObject({ ok: true, notes: expect.arrayContaining([expect.stringContaining(`env -u HERDR_SESSION HERDR_SOCKET_PATH='/daemon home/herdr.sock' '/fixture/bin/herdr' workspace close 'old-space'`)]) });
+  });
+
+  it.each([["the current plan", label()], ["an older plan", "openrig:kernel#fedcba9876543210#l1"]])("names a workspace of %s whose writable tiles ignore their size, with its close command, and creates once", async (_plan, oldLabel) => {
+    const old = { workspace_id: "old-space", tab_id: "old-tab", label: oldLabel };
+    const f = fixture([old]);
+    f.clients.mockResolvedValue("101\tfixture-tui\t0\tattached,ignore-size\n102\tfixture-advisor\t0\tattached\n103\tfixture-operator\t0\tattached");
+    await f.run();
+    expect(f.focus).not.toHaveBeenCalled();
+    expect(f.post).toHaveBeenCalledTimes(1);
+    expect(f.tabs[0]).toEqual(old);
+    const notes: string[] = JSON.parse(logs[0]!).notes;
+    expect(notes.filter(note => note.includes("old-space"))).toEqual([expect.stringMatching(/^Workspace old-space shows this view with tiles an OpenRig before 0\.7\.10 opened, .+: env -u HERDR_SESSION HERDR_SOCKET_PATH='\/daemon home\/herdr\.sock' '\/fixture\/bin\/herdr' workspace close 'old-space'$/)]);
+    expect(f.exec.mock.calls.some(([, args]) => args.includes("close"))).toBe(false);
+  });
+
+  it("names an older plan's fixed-size workspace beside the live copy it reuses", async () => {
+    const f = fixture([
+      { workspace_id: "old-space", tab_id: "old-tab", label: "openrig:kernel#fedcba9876543210#l1" },
+      { workspace_id: "live", tab_id: "fresh", label: label() },
+    ]);
+    const seats = ["tui", "advisor", "operator"];
+    f.processInfo.mockImplementation(async paneId => JSON.stringify({ result: { process_info: { pane_id: paneId,
+      foreground_processes: [{ pid: (paneId.startsWith("old-tab-") ? 901 : 101) + seats.findIndex(seat => paneId.endsWith(seat)) }] } } }));
+    f.clients.mockResolvedValue([...seats.map((seat, i) => `${101 + i}\tfixture-${seat}\t0\tattached`),
+      ...seats.map((seat, i) => `${901 + i}\tfixture-${seat}\t0\tattached,ignore-size`)].join("\n"));
+    await f.run();
+    expect(f.focus).toHaveBeenCalledExactlyOnceWith("fresh");
+    expect(f.post).not.toHaveBeenCalled();
+    const notes: string[] = JSON.parse(logs[0]!).notes;
+    expect(notes.filter(note => note.includes("old-space"))).toEqual([expect.stringMatching(/^Workspace old-space shows this view with tiles an OpenRig before 0\.7\.10 opened, .+: env -u HERDR_SESSION HERDR_SOCKET_PATH='\/daemon home\/herdr\.sock' '\/fixture\/bin\/herdr' workspace close 'old-space'$/)]);
+    expect(notes.some(note => note.includes("'live'"))).toBe(false);
   });
 
   it("retains the current preview's absent and degraded members when reusing a partial view", async () => {

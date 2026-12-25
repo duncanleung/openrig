@@ -19,7 +19,7 @@
 
 import type { WorkflowSpec, WorkflowStepSpec } from "./workflow-types.js";
 import { resolveNextStep } from "./workflow-projector.js";
-import { isHumanSeatSession } from "./human-route-enforcer.js";
+import { isHumanSeatSession } from "@openrig/work-rules/human-route-enforcer";
 import { isRigRelativeTarget } from "./workflow-rig-placeholder.js";
 
 export interface ValidationIssue {
@@ -251,13 +251,17 @@ export class WorkflowValidator {
     // edges separately before applying the routing-loop exception.
     if (spec.steps.length > 0 && spec.steps.every((s) => s.id)) {
       const stepById = new Map(spec.steps.map((s) => [s.id, s]));
+      const dependents = new Map<string, string[]>();
+      for (const step of spec.steps) {
+        for (const id of new Set(step.depends_on)) {
+          const list = dependents.get(id);
+          if (list) list.push(step.id);
+          else dependents.set(id, [step.id]);
+        }
+      }
       const successorsOf = (step: WorkflowStepSpec): string[] => {
-        const out: string[] = [];
-        if (dependencyGraph) {
-          for (const candidate of spec.steps) {
-            if ((candidate.depends_on ?? []).includes(step.id)) out.push(candidate.id);
-          }
-        } else {
+        const out = [...(dependents.get(step.id) ?? [])];
+        if (!dependencyGraph) {
           const structural = resolveNextStep(spec, step);
           if (structural) out.push(structural.id);
         }
@@ -360,6 +364,22 @@ export class WorkflowValidator {
         }
       });
     }
+
+    // #3087: validate never resolves seats, so a harness pin is only
+    // reconciled when a run resolves the step's owner. Say so, so a
+    // clean result is not read as "every pin is satisfiable".
+    spec.steps.forEach((step, idx) => {
+      if (!step.harness) return;
+      const binding = spec.target?.rig
+        ? `rig "${spec.target.rig}"`
+        : "no rig is bound";
+      issues.push({
+        code: "harness_pin_unchecked",
+        message: `step "${step.id}" pins harness "${step.harness}", but validate does not check harness pins against any seats (${binding}). The pin is checked when a run resolves the step's owner, and the run fails with harness_pin_unsatisfied if no preferred_target of role "${step.actor_role}" runs ${step.harness}.`,
+        field: `workflow.steps[${idx}].harness`,
+        severity: "warning",
+      });
+    });
 
     // OPR.0.4.6.WF2 FR-5: gate target semantics — a HUMAN-seat target
     // requires summary + evidence_ref (the shipped human-route write

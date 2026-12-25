@@ -1,6 +1,10 @@
 {
   "version": 0,
   "edges": {
+    "bundle": {
+      "path": "packages/daemon/assets/plugins/openrig/skills",
+      "layout": "flat"
+    },
     "canonical": {
       "path": "skills/_canonical",
       "layout": "mirror-of-spec"
@@ -100,6 +104,12 @@
         "spec"
       ],
       "category": "pods"
+    },
+    "digests": {
+      "edges": [
+        "plugin"
+      ],
+      "category": null
     },
     "dogfood": {
       "edges": [
@@ -302,6 +312,12 @@
       ],
       "category": "core"
     },
+    "running-a-service": {
+      "edges": [
+        "plugin"
+      ],
+      "category": null
+    },
     "seat-continuity-and-handover": {
       "edges": [
         "plugin"
@@ -381,6 +397,14 @@
         "plugin"
       ],
       "category": null
+    },
+    "working-with-an-openrig-team": {
+      "edges": [
+        "bundle",
+        "canonical",
+        "spec"
+      ],
+      "category": "core"
     }
   }
 }

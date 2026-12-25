@@ -9,6 +9,7 @@ import {
   paneClaudeSessionIdArgument,
   resolveIdentityVerifiedClaudeRecord,
   resolveLiveCodexThreadId,
+  verifiedPaneProcessChain,
   type ProcessRow,
 } from "../src/domain/model-divergence/current-generation-record.js";
 
@@ -85,6 +86,21 @@ describe("resolveIdentityVerifiedClaudeRecord — canonical occupant identity", 
     }
   });
 
+  it("a shell root that only names claude in its arguments isn't counted beside the verified Claude child", async () => {
+    // The shell stays while its second command runs, and its argv still holds the first command's conversation.
+    const wrapped: ProcessRow[] = [
+      { pid: 10, ppid: 1, command: `bash -c claude --resume ${reserveId}; claude --resume ${canonicalId}; wait` },
+      { pid: 20, ppid: 10, command: `claude --resume ${canonicalId} --name ${canonicalSession}` },
+    ];
+    const base = input(`/tmp/${canonicalId}.jsonl`);
+    const out = await resolveIdentityVerifiedClaudeRecord(
+      { ...base, identity: { ...base.identity, evidence: { registeredPane: "%156", observedPid: 20, observedPanePid: 10 } } },
+      { getPanePid: async (target) => target === "%156" ? 10 : null, listProcesses: async () => wrapped, readThreadIdByPid: () => undefined },
+      () => true,
+    );
+    expect(out).toMatchObject({ ok: true, id: canonicalId });
+  });
+
   it("missing, stale, changed, or ambiguous pane identity is explicit and never transcript-recency-selected", async () => {
     const readable = () => true;
     const base = input(`/tmp/${canonicalId}.jsonl`);
@@ -157,6 +173,20 @@ describe("paneClaudeSessionIdArgument (a CANDIDATE source, never the answer alon
     expect(out).toEqual({ ok: true, id: "daaeb7b4-841b-45cb-8a33-b062e0ce8296" });
   });
 
+  it("finds a claude that IS the pane process (exec'd at launch), not only one under a shell", async () => {
+    const out = await paneClaudeSessionIdArgument("s", { ...deps, listProcesses: async () => [
+      { pid: 10, ppid: 1, command: "claude --resume daaeb7b4-841b-45cb-8a33-b062e0ce8296" },
+    ] });
+    expect(out).toEqual({ ok: true, id: "daaeb7b4-841b-45cb-8a33-b062e0ce8296" });
+  });
+
+  it("finds a native install's Claude, whose process runs as its versioned path, not as claude", async () => {
+    const out = await paneClaudeSessionIdArgument("s", { ...deps, listProcesses: async () => [
+      { pid: 10, ppid: 1, command: "/home/u/.local/share/claude/versions/2.1.316 --resume daaeb7b4-841b-45cb-8a33-b062e0ce8296" },
+    ] });
+    expect(out).toEqual({ ok: true, id: "daaeb7b4-841b-45cb-8a33-b062e0ce8296" });
+  });
+
   it("no pane pid / no claude process / no id argument each yield a NAMED reason, never a silent null", async () => {
     const none = await paneClaudeSessionIdArgument("s", { ...deps, getPanePid: async () => null });
     expect(!none.ok && none.reason).toContain("no live pane pid");
@@ -176,6 +206,26 @@ describe("resolveLiveCodexThreadId", () => {
   it("a codex process whose logs yield nothing is a NAMED reason", async () => {
     const out = await resolveLiveCodexThreadId("s", { ...deps, readThreadIdByPid: () => undefined });
     expect(!out.ok && out.reason).toContain("yielded no thread id");
+  });
+
+  it("uses the same executable-aware matcher for preloaded node launchers and chain validation, while skipping tool children", async () => {
+    const rows: ProcessRow[] = [
+      { pid: 10, ppid: 1, command: "-zsh", startedAt: "Fri Oct  2 20:00:00 2026" },
+      { pid: 31, ppid: 10, command: "node --require preload.js /path/to/codex resume 019f6343-aaaa-bbbb-cccc-ddddeeeeffff", startedAt: "Fri Oct  2 20:00:00 2026" },
+      { pid: 32, ppid: 31, command: "grep codex src/app.ts", startedAt: "Fri Oct  2 20:00:00 2026" },
+      { pid: 33, ppid: 31, command: "sh -c echo claude codex", startedAt: "Fri Oct  2 20:00:00 2026" },
+      { pid: 34, ppid: 31, command: "node --require /path/to/codex /tmp/other.js", startedAt: "Fri Oct  2 20:00:00 2026" },
+    ];
+    const readPids: number[] = [];
+    const out = await resolveLiveCodexThreadId("s", {
+      getPanePid: async () => 10,
+      listProcesses: async () => rows,
+      readThreadIdByPid: (pid) => { readPids.push(pid); return pid === 31 ? "thread-preloaded" : "wrong-thread"; },
+    });
+    expect(out).toEqual({ ok: true, id: "thread-preloaded" });
+    expect(readPids).toEqual([31]);
+    const chain = JSON.parse(verifiedPaneProcessChain(rows, 10, "codex")) as Array<Array<[number, number, string | null, string]>>;
+    expect(chain.flat().map(([pid]) => pid).sort((a, b) => a - b)).toEqual([10, 31]);
   });
 });
 

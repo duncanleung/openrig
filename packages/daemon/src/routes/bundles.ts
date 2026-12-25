@@ -38,6 +38,7 @@ import { inspectBundleBehaviour } from "../domain/bundle-behaviour-inspect.js";
 import type { BundleBehaviour } from "../domain/bundle-behaviour.js";
 import { normalizePreconditionsBlock, type BundlePrecondition } from "../domain/bundle-types.js";
 import { assertShippableSubstance } from "../domain/agent-resolver.js";
+import { SeatPoolSlotsRepository } from "../domain/seat-pool-slots.js";
 
 /**
  * Compare two dotted numeric version strings (semver-ish). Returns -1 if
@@ -132,7 +133,7 @@ async function extractInstallTimeMetadata(bundlePath: string): Promise<{
     const manifestYaml = fs.readFileSync(manifestPath, "utf-8");
     const bundleManifest = parsePodBundleManifest(manifestYaml) as Record<string, unknown>;
 
-    // B1 safety repair (slice-05 Checkpoint 4.2 / qitem-20260518204906): validate
+    // B1 safety repair (slice-05 Checkpoint 4.2): validate
     // the parsed manifest BEFORE trusting any of its fields. The validators
     // reject unsafe rig_spec values (isRelativeSafePath: no absolute, no ../,
     // no backslash, no empty segments). Schema-version-aware: v2 uses pod-aware
@@ -298,9 +299,12 @@ export function assessSpecLiveDrift(rawParsed: unknown, rigRepo: RigRepository |
   const rig = rigRepo.listRigs().find((r) => r.name === rigName);
   if (!rig) return null;
   const rows = rigRepo.db
-    .prepare("SELECT logical_id FROM nodes WHERE rig_id = ?")
-    .all(rig.id) as Array<{ logical_id: string | null }>;
-  const liveIds = rows.map((r) => r.logical_id);
+    .prepare("SELECT id, logical_id FROM nodes WHERE rig_id = ?")
+    .all(rig.id) as Array<{ id: string; logical_id: string | null }>;
+  // #3395: a seat pool's agents are added and drained by the pool, not declared, so they are left out of the live list
+  // as the export leaves them out (every phase, `drained` included); a failed read of the slots propagates like any other.
+  const poolAgents = new Set(new SeatPoolSlotsRepository(rigRepo.db).poolAgentNodeIds(rig.id));
+  const liveIds = rows.filter((r) => !poolAgents.has(r.id)).map((r) => r.logical_id);
   return isPodAware
     ? compareSpecToLive(topologyFromRigSpec(spec as never), topologyFromLiveLogicalIds(liveIds))
     : compareSpecToLive(topologyFromLegacyRigSpec(spec as never), topologyFromLiveNodeIds(liveIds));
@@ -385,6 +389,20 @@ function podAssemblerFsOps(): PodAssemblerFsOps {
 function auditFsOps(): BundleAuditFsOps {
   return {
     appendFile: (p, c) => fs.appendFileSync(p, c, "utf-8"),
+    endsWithNewline: (p) => {
+      let fd: number;
+      try { fd = fs.openSync(p, "r"); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+        throw error;
+      }
+      try {
+        const size = fs.fstatSync(fd).size;
+        if (size === 0) return true;
+        const last = Buffer.alloc(1);
+        if (fs.readSync(fd, last, 0, 1, size - 1) !== 1) throw new Error("Could not read bundle audit tail");
+        return last[0] === 10;
+      } finally { fs.closeSync(fd); }
+    },
     readFile: (p) => fs.readFileSync(p, "utf-8"),
     exists: (p) => fs.existsSync(p),
     mkdirp: (p) => fs.mkdirSync(p, { recursive: true }),
@@ -1264,7 +1282,8 @@ bundleRoutes.post("/install", async (c) => {
       const routing: BundleContentRouting | undefined = bundleRouting
         ?? (result.status === "completed" ? await bootstrapOrchestrator.routeBundleContents(bundlePath) : undefined);
       // The hook already put its failures in warnings; the legacy fallback adds its own here.
-      const warnings = [...(result.warnings ?? []), ...(bundleRouting ? [] : routingFailureWarnings(routing))];
+      const warnings = [...(result.warnings ?? [])];
+      if (!bundleRouting) warnings.push(...(routing?.warnings ?? []).filter(w => !warnings.includes(w)), ...routingFailureWarnings(routing));
       warnings.unshift(...(installMeta.warnings ?? []).filter(w => !warnings.includes(w)));
       const responseBody = routing ? { ...bootstrapResult, ...routing, warnings } : { ...bootstrapResult, warnings };
       if (result.status === "completed") {

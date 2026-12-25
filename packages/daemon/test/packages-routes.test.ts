@@ -4,10 +4,9 @@ import path from "node:path";
 import os from "node:os";
 import type Database from "better-sqlite3";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
 import { createTestApp } from "./helpers/test-app.js";
 import type { PersistedEvent } from "../src/domain/types.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 
 const VALID_MANIFEST_YAML = `
@@ -82,8 +81,7 @@ describe("Package API routes", () => {
   let targetDir: string;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
 
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pkg-routes-"));
     pkgDir = path.join(tmpDir, "pkg");
@@ -263,6 +261,34 @@ roles:
     expect(fs.readFileSync(skillPath, "utf-8")).toBe(SKILL_CONTENT);
   });
 
+  it("POST /api/packages/plan and /install say when a skill lands outside its usual folder, and install it as before", async () => {
+    writePkg(pkgDir, VALID_MANIFEST_YAML.replace("name: helper", "name: ../../.git/hooks"), { "skills/helper/SKILL.md": SKILL_CONTENT });
+    const warning = "Skill '../../.git/hooks' installs to .git/hooks/, outside the usual .claude/skills/ folder";
+    const request = (route: string) => app.request(route, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sourceRef: pkgDir, targetRoot: targetDir, runtime: "claude-code" }),
+    });
+
+    const planned = await request("/api/packages/plan");
+    expect(planned.status).toBe(200);
+    const plan = await planned.json();
+    expect(plan.warnings).toEqual([warning]);
+    expect(plan.entries[0]).toMatchObject({ outsideKindFolder: { destination: ".git/hooks/SKILL.md", kindFolder: ".claude/skills" }, policyStatus: "approved" });
+
+    const installed = await request("/api/packages/install");
+    expect(installed.status).toBe(201);
+    const install = await installed.json();
+    expect(install.warnings).toEqual([warning]);
+    expect(install.verification.passed).toBe(true);
+    expect(fs.readFileSync(path.join(targetDir, ".git", "hooks", "SKILL.md"), "utf-8")).toBe(SKILL_CONTENT);
+
+    // An existing different file there is still a conflict, as before.
+    fs.writeFileSync(path.join(targetDir, ".git", "hooks", "SKILL.md"), "changed");
+    const again = await request("/api/packages/install");
+    expect(again.status).toBe(409);
+    expect((await again.json()).code).toBe("conflict_blocked");
+  });
+
   // --- Test 6: POST /install with conflicts → 409 ---
   it("POST /api/packages/install with conflicts → 409 conflict_blocked", async () => {
     writePkg(pkgDir, VALID_MANIFEST_YAML, {
@@ -320,6 +346,32 @@ roles:
     expect(claudeMd).toContain("<!-- BEGIN OpenRig MANAGED BLOCK: guidance-pkg -->");
     expect(claudeMd).toContain("<!-- END OpenRig MANAGED BLOCK: guidance-pkg -->");
     expect(claudeMd).toContain("# Existing content");
+  });
+
+  it("POST /api/packages/install whose only guidance entry is left as it is → 201 with the note, verified", async () => {
+    writePkg(pkgDir, GUIDANCE_MANIFEST_YAML, {
+      "guidance/rules.md": "Follow these rules.",
+    });
+    const damaged = "# Existing content\n\n<!-- BEGIN OpenRig MANAGED BLOCK: guidance-pkg -->\nhalf a block\n";
+    fs.writeFileSync(path.join(targetDir, "CLAUDE.md"), damaged);
+
+    const res = await app.request("/api/packages/install", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sourceRef: pkgDir,
+        targetRoot: targetDir,
+        runtime: "claude-code",
+        allowMerge: true,
+      }),
+    });
+
+    expect(fs.readFileSync(path.join(targetDir, "CLAUDE.md"), "utf-8")).toBe(damaged);
+    expect(res.status).toBe(201);
+    const body = await res.json();
+    expect(body.applied).toEqual([]);
+    expect(body.notes).toEqual([expect.stringMatching(/^guidance_block_markers_damaged: .*CLAUDE\.md: guidance-pkg has a BEGIN or END marker without its pair/)]);
+    expect(body.verification.passed).toBe(true);
   });
 
   // --- Test 8: POST /install mixed policy: skills approved, guidance rejected ---
@@ -1199,8 +1251,7 @@ describe("AgentSpec validation route", () => {
   let app: ReturnType<typeof createTestApp>["app"];
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     const setup = createTestApp(db);
     app = setup.app;
   });
@@ -1246,4 +1297,22 @@ describe("AgentSpec validation route", () => {
     expect(body.valid).toBe(false);
     expect(body.errors.length).toBeGreaterThan(0);
   });
+  it("uses the posted wrapper's source path and names an unavailable source context", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "validate-wrapper-"));
+    try {
+      fs.mkdirSync(path.join(root, "stock"));
+      fs.writeFileSync(path.join(root, "stock", "agent.yaml"), 'name: stock\nversion: "1.0"\nprofiles: {}\n');
+      const yaml = 'name: custom\nversion: "1.0"\nwraps: { ref: "local:../stock" }\nprofiles: {}\n';
+      const request = (body: string, source?: string) => app.request(
+        "/api/agents/validate" + (source ? "?sourcePath=" + encodeURIComponent(source) : ""),
+        { method: "POST", headers: { "Content-Type": "text/yaml" }, body });
+      expect(await (await request(yaml, path.join(root, "custom", "agent.yaml"))).json()).toEqual({ valid: true, errors: [] });
+      const missing = await (await request(yaml.replace("../stock", "../missing"), path.join(root, "custom", "agent.yaml"))).json();
+      expect(missing).toMatchObject({ valid: false, resolution: "not_resolvable", errors: ["No agent.yaml found at " + path.join(root, "missing", "agent.yaml")] });
+      expect(await (await request(yaml)).json()).toMatchObject({ valid: null, resolution: "unknown" });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
 });

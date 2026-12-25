@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, type ExecFileSyncOptions } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -15,16 +15,17 @@ import {
 } from "node:fs";
 import nodePath from "node:path";
 import { parse as parseYaml } from "yaml";
-import { parseSkillFrontmatter } from "./skill-discovery.js";
+import { memoizeScan, parseSkillFrontmatter, type ScanCache } from "./skill-discovery.js";
 
 const CATALOG_SCHEMA = "openrig.skill-catalog/v1";
 const MANIFEST_SCHEMA = "openrig.skill-loadout/v1";
+const CATALOG_GIT_DEADLINE: Pick<ExecFileSyncOptions, "timeout" | "killSignal"> = { timeout: 5000, killSignal: "SIGKILL" };
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const SAFE_TOPOLOGY_OWNER = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,255}$/;
 const SHA256 = /^[a-f0-9]{64}$/;
 
 export type SkillSelectionSource = "system" | "topology" | "project";
-export type SkillRuntime = "claude-code" | "codex";
+export type SkillRuntime = "claude-code" | "codex" | "omp-tui";
 
 export interface CatalogSkill {
   id: string;
@@ -233,10 +234,15 @@ export function inspectSkillDirectory(root: string): { digest: string; files: Re
     }
   };
   walk(root, "");
-  const digest = sha256(Object.keys(files).sort(compareBytes)
-    .map((path) => `${path}\0${fileModes[path]!.toString(8).padStart(3, "0")}\0${files[path]}`)
+  return { digest: skillTreeDigest(files, fileModes), files };
+}
+
+/** A skill tree's digest from each file's hash and mode: what `inspectSkillDirectory` reports, for a tree known by its
+ *  record rather than walked. */
+export function skillTreeDigest(files: Readonly<Record<string, string>>, modes: Readonly<Record<string, number>>): string {
+  return sha256(Object.keys(files).sort(compareBytes)
+    .map((path) => `${path}\0${modes[path]!.toString(8).padStart(3, "0")}\0${files[path]}`)
     .join("\n"));
-  return { digest, files };
 }
 
 /** The catalog's HEAD, and the top-level folders holding uncommitted or untracked content. A skill folder with
@@ -245,7 +251,7 @@ export function inspectSkillDirectory(root: string): { digest: string; files: Re
 function gitState(catalogRoot: string): { revision: string; dirtyDirs: Set<string>; committedName: (dir: string) => string | null } {
   let repoRoot: string;
   try {
-    repoRoot = execFileSync("git", ["-C", catalogRoot, "rev-parse", "--show-toplevel"], { encoding: "utf8" }).trim();
+    repoRoot = execFileSync("git", ["-C", catalogRoot, "rev-parse", "--show-toplevel"], { encoding: "utf8", ...CATALOG_GIT_DEADLINE }).trim();
   } catch {
     throw new Error(`managed skill catalog is not inside a readable Git repository: ${catalogRoot}`);
   }
@@ -253,7 +259,7 @@ function gitState(catalogRoot: string): { revision: string; dirtyDirs: Set<strin
   const status = execFileSync(
     "git",
     ["-C", repoRoot, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--", rel || "."],
-    { encoding: "utf8" },
+    { encoding: "utf8", ...CATALOG_GIT_DEADLINE, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" } },
   );
   const dirtyDirs = new Set<string>();
   const fields = status.split("\0");
@@ -273,13 +279,14 @@ function gitState(catalogRoot: string): { revision: string; dirtyDirs: Set<strin
       dirtyDirs.add(inCatalog.slice(0, slash));
     }
   }
-  const revision = execFileSync("git", ["-C", repoRoot, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+  const revision = execFileSync("git", ["-C", repoRoot, "rev-parse", "HEAD"], { encoding: "utf8", ...CATALOG_GIT_DEADLINE }).trim();
   // The frontmatter name of `dir`'s SKILL.md at HEAD: null when HEAD has none there, "" when it doesn't parse.
   const committedName = (dir: string): string | null => {
     let text: string;
     try {
       text = execFileSync("git", ["-C", repoRoot, "show", `${revision}:${rel ? `${rel}/` : ""}${dir}/SKILL.md`], {
         encoding: "utf8",
+        ...CATALOG_GIT_DEADLINE,
         stdio: ["ignore", "pipe", "ignore"],
       });
     } catch {
@@ -366,6 +373,8 @@ export function resolveSkillLoadout(input: {
   projectRoot?: string;
   projectSkills?: string[];
   allowMissingTopology?: boolean;
+  /** Shares the raw catalog inventory, never this selection's result. */
+  scanCache?: ScanCache;
 }): ResolveSkillLoadoutResult {
   const errors: SkillCatalogFailure[] = [];
   let system: string[] = [];
@@ -412,7 +421,7 @@ export function resolveSkillLoadout(input: {
 
   let catalog: ReturnType<typeof scanCatalog>;
   try {
-    catalog = scanCatalog(input.catalogRoot);
+    catalog = memoizeScan(input.scanCache, JSON.stringify(["catalog", input.catalogRoot]), () => scanCatalog(input.catalogRoot));
   } catch (err) {
     return { ok: false, errors: [{ code: "catalog_unavailable", message: (err as Error).message, path: input.catalogRoot }] };
   }
@@ -551,7 +560,7 @@ export function isKeptPluginSkill(receipt: SkillProjectionReceipt): boolean {
 }
 
 function targetRootFor(runtime: SkillRuntime, cwd: string): string {
-  return nodePath.join(cwd, runtime === "claude-code" ? ".claude" : ".agents", "skills");
+  return nodePath.join(cwd, runtime === "claude-code" ? ".claude" : runtime === "omp-tui" ? ".omp" : ".agents", "skills");
 }
 
 function ownershipManifestPath(cwd: string, runtime: SkillRuntime): string {
@@ -692,10 +701,14 @@ function replaceGitIgnoreBlock(original: string, begin: string, end: string, pat
 
 function isGitIgnored(repoRoot: string, path: string): boolean {
   try {
-    execFileSync("git", ["-C", repoRoot, "check-ignore", "-q", "--no-index", "--", path], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoRoot, "check-ignore", "-q", "--no-index", "--", path], {
+      stdio: "ignore",
+      ...CATALOG_GIT_DEADLINE,
+    });
     return true;
   } catch (err) {
-    if ((err as { status?: number | null }).status === 1) return false;
+    if (err instanceof Error && "code" in err && err.code === "ETIMEDOUT") throw err;
+    if (err instanceof Error && "status" in err && err.status === 1) return false;
     throw err;
   }
 }
@@ -703,10 +716,14 @@ function isGitIgnored(repoRoot: string, path: string): boolean {
 function isGitTracked(repoRoot: string, path: string): boolean {
   const relative = nodePath.relative(repoRoot, path);
   try {
-    execFileSync("git", ["-C", repoRoot, "ls-files", "--error-unmatch", "--", relative], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoRoot, "ls-files", "--error-unmatch", "--", relative], {
+      stdio: "ignore",
+      ...CATALOG_GIT_DEADLINE,
+    });
     return true;
   } catch (err) {
-    if ((err as { status?: number | null }).status === 1) return false;
+    if (err instanceof Error && "code" in err && err.code === "ETIMEDOUT") throw err;
+    if (err instanceof Error && "status" in err && err.status === 1) return false;
     throw err;
   }
 }
@@ -722,7 +739,7 @@ function planGitIgnoreFile(input: {
   const originalExists = existsSync(input.path);
   const originalContent = originalExists ? readFileSync(input.path, "utf8") : "";
   const hasManagedBlock = originalContent.includes(input.begin) || originalContent.includes(input.end);
-  const hasOtherManagedBlock = (["claude-code", "codex"] as const).some((runtime) =>
+  const hasOtherManagedBlock = (["claude-code", "codex", "omp-tui"] as const).some((runtime) =>
     originalContent.includes(`# BEGIN OpenRig managed skill loadout ${runtime}`)
     && originalContent.includes(`# END OpenRig managed skill loadout ${runtime}`));
   if (!hasManagedBlock && !hasOtherManagedBlock) {
@@ -755,8 +772,11 @@ function planGitIgnores(input: {
     repoRoot = execFileSync("git", ["-C", input.cwd, "rev-parse", "--show-toplevel"], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
+      ...CATALOG_GIT_DEADLINE,
     }).trim();
-  } catch {
+  } catch (error) {
+    // A timed-out probe leaves Git coverage unknown. Stop before projecting files we may need to ignore.
+    if (error instanceof Error && "code" in error && error.code === "ETIMEDOUT") throw error;
     return [];
   }
   const canonicalRepoRoot = realpathSync(repoRoot);
@@ -1268,4 +1288,136 @@ export function reconcileSkillLoadout(input: {
       errors: [{ code: "projection_failed", message: `skill projection failed and was rolled back: ${(err as Error).message}` }],
     };
   }
+}
+
+/** #2426: one owned or found copy of a skill that a directly loaded plugin supplies, and what becomes of it. */
+export interface DirectPluginCopy {
+  id: string;
+  target: string;
+  /** retire: OpenRig's own automatic copy, now loaded from the plugin itself. keep: anything that can't be shown to be. */
+  disposition: "retire" | "keep";
+  reason: string;
+}
+
+export interface DirectPluginCopyInput {
+  runtime: SkillRuntime;
+  location: SkillLoadoutLocation;
+  pluginRoot: string;
+  /** Why another record outside this loadout could put a copy back (so it isn't the loadout's alone to remove), or
+   *  undefined when none does. */
+  otherRecord?: (id: string, target: string) => string | undefined;
+}
+
+function sameDirectory(a: string, b: string): boolean {
+  const real = (path: string) => { try { return realpathSync(path); } catch { return nodePath.resolve(path); } };
+  return real(a) === real(b);
+}
+
+/**
+ * #2426: the copies a loadout holds of skills that a plugin the runtime now loads itself supplies (the vendored
+ * openrig-core on a Claude seat, which #2433 stopped copying). A copy is retired only when its owned record says plugin
+ * expansion wrote it (a `plugin:` revision, which an explicit selection never gets) from this very plugin root, the
+ * plugin still supplies that skill, no project selection names it, and its folder is absent or still exactly the recorded
+ * tree. Everything else with a supplied skill's name is kept and named: an edited, linked or unreadable folder, a copy
+ * recorded from another root, a project selection, a folder with no record, and one that `otherRecord` says another record
+ * could put back.
+ */
+export function findDirectPluginCopies(input: DirectPluginCopyInput): DirectPluginCopy[] {
+  const { targetRoot, manifestPath } = input.location;
+  const supplied = new Set(resolvePluginSkills({ pluginId: "direct", pluginRoot: input.pluginRoot, runtime: input.runtime }).entries.map((skill) => skill.id));
+  if (supplied.size === 0) return [];
+  const manifest = readOwnershipManifest(manifestPath, input.runtime, targetRoot);
+  const copies: DirectPluginCopy[] = [];
+  for (const skill of manifest.skills) {
+    if (!supplied.has(skill.id) || !pluginIdOf(skill.revision)) continue;
+    const keep = (reason: string) => copies.push({ id: skill.id, target: skill.target, disposition: "keep", reason });
+    const retire = (reason: string) => {
+      const other = input.otherRecord?.(skill.id, skill.target);
+      if (other) keep(other); else copies.push({ id: skill.id, target: skill.target, disposition: "retire", reason });
+    };
+    if (!sameDirectory(skill.sourceRoot, input.pluginRoot)) { keep(`recorded from ${skill.sourceRoot}, not from ${input.pluginRoot}`); continue; }
+    if (manifest.projectSelection.includes(skill.id)) { keep("the project selects it"); continue; }
+    if (!pathEntryExists(skill.target)) { retire("its folder is already gone"); continue; }
+    try {
+      if (inspectSkillDirectory(skill.target).digest !== skill.digest) { keep("it was changed after OpenRig wrote it"); continue; }
+    } catch (err) {
+      keep(`it can't be read as the folder OpenRig wrote (${(err as Error).message})`);
+      continue;
+    }
+    retire("unchanged since OpenRig wrote it");
+  }
+  const recorded = new Set(manifest.skills.map((skill) => skill.id));
+  for (const id of [...supplied].sort(compareBytes)) {
+    const target = nodePath.join(targetRoot, id);
+    if (!recorded.has(id) && pathEntryExists(target)) copies.push({ id, target, disposition: "keep", reason: "OpenRig has no record of writing it" });
+  }
+  return copies.sort((a, b) => compareBytes(a.id, b.id));
+}
+
+/**
+ * #2426: remove the copies findDirectPluginCopies retires, and their records (each skill record, and its id from every
+ * topology selection, so a later reconcile, restore or apply has nothing to put back). The folders move into a staging
+ * folder beside the skills before the manifest is replaced, and move back if anything fails, as reconcileSkillLoadout
+ * stages. Nothing else in the loadout is read, refreshed or removed. Never throws: a failure changes nothing and is named.
+ */
+export function retireDirectPluginCopies(input: DirectPluginCopyInput): {
+  removed: string[];
+  kept: DirectPluginCopy[];
+  errors: SkillCatalogFailure[];
+} {
+  const { targetRoot, manifestPath } = input.location;
+  let copies: DirectPluginCopy[];
+  let manifest: OwnershipManifest;
+  try {
+    copies = findDirectPluginCopies(input);
+    manifest = readOwnershipManifest(manifestPath, input.runtime, targetRoot);
+  } catch (err) {
+    return { removed: [], kept: [], errors: [{ code: "skill_ownership_unreadable", message: (err as Error).message, path: manifestPath }] };
+  }
+  const kept = copies.filter((copy) => copy.disposition === "keep");
+  const retired = new Set(copies.filter((copy) => copy.disposition === "retire").map((copy) => copy.id));
+  if (retired.size === 0) return { removed: [], kept, errors: [] };
+  const refusal = input.location.refuseMutation?.();
+  if (refusal) return { removed: [], kept, errors: [{ code: "seat_storage_refused", message: refusal, path: targetRoot }] };
+
+  const topologySelections: Record<string, string[]> = Object.create(null) as Record<string, string[]>;
+  for (const owner of Object.keys(manifest.topologySelections).sort(compareBytes)) {
+    const ids = manifest.topologySelections[owner]!.filter((id) => !retired.has(id));
+    if (ids.length > 0) topologySelections[owner] = ids;
+  }
+  const rollback: Array<{ target: string; backup: string }> = [];
+  const stagingRoot = nodePath.join(nodePath.dirname(targetRoot), `.openrig-skill-stage-${randomUUID()}`);
+  try {
+    mkdirSync(stagingRoot, { recursive: true });
+    for (const skill of manifest.skills.filter((owned) => retired.has(owned.id) && pathEntryExists(owned.target))) {
+      const backup = nodePath.join(stagingRoot, `removed-${skill.id}`);
+      renameSync(skill.target, backup);
+      rollback.push({ target: skill.target, backup });
+    }
+    const nextManifest: OwnershipManifest = {
+      schema: MANIFEST_SCHEMA,
+      runtime: input.runtime,
+      targetRoot,
+      updatedAt: new Date().toISOString(),
+      topologySelections,
+      projectSelection: manifest.projectSelection,
+      skills: manifest.skills.filter((owned) => !retired.has(owned.id)),
+    };
+    const tmpManifest = `${manifestPath}.${randomUUID()}.tmp`;
+    writeFileSync(tmpManifest, `${JSON.stringify(nextManifest, null, 2)}\n`, "utf8");
+    renameSync(tmpManifest, manifestPath);
+  } catch (err) {
+    // Put each folder back; one that can't go back stays in the staging folder, which is then kept and named.
+    const stranded = rollback.reverse().filter((action) => {
+      try { if (!pathEntryExists(action.target)) renameSync(action.backup, action.target); } catch { /* named below */ }
+      return pathEntryExists(action.backup);
+    });
+    if (stranded.length === 0) { try { rmSync(stagingRoot, { recursive: true, force: true }); } catch { /* an empty folder left behind */ } }
+    return { removed: [], kept, errors: [{ code: "retire_failed", path: targetRoot, message: stranded.length === 0
+      ? `copies were not removed: ${(err as Error).message}`
+      : `copies were not removed (${(err as Error).message}), and ${stranded.map((action) => action.target).join(", ")} couldn't be put back: ${stagingRoot} holds them` }] };
+  }
+  // The new manifest is in place; the staging folder holds only the retired copies.
+  try { rmSync(stagingRoot, { recursive: true, force: true }); } catch { /* left behind; it holds nothing OpenRig records */ }
+  return { removed: [...retired].sort(compareBytes), kept, errors: [] };
 }

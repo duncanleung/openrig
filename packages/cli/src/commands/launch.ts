@@ -22,10 +22,12 @@ type LaunchResponse = {
   held?: Array<{ nodeId: string; logicalId: string; reason: string }>;
   alreadyRunning?: Array<{ nodeId: string; logicalId: string }>;
   failedTargets?: Array<{ nodeId: string; logicalId: string; reason: string }>;
-  targetNodes?: Array<{ nodeId: string; logicalId: string }>;
+  targetNodes?: Array<{ nodeId: string; logicalId: string; permission?: { summary?: string } }>;
   snapshotSelection?: { snapshotId: string; kind: string; createdAt: string; ageMs: number; mode: "explicit" | "automatic"; rationale: string; newerUsableAlternative: unknown };
   nonTargetEffects?: { mode: "unchanged" | "detach_and_hold"; reason: string | null; affected: unknown[] };
   planOnly?: boolean;
+  // A `--seats` name more than one seat answers to: not launched, with the seats it could mean.
+  ambiguousSeats?: Array<{ seat: string; candidates: Array<{ logicalId: string; sessionName: string | null }>; message: string }>;
   // OPR.0.4.3.28 correction — non-blocking launch warnings (e.g. liveness_probe_unknown: launched
   // despite a failed tmux liveness probe). Surfaced as human output WITHOUT a non-zero exit.
   warnings?: string[];
@@ -35,7 +37,7 @@ type LaunchResponse = {
 // operator must act). These are NOT successful launches — never print "Launched" for
 // them; exit non-zero. Mirrors the daemon's NON_RUNNING_LAUNCH_STATUSES.
 const NON_RUNNING_LAUNCH_STATUSES = new Set(["awaiting-decision", "attention_required", "failed", "left_attached"]);
-function launchStatusRunning(status: string): boolean {
+export function launchStatusRunning(status: string): boolean {
   return !NON_RUNNING_LAUNCH_STATUSES.has(status);
 }
 
@@ -83,17 +85,33 @@ export function launchCommand(depsOverride?: StatusDeps): Command {
     .option("--seats <ids>", "Comma-separated logical IDs for subset launch")
     .option("--hold-reason <reason>", "Reason for holding non-target seats")
     .option("--snapshot-id <id>", "Use this exact restore-usable snapshot")
+    .option("--keep-model <model>", "With one seat and --snapshot-id: launch on this model (the one its original process ran) for this launch only; the seat's saved model is unchanged")
     .option("--retry-startup-from <member-file>", "Retry a stopped first start that failed during projection, using its original member fragment")
     .option("--rig-root <path>", "Original absolute source root for --retry-startup-from")
-    .option("--plan", "Show subset selection and non-target effects without mutation")
+    .option("--plan", "Show restore selection and non-target effects without mutation; does not preview first start of a never-started materialized seat")
     .option("--json", "JSON output")
     .option("--host <id>", "Run on a remote host declared in ~/.openrig/hosts.yaml")
-    .action(async (rigHandle: string, nodeRef: string | undefined, opts: { json?: boolean; holdReason?: string; seats?: string; host?: string; snapshotId?: string; plan?: boolean; retryStartupFrom?: string; rigRoot?: string }) => {
+    .action(async (rigHandle: string, nodeRef: string | undefined, opts: { json?: boolean; holdReason?: string; seats?: string; host?: string; snapshotId?: string; keepModel?: string; plan?: boolean; retryStartupFrom?: string; rigRoot?: string }) => {
       // OPR.0.4.6.MH1 FR-2: selected-host routing — explicit --host wins;
       // else the persisted selection feeds the SHIPPED --host path; no
       // selection = today exactly.
       opts.host = resolveEffectiveHost(opts.host);
       const deps = getDeps();
+      const keepModel = opts.keepModel?.trim();
+      // A daemon from before --keep-model ignores it and launches the seat's usual model, so a launched seat whose result
+      // reports no kept model is said out loud; the launch itself stands.
+      const reportUnkeptModel = (ok: boolean, data: unknown) => {
+        const launched = (data as { launched?: Array<{ keptModel?: unknown }> } | null | undefined)?.launched ?? [];
+        if (keepModel && ok && launched.length > 0 && !launched.some((seat) => seat.keptModel)) {
+          console.warn(`Warning: the daemon didn't report a kept model, so the seat may be on its usual model; a daemon older than --keep-model ignores the option.`);
+        }
+      };
+      if (opts.keepModel !== undefined
+        && (!keepModel || !nodeRef || !opts.snapshotId || opts.seats || opts.plan || opts.retryStartupFrom || opts.rigRoot)) {
+        console.error("--keep-model needs a model id, one seat and --snapshot-id; it doesn't combine with --seats, --plan or --retry-startup-from.");
+        process.exitCode = 1;
+        return;
+      }
       let retryBody: { retryStartupFrom: { member: Record<string, unknown>; rigRoot: string } } | undefined;
       if (opts.retryStartupFrom || opts.rigRoot) {
         if (!nodeRef || !opts.retryStartupFrom || !opts.rigRoot || !isAbsolute(opts.rigRoot) || opts.seats || opts.snapshotId || opts.plan || opts.holdReason) {
@@ -172,7 +190,7 @@ export function launchCommand(depsOverride?: StatusDeps): Command {
             return;
           }
           route = "single";
-          body = retryBody ?? (opts.snapshotId ? { snapshotId: opts.snapshotId } : {});
+          body = retryBody ?? (opts.snapshotId ? { snapshotId: opts.snapshotId, ...(keepModel ? { keepModel } : {}) } : {});
         } else {
           console.error("Either a node reference or --seats is required for launch --host");
           process.exitCode = 1;
@@ -203,6 +221,7 @@ export function launchCommand(depsOverride?: StatusDeps): Command {
           ? `/api/rigs/${encodeURIComponent(rigId)}/nodes/launch-subset`
           : `/api/rigs/${encodeURIComponent(rigId)}/nodes/${encodeURIComponent(nodeRef!)}/launch`;
         const result = await runRemoteHttpOp(opts.host, "POST", apiPath, body, deps, opts);
+        reportUnkeptModel(result.ok && (result.data as { ok?: unknown } | undefined)?.ok === true, result.data);
         const notAPlan = Boolean(opts.plan && !isPlanAnswer(result.data) && answerShowsAction(result.ok, result.data));
         if (notAPlan) {
           console.error(`Host ${opts.host}: ${notAPlanMessage(opts.host)}`);
@@ -314,19 +333,27 @@ export function launchCommand(depsOverride?: StatusDeps): Command {
           console.error(JSON.stringify(res.data, null, 2));
           return;
         }
+        const printAmbiguous = () => { for (const seat of res.data.ambiguousSeats ?? []) console.error(seat.message); };
         if (opts.plan && res.data.planOnly) {
           console.log("Plan only; no changes made.");
           printSnapshotSelection(res.data.snapshotSelection);
+          // Each target and the permission this launch will start it with (--json has the whole account).
+          if (res.data.targetNodes?.length) console.log("Targets:");
+          for (const target of res.data.targetNodes ?? []) {
+            console.log(`  ${target.logicalId}${target.permission?.summary ? `: ${target.permission.summary}` : ""}`);
+          }
           console.log(`Non-target effect: ${res.data.nonTargetEffects?.mode ?? "unavailable"}`);
           for (const node of res.data.nonTargetEffects?.affected ?? []) {
             const affected = node as { logicalId?: string; reason?: string };
             console.log(`  ${affected.logicalId ?? "unknown"}: ${affected.reason ?? "unspecified"}`);
           }
+          printAmbiguous();
           return;
         }
         // Hard failure (no per-seat result to render — e.g. rig_not_found): error + exit.
         if (!res.data.launched && !res.data.held && !res.data.alreadyRunning) {
           console.error(res.data.error ?? res.data.message ?? `Launch failed (HTTP ${res.status})`);
+          printAmbiguous();
           process.exitCode = 1;
           return;
         }
@@ -340,7 +367,10 @@ export function launchCommand(depsOverride?: StatusDeps): Command {
         const heldIds = (res.data.held ?? []).map((n) => `${n.logicalId} (${n.reason})`).join(", ");
         if (running.length) console.log(`Launched: ${running.map((n) => n.logicalId).join(", ")}`);
         if (heldIds) console.log(`Held: ${heldIds}`);
-        if (res.data.alreadyRunning?.length) console.log(`Already running: ${res.data.alreadyRunning.map((n) => n.logicalId).join(", ")}`);
+        // Launch saw only a live session not proved to be a bare shell: the pane is kept, and no agent is proven running there.
+        if (res.data.alreadyRunning?.length) {
+          console.log(`Not relaunched, live session (its agent isn't proven running): ${res.data.alreadyRunning.map((n) => n.logicalId).join(", ")}`);
+        }
         // OPR.0.4.3.28 correction — proceed-with-warning: print non-blocking launch warnings (e.g.
         // liveness_probe_unknown) WITHOUT setting a non-zero exit.
         for (const w of res.data.warnings ?? []) console.warn(`Warning: ${w}`);
@@ -354,6 +384,10 @@ export function launchCommand(depsOverride?: StatusDeps): Command {
         }
         if ((res.data as Record<string, unknown>).unmatchedIds && ((res.data as Record<string, unknown>).unmatchedIds as string[]).length > 0) {
           console.error(`Unmatched seats (not found): ${((res.data as Record<string, unknown>).unmatchedIds as string[]).join(", ")}`);
+          process.exitCode = 1;
+        }
+        if (res.data.ambiguousSeats?.length) {
+          printAmbiguous();
           process.exitCode = 1;
         }
         return;
@@ -378,8 +412,10 @@ export function launchCommand(depsOverride?: StatusDeps): Command {
       if (!(await resolveLocalRig())) return;
       const body: Record<string, unknown> = retryBody ?? {};
       if (opts.snapshotId) body.snapshotId = opts.snapshotId;
+      if (keepModel) body.keepModel = keepModel;
 
       const res = await client.post<LaunchResponse>(`/api/rigs/${encodeURIComponent(rigId)}/nodes/${encodeURIComponent(nodeRef)}/launch`, body, { timeoutMs: 120_000 });
+      reportUnkeptModel(res.status < 400 && res.data.ok === true, res.data);
       if (opts.json) {
         console.log(JSON.stringify(res.data, null, 2));
         if (res.status >= 400) process.exitCode = 1;
@@ -400,7 +436,7 @@ export function launchCommand(depsOverride?: StatusDeps): Command {
         for (const w of res.data.warnings ?? []) console.warn(`Warning: ${w}`);
       };
       if (res.data.code === "already_running" || (res.data.alreadyRunning && res.data.alreadyRunning.length > 0)) {
-        console.log(`Node ${logicalId} is already running in rig ${rigLabel} (not relaunched)`);
+        console.log(`Node ${logicalId} has a live session in rig ${rigLabel}, so it wasn't relaunched. Its agent isn't proven running.`);
         console.log(`For a fresh occupant: rig seat launch ${rigName ? `${logicalId}@${rigName}` : logicalId} --fresh --stop --reason "<why>"`);
         printLaunchWarnings();
         return;

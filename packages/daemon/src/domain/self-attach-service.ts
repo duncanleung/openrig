@@ -7,6 +7,8 @@ import type { PersistedEvent } from "./types.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import type { TranscriptStore } from "./transcript-store.js";
 import { startTmuxTranscriptCapture } from "./transcript-capture.js";
+import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
 
 export type SelfAttachSuccess = {
   ok: true;
@@ -35,6 +37,7 @@ export type SelfAttachFailureCode =
   | "invalid_member_name"
   | "runtime_required"
   | "runtime_mismatch"
+  | "tmux_server_mismatch"
   | "address_conflict";
 
 export type SelfAttachResult =
@@ -48,9 +51,11 @@ interface SelfAttachServiceDeps {
   sessionRegistry: SessionRegistry;
   eventBus: EventBus;
   tmuxAdapter?: TmuxAdapter;
+  verifyOmpAdoptedStorage?: (sessionName: string) => Promise<unknown>;
+  tmuxServer?: { socketPath?: string; mode: "inherit" | "isolated" };
   transcriptStore?: TranscriptStore;
   claudeContextProvisioner?: {
-    ensureContextCollector(binding: { cwd?: string | null; tmuxSession?: string | null }): void;
+    ensureContextCollector(binding: { nodeId?: string; cwd?: string | null; tmuxSession?: string | null }): void;
   };
   // OPR.0.4.3.28 B3 — the daemon's resolved activity url+token, echoed into the
   // self-attach RESPONSE env so the caller's shell (and any agent it starts)
@@ -88,11 +93,13 @@ interface TmuxAttachContext {
   tmuxSession: string;
   tmuxWindow?: string;
   tmuxPane?: string;
+  tmuxSocketPath?: string;
 }
 
 export type SelfAttachContext = ExternalCliAttachContext | TmuxAttachContext;
 
 export class SelfAttachService {
+  private readonly verifyOmpAdoptedStorage?: SelfAttachServiceDeps["verifyOmpAdoptedStorage"];
   readonly db: Database.Database;
   private rigRepo: RigRepository;
   private podRepo: PodRepository;
@@ -102,8 +109,10 @@ export class SelfAttachService {
   private transcriptStore: TranscriptStore | null;
   private claudeContextProvisioner: SelfAttachServiceDeps["claudeContextProvisioner"] | null;
   private activityEnv: { url?: string; token?: string };
+  private tmuxServer: SelfAttachServiceDeps["tmuxServer"];
 
   constructor(deps: SelfAttachServiceDeps) {
+    this.verifyOmpAdoptedStorage = deps.verifyOmpAdoptedStorage;
     if (deps.db !== deps.rigRepo.db) throw new Error("SelfAttachService: rigRepo must share the same db handle");
     if (deps.db !== deps.podRepo.db) throw new Error("SelfAttachService: podRepo must share the same db handle");
     if (deps.db !== deps.sessionRegistry.db) throw new Error("SelfAttachService: sessionRegistry must share the same db handle");
@@ -114,12 +123,15 @@ export class SelfAttachService {
     this.sessionRegistry = deps.sessionRegistry;
     this.eventBus = deps.eventBus;
     this.tmuxAdapter = deps.tmuxAdapter ?? null;
+    this.tmuxServer = deps.tmuxServer;
     this.transcriptStore = deps.transcriptStore ?? null;
     this.activityEnv = deps.activityEnv ?? {};
     this.claudeContextProvisioner = deps.claudeContextProvisioner ?? null;
   }
 
   async attachToNode(opts: AttachToNodeOptions): Promise<SelfAttachResult> {
+    const serverFailure = this.checkTmuxServer(opts.context);
+    if (serverFailure) return serverFailure;
     const rig = this.rigRepo.getRig(opts.rigId);
     if (!rig) {
       return { ok: false, code: "rig_not_found", error: "Target rig not found" };
@@ -151,11 +163,13 @@ export class SelfAttachService {
       runtime: node.runtime ?? opts.runtime,
       cwd: node.cwd ?? opts.cwd,
       displayName: opts.displayName,
-      context: this.resolveContext(node.logicalId, rig.rig.name, opts.displayName, opts.context),
+      context: this.resolveContext(node.id, node.logicalId, rig.rig.name, opts.displayName, opts.context),
     });
   }
 
   async attachToPod(opts: AttachToPodOptions): Promise<SelfAttachResult> {
+    const serverFailure = this.checkTmuxServer(opts.context);
+    if (serverFailure) return serverFailure;
     const rig = this.rigRepo.getRig(opts.rigId);
     if (!rig) {
       return { ok: false, code: "rig_not_found", error: "Target rig not found" };
@@ -192,14 +206,14 @@ export class SelfAttachService {
         nodeId: node.id,
         logicalId,
         displayName: opts.displayName,
-        context: this.resolveContext(logicalId, rig.rig.name, opts.displayName, opts.context),
+        context: this.resolveContext(node.id, logicalId, rig.rig.name, opts.displayName, opts.context),
       });
       return attached;
     });
 
     try {
       const result = attachTx();
-      this.maybeProvisionContextCollector(opts.runtime, opts.cwd, result.sessionName, result.attachmentType);
+      this.maybeProvisionContextCollector(result.nodeId, opts.runtime, opts.cwd, result.sessionName, result.attachmentType);
       await this.maybeStartTranscriptCapture(rig.rig.name, result.sessionName, result.attachmentType);
       this.eventBus.notifySubscribers(result.event);
       return this.toSuccess(result.nodeId, result.logicalId, result.sessionId, result.sessionName, result.attachmentType, runtime);
@@ -207,6 +221,16 @@ export class SelfAttachService {
       if (error instanceof SessionAddressConflict) return { ok: false, code: "address_conflict", error: error.message };
       return { ok: false, code: "duplicate_logical_id", error: (error as Error).message };
     }
+  }
+
+  private checkTmuxServer(context?: SelfAttachContext): SelfAttachResult | undefined {
+    const expected = this.tmuxServer?.socketPath;
+    if (this.tmuxServer?.mode !== "isolated" || !expected || context?.attachmentType !== "tmux") return;
+    const canonical = (file: string) => { try { return realpathSync(file); } catch { return resolve(file); } };
+    if (context.tmuxSocketPath && canonical(context.tmuxSocketPath) === canonical(expected)) return;
+    return { ok: false, code: "tmux_server_mismatch", error: context.tmuxSocketPath
+      ? "This shell uses a different tmux server. Open a shell on the server reported by rig terminal status before attaching it."
+      : "This instance uses an isolated tmux server. Update the CLI so attach --self can report this shell's socket." };
   }
 
   private async attachExistingNode(args: {
@@ -252,7 +276,11 @@ export class SelfAttachService {
     cwd?: string | null,
   ): Promise<SelfAttachResult> {
     try {
-      this.maybeProvisionContextCollector(runtime, cwd, result.sessionName, result.attachmentType);
+      if (runtime === "omp-tui" && result.attachmentType === "tmux") {
+        // The attachment already committed. Readiness retries this read-only verification if the pane is unavailable.
+        await this.verifyOmpAdoptedStorage?.(result.sessionName).catch(() => {});
+      }
+      this.maybeProvisionContextCollector(result.nodeId, runtime, cwd, result.sessionName, result.attachmentType);
       await this.maybeStartTranscriptCapture(rigName, result.sessionName, result.attachmentType);
       this.eventBus.notifySubscribers(result.event);
       return this.toSuccess(result.nodeId, result.logicalId, result.sessionId, result.sessionName, result.attachmentType, runtime);
@@ -313,6 +341,7 @@ export class SelfAttachService {
   }
 
   private resolveContext(
+    nodeId: string,
     logicalId: string,
     rigName: string,
     displayName?: string,
@@ -322,9 +351,16 @@ export class SelfAttachService {
       return context;
     }
     const explicit = context?.attachmentType === "external_cli" ? context.sessionName?.trim() : displayName?.trim();
+    let sessionName = `${logicalId.replace(/\./g, "-")}@${rigName}`;
+    if (explicit) {
+      // Release keeps history; an ordinary re-attach is not an identity repair.
+      const savedName = this.db.prepare("SELECT 1 FROM sessions WHERE node_id=? AND session_name=? LIMIT 1")
+        .get(nodeId, explicit);
+      sessionName = explicit.includes("@") || savedName ? explicit : `${explicit}@${rigName}`;
+    }
     return {
       attachmentType: "external_cli",
-      sessionName: explicit || `${logicalId.replace(/\./g, "-")}@${rigName}`,
+      sessionName,
     };
   }
 
@@ -338,6 +374,7 @@ export class SelfAttachService {
   }
 
   private maybeProvisionContextCollector(
+    nodeId: string,
     runtime: string | null | undefined,
     cwd: string | null | undefined,
     sessionName: string,
@@ -346,6 +383,7 @@ export class SelfAttachService {
     if (attachmentType !== "tmux" || runtime !== "claude-code") return;
     try {
       this.claudeContextProvisioner?.ensureContextCollector({
+        nodeId,
         cwd: cwd ?? undefined,
         tmuxSession: sessionName,
       });

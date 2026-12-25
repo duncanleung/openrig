@@ -64,7 +64,7 @@ function firstLine(text: string): string {
  *   message text but its file references stay in the touched-files
  *   inventory).
  *
- * R2 fix (per M2b R2 dispatch qitem-20260502011841-fb53d7fd): inspect
+ * R2 fix: inspect
  * nested content parts BEFORE discarding non-text. Previously dropped
  * tool_use / tool_result silently, leading to misleading all-zero
  * omittedCounts on real Claude transcripts where nearly every assistant
@@ -184,7 +184,7 @@ export function parseClaudeTranscript(content: string): StructuredTranscript {
   let messageCount = 0;
   // Claude transcripts don't have "compacted" records; field stays at 0.
 
-  for (const rawLine of content.split("\n")) {
+  for (const rawLine of content.replace(/^\uFEFF/, "").split("\n")) {
     if (!rawLine.trim()) continue;
     lineCount++;
 

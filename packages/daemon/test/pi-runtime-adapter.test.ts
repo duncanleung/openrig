@@ -13,8 +13,10 @@ import { OmpResumeAdapter } from "../src/adapters/omp-resume.js";
 import { OmpRuntimeAdapter } from "../src/adapters/omp-runtime-adapter.js";
 import {
   piSeatPaths, buildPiRunnerCommand, buildPiChildArgs, buildPiChildEnv,
+  PI_ENV_BASELINE_VARS,
   providerFromModel, parsePiRunnerState, buildPendingRunnerState, PI_RUNNER_READY_MARKER,
 } from "../src/adapters/pi-runner-protocol.js";
+import { SEAT_ENV_KEYS_VAR, SEAT_PROXY_CA_ENV_VARS } from "../src/domain/seat-env.js";
 
 const STATE_ROOT = "/openrig-home/state/pi";
 const RUNNER = "/daemon-dist/adapters/pi-runner.js";
@@ -42,6 +44,7 @@ function mockTmux(overrides?: {
     capturePaneContent: overrides?.capturePaneContent ?? vi.fn(async () => ""),
     hasSession: overrides?.hasSession ?? vi.fn(async () => true),
     getPaneCommand: overrides?.getPaneCommand ?? vi.fn(async () => "node"),
+    getSessionEnv: async (_session: string, key: string) => key === "OPENRIG_NODE_ID" ? "node-pi" : undefined,
     createSession: async () => ({ ok: true as const }),
     killSession: async () => ({ ok: true as const }),
     listSessions: async () => [],
@@ -253,6 +256,36 @@ describe("buildPiChildEnv — deny-by-default allowlist (BR-3)", () => {
     expect(env).not.toHaveProperty("ZAI_API_KEY");
     expect(env).not.toHaveProperty("KIMI_API_KEY");
   });
+
+  it("forwards proxy and CA baseline env vars when set, and omits them when unset", () => {
+    const proxyCaEnv = Object.fromEntries(SEAT_PROXY_CA_ENV_VARS.map((name, i) => [name, `proxy-ca-${i}`]));
+    const withVars = buildPiChildEnv({ ...source, ...proxyCaEnv }, { agentDir: "/a", sessionsDir: "/s" });
+    const withoutVars = buildPiChildEnv(source, { agentDir: "/a", sessionsDir: "/s" });
+    for (const name of SEAT_PROXY_CA_ENV_VARS) {
+      expect(PI_ENV_BASELINE_VARS).toContain(name);
+      expect(withVars[name]).toBe(proxyCaEnv[name]);
+      expect(withoutVars).not.toHaveProperty(name);
+    }
+  });
+
+  it("forwards valid declared seat env keys from OPENRIG_SEAT_ENV_KEYS without overriding isolation or leaking reserved vars", () => {
+    const env = buildPiChildEnv({
+      ...source,
+      [SEAT_ENV_KEYS_VAR]: "CUSTOM_VAR,DECLARED_UNSET,PI_CODING_AGENT_DIR,PI_CODING_AGENT_SESSION_DIR,OPENRIG_ACTIVITY_HOOK_TOKEN,TMUX,TMUX_PANE,bad-key",
+      CUSTOM_VAR: "seat-value",
+      PI_CODING_AGENT_DIR: "/override/agent",
+      PI_CODING_AGENT_SESSION_DIR: "/override/sessions",
+      TMUX: "/some/socket",
+      TMUX_PANE: "%1",
+      UNDECLARED_VAR: "stay-out",
+    }, { agentDir: "/seat/agent", sessionsDir: "/seat/sessions" });
+    expect(env.CUSTOM_VAR).toBe("seat-value");
+    expect(env.PI_CODING_AGENT_DIR).toBe("/seat/agent");
+    expect(env.PI_CODING_AGENT_SESSION_DIR).toBe("/seat/sessions");
+    for (const absent of ["DECLARED_UNSET", "UNDECLARED_VAR", "OPENRIG_ACTIVITY_HOOK_TOKEN", "TMUX", "TMUX_PANE", SEAT_ENV_KEYS_VAR]) {
+      expect(env).not.toHaveProperty(absent);
+    }
+  });
 });
 
 // ── PiRuntimeAdapter ─────────────────────────────────────────────────────────
@@ -279,7 +312,7 @@ describe("PiRuntimeAdapter.launchHarness", () => {
     expect(fs.dirs.has(piSeatPaths(STATE_ROOT, SESSION).sessionsDir)).toBe(true);
   });
 
-  it("passes the seat's effort as --thinking for Pi; no effort => no flag; OMP never", async () => {
+  it("passes the seat's effort as --thinking for Pi and OMP only when selected", async () => {
     const run = async (Adapter: typeof PiRuntimeAdapter, effort?: string) => {
       const fs = memFs();
       const sendShellCommand = vi.fn(async (_t: string, text: string) => {
@@ -292,7 +325,8 @@ describe("PiRuntimeAdapter.launchHarness", () => {
     };
     expect(await run(PiRuntimeAdapter, "high")).toContain("--model 'zai/glm-5.2' --thinking 'high'");
     expect(await run(PiRuntimeAdapter)).not.toContain("--thinking");
-    expect(await run(OmpRuntimeAdapter as never, "high")).not.toContain("--thinking");
+    expect(await run(OmpRuntimeAdapter as never, "medium")).toContain("--thinking 'medium'");
+    expect(await run(OmpRuntimeAdapter as never)).not.toContain("--thinking");
   });
 
   it("OPR.0.7.0.2: --usage-facts only while usage.pi_cost_facts is on, read at each launch; off by default", async () => {
@@ -514,7 +548,7 @@ describe("PiResumeAdapter", () => {
     expect(result).toEqual({ ok: true, appliedLaunch: PI_FLOOR_EFFECT });
   });
 
-  it("resume passes effort as --thinking for Pi; none without; OMP never", async () => {
+  it("resume passes effort as --thinking for Pi and OMP only when selected", async () => {
     const run = async (make: (fs: ReturnType<typeof memFs>, tmux: TmuxAdapter) => PiResumeAdapter, type: string, effort?: string | null) => {
       const fs = memFs({ [SESSION_FILE]: "jsonl" });
       const sendShellCommand = vi.fn(async (_t: string, text: string) => {
@@ -530,7 +564,8 @@ describe("PiResumeAdapter", () => {
     expect(await run(resumeAdapter, "pi_session_file", "high")).toContain("--model 'zai/glm' --thinking 'high' --session");
     expect(await run(resumeAdapter, "pi_session_file")).not.toContain("--thinking");
     expect(await run(resumeAdapter, "pi_session_file", null)).not.toContain("--thinking");
-    expect(await run(omp, "omp_session_file", "high")).not.toContain("--thinking");
+    expect(await run(omp, "omp_session_file", "medium")).toContain("--thinking 'medium' --session");
+    expect(await run(omp, "omp_session_file")).not.toContain("--thinking");
   });
 
   it("fails honestly when the runner reports a DIFFERENT session file than requested", async () => {
@@ -763,5 +798,546 @@ describe("durable catch-up cursor survives launch-attempt resets", () => {
     } finally {
       delete process.env.OPENRIG_YOLO;
     }
+  });
+});
+
+// #875 direction 2: Pi loads its agent folder's AGENTS.md before the repository's (Quality's native run on Pi 1.0.1), so a
+// Pi seat's managed guidance goes there and the person's tracked repository AGENTS.md is never written.
+describe("a Pi seat's managed guidance goes to its own agent folder (#875)", () => {
+  const AGENT_FILE = nodePath.join(piSeatPaths(STATE_ROOT, SESSION).agentDir, "AGENTS.md");
+  const seat = { tmuxSession: SESSION, cwd: "/work" } as never;
+
+  it("chooses the seat's agent-folder AGENTS.md, and nothing without a session", () => {
+    const adapter = adapterWith(memFs(), mockTmux());
+    expect(adapter.guidanceFileFor(seat)).toEqual({ file: AGENT_FILE });
+    expect(adapter.guidanceFileFor({ tmuxSession: null, cwd: "/work" } as never)).toEqual({ file: null });
+  });
+
+  it.each([
+    ["the agent AGENTS.md is a symlink", AGENT_FILE, { link: true, nlink: 1 }],
+    ["the agent AGENTS.md is a hard link", AGENT_FILE, { link: false, nlink: 2 }],
+    ["the agent folder is a symlink", piSeatPaths(STATE_ROOT, SESSION).agentDir, { link: true, nlink: 1 }],
+  ])("keeps the repository file when %s, which other sessions could read, and says so", (_case, linked, info) => {
+    const fs = { ...memFs(), linkInfo: (p: string) => (p === linked ? info : null) };
+    const chosen = adapterWith(fs, mockTmux()).guidanceFileFor(seat);
+    expect(chosen.file).toBeNull();
+    expect(chosen.note).toMatch(/repository AGENTS\.md/);
+  });
+
+  it("merges startup guidance and projected guidance into the chosen file, creating its folder, and never the repository AGENTS.md", async () => {
+    const fs = memFs({ "/spec/SOP.md": "How work flows here.", "/spec/culture.md": "Team culture." });
+    const adapter = adapterWith(fs, mockTmux());
+    const binding = { tmuxSession: SESSION, cwd: "/work", guidanceFile: AGENT_FILE } as never;
+    const delivered = await adapter.deliverStartup([{ path: "SOP.md", absolutePath: "/spec/SOP.md", ownerRoot: "/spec",
+      deliveryHint: "guidance_merge", required: true, appliesOn: ["fresh_start"] }], binding);
+    expect(delivered.failed).toEqual([]);
+    const projected = await adapter.project({ runtime: "pi", cwd: "/work", entries: [{ effectiveId: "culture", category: "guidance",
+      mergeStrategy: "managed_block", absolutePath: "/spec/culture.md", classification: "safe_projection" }],
+      startup: { files: [], actions: [] }, conflicts: [], noOps: [], diagnostics: [] } as never, binding);
+    expect(projected.failed).toEqual([]);
+    expect(fs.files[AGENT_FILE]).toContain("How work flows here.");
+    expect(fs.files[AGENT_FILE]).toContain("Team culture.");
+    expect(fs.dirs.has(nodePath.dirname(AGENT_FILE))).toBe(true);
+    expect("/work/AGENTS.md" in fs.files).toBe(false);
+  });
+
+  it("a binding with no chosen file (a restore from an older snapshot) still merges into the repository AGENTS.md", async () => {
+    const fs = memFs({ "/spec/SOP.md": "How work flows here." });
+    await adapterWith(fs, mockTmux()).deliverStartup([{ path: "SOP.md", absolutePath: "/spec/SOP.md", ownerRoot: "/spec",
+      deliveryHint: "guidance_merge", required: true, appliesOn: ["fresh_start"] }], { tmuxSession: SESSION, cwd: "/work", guidanceFile: null } as never);
+    expect(fs.files["/work/AGENTS.md"]).toContain("How work flows here.");
+    expect(AGENT_FILE in fs.files).toBe(false);
+  });
+
+  it("an OMP seat keeps the repository file: nothing has shown OMP loads its agent folder's AGENTS.md", () => {
+    const omp = new OmpRuntimeAdapter({ tmux: mockTmux(), fsOps: memFs(), stateRoot: STATE_ROOT, runnerEntryPath: RUNNER });
+    expect(omp.guidanceFileFor(seat)).toEqual({ file: null });
+  });
+});
+
+// #2432 X-F2: a restore's recorded agent file that became a link after its launch gets nothing written through it.
+describe("a Pi seat's recorded guidance file that has since become a link (#2432)", () => {
+  const AGENT_FILE = nodePath.join(piSeatPaths(STATE_ROOT, SESSION).agentDir, "AGENTS.md");
+  it("writes no guidance through it or into the repository AGENTS.md, and says why", async () => {
+    const fs = { ...memFs({ "/spec/SOP.md": "How work flows here." }), linkInfo: (p: string) => (p === AGENT_FILE ? { link: true, nlink: 1 } : null) };
+    const result = await adapterWith(fs, mockTmux()).deliverStartup([{ path: "SOP.md", absolutePath: "/spec/SOP.md", ownerRoot: "/spec",
+      deliveryHint: "guidance_merge", required: true, appliesOn: ["restore"] }], { tmuxSession: SESSION, cwd: "/work", guidanceFile: AGENT_FILE } as never);
+    expect(AGENT_FILE in fs.files).toBe(false);
+    expect("/work/AGENTS.md" in fs.files).toBe(false);
+    expect(result.warnings?.join("\n")).toMatch(/now a link/);
+  });
+});
+
+describe("PiRuntimeAdapter and PiResumeAdapter launch_wrapper", () => {
+  const statePath = piSeatPaths(STATE_ROOT, SESSION).runnerStatePath;
+
+  it.each(["fresh", "resume", "fork"] as const)("PiRuntimeAdapter %s resolves launchWrapper on seatLaunchEnvironment, passes --launch-wrapper-arg tokens to runner, and omits launchWrapper from shell command()", async mode => {
+    const fs = memFs({ [SESSION_FILE]: "jsonl" });
+    const commandCalls: Array<{ session: string; cmd: string; target: unknown }> = [];
+    const resolveLaunchWrapper = vi.fn((w: readonly string[]) => [`/resolved/bin/${w[0]}`, ...w.slice(1)]);
+    const seatLaunchEnvironment = {
+      accountHome: () => undefined,
+      resolveLaunchWrapper,
+      command: vi.fn(async (session: string, cmd: string, target: unknown) => {
+        commandCalls.push({ session, cmd, target });
+        return `/usr/bin/env 'OPENRIG_RUNTIME=pi' ${cmd}`;
+      }),
+    } as never;
+    const sendShellCommand = vi.fn(async (_t: string, text: string) => {
+      const childFile = mode === "fork" ? `${STATE_ROOT}/${SESSION}/sessions/forked_child.jsonl` : SESSION_FILE;
+      fs.files[statePath] = readyState(childFile, launchIdFrom(text));
+      return { ok: true as const };
+    });
+    const adapter = new PiRuntimeAdapter({
+      tmux: mockTmux({ sendShellCommand }),
+      seatLaunchEnvironment,
+      fsOps: fs,
+      stateRoot: STATE_ROOT,
+      runnerEntryPath: RUNNER,
+      sleep: async () => {},
+    });
+    const wrapper = ["my-wrapper", "arg 1", "--leading", "", "--"];
+    const result = await adapter.launchHarness(
+      { tmuxSession: SESSION, nodeId: "node-pi", launchGeneration: "gen-1", cwd: "/work", model: "zai/glm-5.2", launchWrapper: wrapper } as never,
+      {
+        name: SESSION,
+        ...(mode === "resume" ? { resumeToken: SESSION_FILE } : {}),
+        ...(mode === "fork" ? { forkSource: { kind: "native_id", value: SESSION_FILE } } : {}),
+      },
+    );
+    expect(result.ok).toBe(true);
+    expect(resolveLaunchWrapper).toHaveBeenCalledWith(wrapper);
+    expect(commandCalls).toHaveLength(1);
+    expect(commandCalls[0]!.target).toEqual({
+      nodeId: "node-pi",
+      generation: "gen-1",
+      runtime: "pi",
+    });
+    expect(sendShellCommand.mock.calls[0]![1]).toContain(
+      "node '/daemon-dist/adapters/pi-runner.js'",
+    );
+    expect(sendShellCommand.mock.calls[0]![1]).toContain(
+      "--launch-wrapper-arg '/resolved/bin/my-wrapper' --launch-wrapper-arg 'arg 1' --launch-wrapper-arg '--leading' --launch-wrapper-arg '' --launch-wrapper-arg '--'",
+    );
+  });
+
+  it("PiRuntimeAdapter refuses selected launchWrapper when seatLaunchEnvironment is absent, runtime is omp, or resolveLaunchWrapper fails (before writing pending sidecar)", async () => {
+    const fs = memFs();
+    const sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+    const piWithoutEnv = new PiRuntimeAdapter({
+      tmux: mockTmux({ sendShellCommand }),
+      fsOps: fs,
+      stateRoot: STATE_ROOT,
+      runnerEntryPath: RUNNER,
+      sleep: async () => {},
+    });
+    const res1 = await piWithoutEnv.launchHarness(
+      { tmuxSession: SESSION, cwd: "/work", launchWrapper: ["my-wrapper", "--"] } as never,
+      { name: SESSION },
+    );
+    expect(res1).toEqual({ ok: false, error: "launch_wrapper support unavailable; no agent started." });
+    expect(sendShellCommand).not.toHaveBeenCalled();
+    expect(statePath in fs.files).toBe(false);
+
+    const ompWithEnv = new OmpRuntimeAdapter({
+      tmux: mockTmux({ sendShellCommand }),
+      seatLaunchEnvironment: {
+        resolveLaunchWrapper: vi.fn((w: readonly string[]) => [...w]),
+        command: vi.fn(async (_s: string, cmd: string) => cmd),
+      } as never,
+      fsOps: fs,
+      stateRoot: STATE_ROOT,
+      runnerEntryPath: RUNNER,
+      sleep: async () => {},
+    });
+    const res2 = await ompWithEnv.launchHarness(
+      { tmuxSession: SESSION, cwd: "/work", launchWrapper: ["my-wrapper", "--"] } as never,
+      { name: SESSION },
+    );
+    expect(res2).toEqual({ ok: false, error: "launch_wrapper support unavailable; no agent started." });
+    expect(sendShellCommand).not.toHaveBeenCalled();
+    expect(statePath in fs.files).toBe(false);
+
+    const failingCommand = vi.fn(async (_s: string, cmd: string) => cmd);
+    const piWithFailingResolve = new PiRuntimeAdapter({
+      tmux: mockTmux({ sendShellCommand }),
+      seatLaunchEnvironment: {
+        resolveLaunchWrapper: vi.fn(() => { throw new Error("PATH=/secret/token missing wrapper"); }),
+        command: failingCommand,
+      } as never,
+      fsOps: fs,
+      stateRoot: STATE_ROOT,
+      runnerEntryPath: RUNNER,
+      sleep: async () => {},
+    });
+    const res3 = await piWithFailingResolve.launchHarness(
+      { tmuxSession: SESSION, cwd: "/work", launchWrapper: ["missing-wrapper", "--"] } as never,
+      { name: SESSION },
+    );
+    expect(res3).toEqual({ ok: false, error: "launch_wrapper unavailable; no agent started." });
+    expect(JSON.stringify(res3)).not.toContain("/secret/token");
+    expect(failingCommand).not.toHaveBeenCalled();
+    expect(sendShellCommand).not.toHaveBeenCalled();
+    expect(statePath in fs.files).toBe(false);
+  });
+
+  it("PiRuntimeAdapter retains launch_path_too_long bare runner retry when wrapped because the raw runner command carries the exact same --launch-wrapper-arg flags", async () => {
+    const seatLaunchEnvironment = {
+      accountHome: () => undefined,
+      resolveLaunchWrapper: vi.fn((w: readonly string[]) => [`/abs/bin/${w[0]}`, ...w.slice(1)]),
+      command: vi.fn(async (_s: string, cmd: string) => `/usr/bin/env 'OPENRIG_RUNTIME=pi' ${cmd}`),
+    } as never;
+
+    const fs = memFs();
+    let wrappedCalls = 0;
+    const wrappedSend = vi.fn(async (_t: string, text: string): Promise<TmuxResult> => {
+      if (++wrappedCalls === 1) return { ok: false, code: "launch_path_too_long", message: "staged script path too long" };
+      fs.files[statePath] = readyState(SESSION_FILE, launchIdFrom(text));
+      return { ok: true };
+    });
+    const wrappedAdapter = new PiRuntimeAdapter({
+      tmux: mockTmux({ sendShellCommand: wrappedSend }),
+      seatLaunchEnvironment,
+      fsOps: fs,
+      stateRoot: STATE_ROOT,
+      runnerEntryPath: RUNNER,
+      sleep: async () => {},
+    });
+    const wrappedRes = await wrappedAdapter.launchHarness(
+      { tmuxSession: SESSION, cwd: "/work", launchWrapper: ["wrapper", "--flag", "--"] } as never,
+      { name: SESSION },
+    );
+    expect(wrappedRes.ok).toBe(true);
+    expect(wrappedSend).toHaveBeenCalledTimes(2);
+    const expectedFlags = "--launch-wrapper-arg '/abs/bin/wrapper' --launch-wrapper-arg '--flag' --launch-wrapper-arg '--'";
+    expect(wrappedSend.mock.calls[0]![1]).toContain(expectedFlags);
+    expect(wrappedSend.mock.calls[1]![1]).toMatch(/^node '/);
+    expect(wrappedSend.mock.calls[1]![1]).toContain(expectedFlags);
+
+    // Unwrapped (including empty array []): still retries bare cmd on launch_path_too_long without wrapper flags
+    const unwrappedFs = memFs();
+    let calls = 0;
+    const unwrappedSend = vi.fn(async (_t: string, text: string): Promise<TmuxResult> => {
+      if (++calls === 1) return { ok: false, code: "launch_path_too_long", message: "staged script path too long" };
+      unwrappedFs.files[statePath] = readyState(SESSION_FILE, launchIdFrom(text));
+      return { ok: true };
+    });
+    const unwrappedAdapter = new PiRuntimeAdapter({
+      tmux: mockTmux({ sendShellCommand: unwrappedSend }),
+      seatLaunchEnvironment,
+      fsOps: unwrappedFs,
+      stateRoot: STATE_ROOT,
+      runnerEntryPath: RUNNER,
+      sleep: async () => {},
+    });
+    const unwrappedRes = await unwrappedAdapter.launchHarness(
+      { tmuxSession: SESSION, cwd: "/work", launchWrapper: [] } as never,
+      { name: SESSION },
+    );
+    expect(unwrappedRes.ok).toBe(true);
+    expect(unwrappedSend).toHaveBeenCalledTimes(2);
+    expect(unwrappedSend.mock.calls[1]![1]).toMatch(/^node '/);
+    expect(unwrappedSend.mock.calls[1]![1]).not.toContain("--launch-wrapper-arg");
+  });
+
+  it("PiResumeAdapter resolves launchWrapper before pending sidecar write, passes --launch-wrapper-arg tokens to runner without passing launchWrapper to command(), and retains launch_path_too_long retry with identical flags", async () => {
+    const fs = memFs({ [SESSION_FILE]: "jsonl" });
+    const commandCalls: Array<{ session: string; cmd: string; target: unknown }> = [];
+    const resolveLaunchWrapper = vi.fn((w: readonly string[]) => [`/abs/bin/${w[0]}`, ...w.slice(1)]);
+    const seatLaunchEnvironment = {
+      accountHome: () => undefined,
+      resolveLaunchWrapper,
+      command: vi.fn(async (session: string, cmd: string, target: unknown) => {
+        commandCalls.push({ session, cmd, target });
+        return `/usr/bin/env ${cmd}`;
+      }),
+    } as never;
+    const sendShellCommand = vi.fn(async (_t: string, text: string) => {
+      fs.files[statePath] = readyState(SESSION_FILE, launchIdFrom(text));
+      return { ok: true as const };
+    });
+    const resumeAdapter = new PiResumeAdapter(
+      mockTmux({ sendShellCommand }),
+      fs,
+      { stateRoot: STATE_ROOT, runnerEntryPath: RUNNER },
+      { seatLaunchEnvironment, pollMs: 1, maxWaitMs: 5, sleep: async () => {} },
+    );
+
+    const wrapper = ["my-wrapper", "--opt", "--"];
+    const okRes = await resumeAdapter.resume(SESSION, "pi_session_file", SESSION_FILE, "/work", "zai/glm-5.2", "full_bypass", "high", wrapper);
+    expect(okRes.ok).toBe(true);
+    expect(resolveLaunchWrapper).toHaveBeenCalledWith(wrapper);
+    expect(commandCalls).toEqual([{
+      session: SESSION,
+      cmd: expect.stringContaining("--approve --model 'zai/glm-5.2' --thinking 'high' --session"),
+      target: { runtime: "pi", nodeId: "node-pi", accountHome: undefined },
+    }]);
+    const expectedFlags = "--launch-wrapper-arg '/abs/bin/my-wrapper' --launch-wrapper-arg '--opt' --launch-wrapper-arg '--'";
+    expect(sendShellCommand.mock.calls[0]![1]).toContain("node '/daemon-dist/adapters/pi-runner.js'");
+    expect(sendShellCommand.mock.calls[0]![1]).toContain(expectedFlags);
+
+    // Without seatLaunchEnvironment -> refused before sendShellCommand or sidecar write
+    const noEnvFs = memFs({ [SESSION_FILE]: "jsonl" });
+    const noEnvSend = vi.fn(async () => ({ ok: true as const }));
+    const noEnvAdapter = new PiResumeAdapter(
+      mockTmux({ sendShellCommand: noEnvSend }),
+      noEnvFs,
+      { stateRoot: STATE_ROOT, runnerEntryPath: RUNNER },
+      { pollMs: 1, maxWaitMs: 5, sleep: async () => {} },
+    );
+    const noEnvRes = await noEnvAdapter.resume(SESSION, "pi_session_file", SESSION_FILE, "/work", undefined, undefined, undefined, wrapper);
+    expect(noEnvRes).toEqual({ ok: false, code: "resume_failed", message: "launch_wrapper support unavailable; no agent started." });
+    expect(noEnvSend).not.toHaveBeenCalled();
+    expect(statePath in noEnvFs).toBe(false);
+
+    // resolveLaunchWrapper throwing -> sanitized refusal before pending sidecar write
+    const failResolveFs = memFs({ [SESSION_FILE]: "jsonl" });
+    const failResolveSend = vi.fn(async () => ({ ok: true as const }));
+    const failResolveAdapter = new PiResumeAdapter(
+      mockTmux({ sendShellCommand: failResolveSend }),
+      failResolveFs,
+      { stateRoot: STATE_ROOT, runnerEntryPath: RUNNER },
+      {
+        seatLaunchEnvironment: {
+          resolveLaunchWrapper: vi.fn(() => { throw new Error("secret-path-value"); }),
+          command: vi.fn(async (_s: string, cmd: string) => cmd),
+        } as never,
+        pollMs: 1, maxWaitMs: 5, sleep: async () => {},
+      },
+    );
+    const failResolveRes = await failResolveAdapter.resume(SESSION, "pi_session_file", SESSION_FILE, "/work", undefined, undefined, undefined, wrapper);
+    expect(failResolveRes).toEqual({ ok: false, code: "resume_failed", message: "launch_wrapper unavailable; no agent started." });
+    expect(failResolveSend).not.toHaveBeenCalled();
+    expect(statePath in failResolveFs.files).toBe(false);
+
+    // launch_path_too_long when wrapped -> retries raw runner command with exact same wrapper flags
+    const tooLongFs = memFs({ [SESSION_FILE]: "jsonl" });
+    let tooLongCalls = 0;
+    const tooLongSend = vi.fn(async (_t: string, text: string): Promise<TmuxResult> => {
+      if (++tooLongCalls === 1) return { ok: false, code: "launch_path_too_long", message: "too long" };
+      tooLongFs.files[statePath] = readyState(SESSION_FILE, launchIdFrom(text));
+      return { ok: true };
+    });
+    const tooLongAdapter = new PiResumeAdapter(
+      mockTmux({ sendShellCommand: tooLongSend }),
+      tooLongFs,
+      { stateRoot: STATE_ROOT, runnerEntryPath: RUNNER },
+      { seatLaunchEnvironment, pollMs: 1, maxWaitMs: 5, sleep: async () => {} },
+    );
+    const tooLongRes = await tooLongAdapter.resume(SESSION, "pi_session_file", SESSION_FILE, "/work", undefined, undefined, undefined, wrapper);
+    expect(tooLongRes.ok).toBe(true);
+    expect(tooLongSend).toHaveBeenCalledTimes(2);
+    expect(tooLongSend.mock.calls[0]![1]).toContain(expectedFlags);
+    expect(tooLongSend.mock.calls[1]![1]).toMatch(/^node '/);
+    expect(tooLongSend.mock.calls[1]![1]).toContain(expectedFlags);
+  });
+});
+
+it.each(["selected", "cleared"])("does not bypass a %s Pi account when a wrapped launch cannot be staged", async selection => {
+  const fs = memFs();
+  const accountHome = selection === "cleared" ? null : "/accounts/pi";
+  const sendShellCommand = vi.fn(async (): Promise<TmuxResult> => ({ ok: false, code: "launch_path_too_long", message: "fixture bound" }));
+  const command = vi.fn(async (_session: string, cmd: string) => `/usr/bin/env ${cmd}`);
+  const adapter = new PiRuntimeAdapter({
+    tmux: mockTmux({ sendShellCommand }), fsOps: fs, stateRoot: STATE_ROOT, runnerEntryPath: RUNNER,
+    seatLaunchEnvironment: {
+      accountHome: () => "/accounts/previous", resolveLaunchWrapper: () => ["/wrapper", "--"], command,
+    } as never,
+  });
+  const result = await adapter.launchHarness({ tmuxSession: SESSION, nodeId: "node-pi", cwd: "/work", accountHome, launchWrapper: ["wrapper", "--"] } as never, { name: SESSION });
+  expect(result.ok).toBe(false);
+  expect(command.mock.calls[0]).toEqual([SESSION, expect.stringContaining("--launch-wrapper-arg '/wrapper'"), expect.objectContaining({ accountHome })]);
+  expect(sendShellCommand).toHaveBeenCalledTimes(1);
+});
+
+it("stages a Pi account successor with canonical identity and a separate state directory", async () => {
+  const fs = memFs();
+  const predecessorPath = piSeatPaths(STATE_ROOT, SESSION).runnerStatePath;
+  fs.files[predecessorPath] = readyState(SESSION_FILE, "old-launch");
+  const stagedRoot = `${STATE_ROOT}/account-switches/new-generation`;
+  const stagedPath = piSeatPaths(stagedRoot, SESSION).runnerStatePath;
+  const token = `${stagedRoot}/${SESSION}/sessions/new.jsonl`;
+  const sendShellCommand = vi.fn(async (target: string, text: string) => {
+    expect(target).toBe("staging-pane");
+    expect(text).toContain(`--session-name '${SESSION}' --state-root '${stagedRoot}'`);
+    fs.files[stagedPath] = readyState(token, launchIdFrom(text));
+    return { ok: true as const };
+  });
+  const adapter = new PiRuntimeAdapter({ tmux: mockTmux({ sendShellCommand }), fsOps: fs, stateRoot: STATE_ROOT, runnerEntryPath: RUNNER });
+  const binding = { tmuxSession: "staging-pane", launchGeneration: "new-generation", cwd: "/work", runtimeSwitchFrom: { runtime: "pi", session: SESSION, pane: "%0", generation: "old-generation" } } as never;
+  expect(await adapter.launchHarness(binding, { name: SESSION })).toMatchObject({ ok: true, resumeToken: token });
+  expect(await adapter.checkReady(binding)).toMatchObject({ ready: true });
+  expect(fs.files[predecessorPath]).toBe(readyState(SESSION_FILE, "old-launch"));
+});
+
+describe("run grant at the actual Pi dispatch", () => {
+  it.each([true, false])("uses the actual attempt, activates at dispatch, and finalizes readiness=%s", async ready => {
+    const fs = memFs();
+    const statePath = piSeatPaths(STATE_ROOT, SESSION).runnerStatePath;
+    const calls: string[] = [];
+    const finish = vi.fn(async (ok: boolean) => { calls.push(`finish:${ok}`); });
+    const runnerGrants = vi.fn(async (_binding, runtime, runId, runner) => {
+      expect([runtime, runId, runner]).toEqual(["pi", "attempt-bound", 0]);
+      calls.push("issued");
+      return { grantId: "test-grant", generation: "generation", wrap: (command: string) => `private-wrapper ${command}`, dispatched: () => { calls.push("dispatched"); }, finish };
+    });
+    const sendShellCommand = vi.fn(async (_target: string, command: string) => {
+      expect(command).toContain("private-wrapper");
+      expect(command).toContain("--launch-id 'attempt-bound'");
+      if (ready) fs.files[statePath] = readyState(SESSION_FILE, "attempt-bound");
+      return { ok: true as const };
+    });
+    const adapter = new PiRuntimeAdapter({ tmux: mockTmux({ sendShellCommand }), fsOps: fs, stateRoot: STATE_ROOT,
+      runnerEntryPath: RUNNER, runnerGrants, newLaunchId: () => "attempt-bound", sleep: async () => {} });
+    const result = await adapter.launchHarness({ tmuxSession: SESSION, cwd: "/work" } as never, { name: SESSION });
+    expect(result.ok).toBe(ready);
+    expect(calls).toEqual(["issued", "dispatched", `finish:${ready}`]);
+    expect(runnerGrants).toHaveBeenCalledOnce();
+  });
+});
+
+it("keeps the run grant and its private transfer keys out of native Pi/tools", () => {
+  const child = buildPiChildEnv({ PATH: "/bin", OPENRIG_ACTIVITY_HOOK_TOKEN: "oag_private",
+    OPENRIG_RUN_ID: "actual-run", OPENRIG_RUN_GRANT_TEST: "oag_private", OPENRIG_NODE_ID: "seat" },
+    { agentDir: "/agent", sessionsDir: "/sessions" });
+  expect(child.OPENRIG_NODE_ID).toBe("seat");
+  expect(JSON.stringify(child)).not.toContain("oag_private");
+  expect(child).not.toHaveProperty("OPENRIG_RUN_ID");
+});
+
+describe("direct Pi resume run authority", () => {
+  it("resumes unbound when Core cannot resolve the restored grant binding", async () => {
+    const fs = memFs({ [SESSION_FILE]: "history" });
+    const sendShellCommand = vi.fn(async () => {
+      fs.files[piSeatPaths(STATE_ROOT, SESSION).runnerStatePath] = readyState(SESSION_FILE, "restored");
+      return { ok: true as const };
+    });
+    const adapter = new PiResumeAdapter(mockTmux({ sendShellCommand }), fs,
+      { stateRoot: STATE_ROOT, runnerEntryPath: RUNNER }, { runnerGrant: async () => { throw new Error("no Core binding"); },
+        newLaunchId: () => "restored", sleep: async () => {}, maxWaitMs: 1 });
+    expect(await adapter.resume(SESSION, "pi_session_file", SESSION_FILE, "/work")).toMatchObject({ ok: true });
+    expect(sendShellCommand).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])("uses its actual new attempt and finishes exact authority, ready=%s", async ready => {
+    const fs = memFs({ [SESSION_FILE]: "history" });
+    const statePath = piSeatPaths(STATE_ROOT, SESSION).runnerStatePath;
+    const dispatched = vi.fn(), finish = vi.fn(async (_ok: boolean) => {});
+    const runnerGrant = vi.fn(async (_session: string, _runId: string, _cwd: string) => ({ grantId: "resume-grant", generation: "generation",
+      wrap: (command: string) => `private-resume ${command}`, dispatched, finish }));
+    const sendShellCommand = vi.fn(async () => {
+      if (ready) fs.files[statePath] = readyState(SESSION_FILE, "resume-attempt");
+      return { ok: true as const };
+    });
+    const adapter = new PiResumeAdapter(mockTmux({ sendShellCommand }), fs, { stateRoot: STATE_ROOT, runnerEntryPath: RUNNER },
+      { runnerGrant, newLaunchId: () => "resume-attempt", maxWaitMs: 1, pollMs: 1, sleep: async () => {} });
+    const result = await adapter.resume(SESSION, "pi_session_file", SESSION_FILE, "/work");
+    expect(result.ok).toBe(ready);
+    expect(runnerGrant).toHaveBeenCalledWith(SESSION, "resume-attempt", "/work");
+    expect(sendShellCommand.mock.calls[0]?.[1]).toContain("private-resume");
+    expect(dispatched).toHaveBeenCalledOnce();
+    expect(finish).toHaveBeenCalledWith(ready);
+  });
+});
+
+
+
+describe("optional run authority preserves existing native dispatch", () => {
+  it.each(["launch", "resume"] as const)("%s continues unbound when grant setup fails", async owner => {
+    const fs = memFs({ [SESSION_FILE]: "history" });
+    const sendShellCommand = vi.fn(async (_target: string, command: string) => {
+      fs.files[piSeatPaths(STATE_ROOT, SESSION).runnerStatePath] = readyState(SESSION_FILE, "maintainer-attempt");
+      return { ok: true as const };
+    });
+    const issue = async () => { throw new Error("missing anchor, PID, generation or restore binding"); };
+    const tmux = mockTmux({ sendShellCommand });
+    const result = owner === "launch"
+      ? await new PiRuntimeAdapter({ tmux, fsOps: fs, stateRoot: STATE_ROOT, runnerEntryPath: RUNNER, runnerGrants: issue, newLaunchId: () => "maintainer-attempt", sleep: async () => {} }).launchHarness({ tmuxSession: SESSION, cwd: "/work" } as never, { name: SESSION })
+      : await new PiResumeAdapter(tmux, fs, { stateRoot: STATE_ROOT, runnerEntryPath: RUNNER }, { runnerGrant: issue, newLaunchId: () => "maintainer-attempt", sleep: async () => {}, maxWaitMs: 1, pollMs: 1 }).resume(SESSION, "pi_session_file", SESSION_FILE, "/work");
+    expect(result.ok).toBe(true);
+    expect(sendShellCommand).toHaveBeenCalledOnce();
+    expect(sendShellCommand.mock.calls[0]![1]).not.toContain("OPENRIG_RUN_ID=");
+    expect(result).not.toHaveProperty("activityGrantId");
+  });
+
+  it.each([["launch", false, true], ["resume", false, true], ["launch", true, true], ["resume", true, true], ["launch", false, false], ["resume", false, false]] as const)("%s preserves dispatch truth when optional activation fails, cleanup failure=%s, ready=%s", async (owner, cleanupFails, ready) => {
+    const fs = memFs({ [SESSION_FILE]: "history" });
+    const finish = vi.fn(async () => { if (cleanupFails) throw new Error("cleanup unreadable"); });
+    const issue = async () => ({ grantId: "failed-activation", generation: "g", wrap: (s: string) => s,
+      dispatched: () => { throw new Error("activation unreadable after send"); }, finish });
+    const sendShellCommand = vi.fn(async (_target: string, command: string) => {
+      if (ready) fs.files[piSeatPaths(STATE_ROOT, SESSION).runnerStatePath] = readyState(SESSION_FILE, "maintainer-attempt");
+      return { ok: true as const };
+    });
+    const tmux = mockTmux({ sendShellCommand });
+    const result = owner === "launch"
+      ? await new PiRuntimeAdapter({ tmux, fsOps: fs, stateRoot: STATE_ROOT, runnerEntryPath: RUNNER, runnerGrants: issue, newLaunchId: () => "maintainer-attempt", sleep: async () => {} }).launchHarness({ tmuxSession: SESSION, cwd: "/work" } as never, { name: SESSION })
+      : await new PiResumeAdapter(tmux, fs, { stateRoot: STATE_ROOT, runnerEntryPath: RUNNER }, { runnerGrant: issue, newLaunchId: () => "maintainer-attempt", sleep: async () => {}, maxWaitMs: 1, pollMs: 1 }).resume(SESSION, "pi_session_file", SESSION_FILE, "/work");
+    expect(result.ok).toBe(ready);
+    expect(sendShellCommand).toHaveBeenCalledOnce();
+    expect(finish).toHaveBeenCalledWith(false);
+    expect(result).not.toHaveProperty("activityGrantId");
+  });
+
+  it.each(["launch", "resume"] as const)("%s retains a no-effect long-command retry without run authority", async owner => {
+    const fs = memFs({ [SESSION_FILE]: "history" });
+    const finish = vi.fn(async () => {}), dispatched = vi.fn();
+    const issue = async () => ({ grantId: "too-long", generation: "g", wrap: (s: string) => `private-wrapper ${s}`, dispatched, finish });
+    const sendShellCommand = vi.fn(async (_target: string, command: string) => {
+      if (command.startsWith("private-wrapper")) return { ok: false as const, code: "launch_path_too_long", message: "not dispatched" };
+      fs.files[piSeatPaths(STATE_ROOT, SESSION).runnerStatePath] = readyState(SESSION_FILE, "maintainer-attempt");
+      return { ok: true as const };
+    });
+    const tmux = mockTmux({ sendShellCommand });
+    const result = owner === "launch"
+      ? await new PiRuntimeAdapter({ tmux, fsOps: fs, stateRoot: STATE_ROOT, runnerEntryPath: RUNNER, runnerGrants: issue, newLaunchId: () => "maintainer-attempt", sleep: async () => {} }).launchHarness({ tmuxSession: SESSION, cwd: "/work" } as never, { name: SESSION })
+      : await new PiResumeAdapter(tmux, fs, { stateRoot: STATE_ROOT, runnerEntryPath: RUNNER }, { runnerGrant: issue, newLaunchId: () => "maintainer-attempt", sleep: async () => {}, maxWaitMs: 1, pollMs: 1 }).resume(SESSION, "pi_session_file", SESSION_FILE, "/work");
+    expect(result.ok).toBe(true);
+    expect(sendShellCommand).toHaveBeenCalledTimes(2);
+    expect(finish).toHaveBeenCalledWith(false);
+    expect(dispatched).not.toHaveBeenCalled();
+  });
+
+  it.each(["launch", "resume"] as const)("%s preserves the selected account command when only the optional wrapper is too long", async owner => {
+    const fs = memFs({ [SESSION_FILE]: "history" }), finish = vi.fn(async () => {});
+    const issue = async () => ({ grantId: "own", generation: "g", wrap: (s: string) => `private-wrapper ${s}`, dispatched: vi.fn(), finish });
+    const sendShellCommand = vi.fn(async (_session: string, command: string) => {
+      if (command.startsWith("private-wrapper")) return { ok: false as const, code: "launch_path_too_long", message: "not dispatched" };
+      expect(command).toContain("ACCOUNT_GUARD=selected");
+      fs.files[piSeatPaths(STATE_ROOT, SESSION).runnerStatePath] = readyState(SESSION_FILE, "selected");
+      return { ok: true as const };
+    });
+    const seatLaunchEnvironment = { accountHome: () => "/selected", command: async (_session: string, command: string) => `/usr/bin/env ACCOUNT_GUARD=selected ${command}` } as never;
+    const tmux = mockTmux({ sendShellCommand });
+    const result = owner === "launch"
+      ? await new PiRuntimeAdapter({ tmux, fsOps: fs, stateRoot: STATE_ROOT, runnerEntryPath: RUNNER, runnerGrants: issue,
+        seatLaunchEnvironment, newLaunchId: () => "selected", sleep: async () => {} }).launchHarness({ tmuxSession: SESSION, cwd: "/work", nodeId: "node-pi" } as never, { name: SESSION })
+      : await new PiResumeAdapter(tmux, fs, { stateRoot: STATE_ROOT, runnerEntryPath: RUNNER }, { runnerGrant: issue, seatLaunchEnvironment,
+        accountHomeForSession: () => "/selected", newLaunchId: () => "selected", sleep: async () => {}, maxWaitMs: 1 }).resume(SESSION, "pi_session_file", SESSION_FILE, "/work");
+    expect(result.ok).toBe(true);
+    expect(sendShellCommand).toHaveBeenCalledTimes(2);
+    expect(sendShellCommand.mock.calls[0]![1]).toBe(`private-wrapper ${sendShellCommand.mock.calls[1]![1]}`);
+    expect(finish).toHaveBeenCalledWith(false);
+  });
+
+  it("rechecks the selected launch before a known-no-effect long-command retry", async () => {
+    const finish = vi.fn(async () => {}), callback = vi.fn().mockReturnValueOnce(true).mockReturnValueOnce(false);
+    const sendShellCommand = vi.fn(async () => ({ ok: false as const, code: "launch_path_too_long", message: "not dispatched" }));
+    const adapter = new PiRuntimeAdapter({ tmux: mockTmux({ sendShellCommand }), fsOps: memFs(), stateRoot: STATE_ROOT,
+      runnerEntryPath: RUNNER, runnerGrants: async () => ({ grantId: "own", generation: "g", wrap: s => `wrapped ${s}`, dispatched: () => {}, finish }) });
+    expect(await adapter.launchHarness({ tmuxSession: SESSION, cwd: "/work" } as never,
+      { name: SESSION, beforeNativeDispatch: callback })).toMatchObject({ ok: false, error: expect.stringContaining("selection changed") });
+    expect(sendShellCommand).toHaveBeenCalledOnce();
+    expect(callback).toHaveBeenCalledTimes(2);
+    expect(finish).toHaveBeenCalledWith(false);
+  });
+
+  it("still honors invalidated selection when optional grant setup fails", async () => {
+    const sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+    const adapter = new PiRuntimeAdapter({ tmux: mockTmux({ sendShellCommand }), fsOps: memFs(), stateRoot: STATE_ROOT,
+      runnerEntryPath: RUNNER, runnerGrants: async () => { throw new Error("optional grant unavailable"); } });
+    expect(await adapter.launchHarness({ tmuxSession: SESSION, cwd: "/work" } as never,
+      { name: SESSION, beforeNativeDispatch: () => false })).toMatchObject({ ok: false, error: expect.stringContaining("selection changed") });
+    expect(sendShellCommand).not.toHaveBeenCalled();
   });
 });

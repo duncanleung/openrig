@@ -45,10 +45,60 @@ function seat(launch: { executable: string; executableIsScript: boolean }) {
 const script = { executable: wrapper, executableIsScript: true };
 
 describe("a Claude launched through a #! wrapper script", () => {
+  it("reports the frozen executable it ran, for a fresh, resumed or forked launch (#2985 recovery, #3044 review S1)", async () => {
+    const launched = { launchedExecutable: { path: wrapper, isScript: true } };
+    expect(await seat(script).adapter.launchHarness(seat(script).binding, { name, inPlace: true })).toMatchObject({ ok: true, ...launched });
+    const resumed = seat(script);
+    expect(await resumed.adapter.launchHarness(resumed.binding, { name, resumeToken: token })).toMatchObject({ ok: true, ...launched });
+    const forked = seat(script);
+    expect(await forked.adapter.launchHarness(forked.binding, { name, forkSource: { kind: "native_id", value: token } })).toMatchObject({ ok: true, ...launched });
+  });
+
   it("resumes ready, recording the process the launch proved", async () => {
     const { adapter, binding } = seat(script);
     expect(await adapter.launchHarness(binding, { name, resumeToken: token })).toMatchObject({
       ok: true, resumeToken: token, launchedProcess: { pid: 102, startedAt } });
+  });
+
+  it.each([script, { executable: binary, executableIsScript: false }])(
+    "recovers a missing argument read after pinning the managed launch: %j", async launch => {
+      const { adapter, binding, set } = seat(launch);
+      await adapter.launchHarness(binding, { name });
+      expect((await adapter.checkReady(binding)).ready).toBe(true);
+      const argv = [binary, "--permission-mode", "auto", "--resume", token, "--name", name];
+      set(rowsWith({ argv }));
+      expect((await adapter.checkReady(binding)).ready).toBe(true);
+    });
+
+  it("retains known arguments when an unreadable sample still proves the launch", async () => {
+    const { adapter, binding, set } = seat(script);
+    await adapter.launchHarness(binding, { name });
+    const argv = [binary, "--permission-mode", "auto", "--resume", token, "--name", name];
+    set(rowsWith({ argv }));
+    expect((await adapter.checkReady(binding)).ready).toBe(true);
+    set(rowsWith({ argv: null }));
+    expect((await adapter.checkReady(binding)).ready).toBe(true);
+    // Both executable spellings identify Claude, but the later readable arguments differ.
+    set(rowsWith({ argv: ["claude", ...argv.slice(1)] }));
+    expect((await adapter.checkReady(binding)).ready).toBe(false);
+    set(rowsWith({ argv }));
+    expect((await adapter.checkReady(binding)).ready).toBe(true);
+  });
+
+  it("keeps learned argument boundaries across a missing read", async () => {
+    const { adapter, binding, set } = seat(script);
+    await adapter.launchHarness(binding, { name });
+    const first = [binary, "--permission-mode", "auto", "--resume", token, "--name", name, "Read notes."];
+    const changed = [binary, "--permission-mode", "auto", "--resume", token, "--name", `${name} Read notes.`];
+    expect(first.join(" ")).toBe(changed.join(" "));
+    set(rowsWith({ command: first.join(" "), argv: first }));
+    expect((await adapter.checkReady(binding)).ready).toBe(true);
+    set(rowsWith({ command: first.join(" "), argv: null }));
+    expect((await adapter.checkReady(binding)).ready).toBe(false);
+    set(rowsWith({ command: changed.join(" "), argv: changed }));
+    expect((await adapter.checkReady(binding)).ready).toBe(false);
+    set(rowsWith({ command: first.join(" "), argv: first }));
+    expect((await adapter.checkReady(binding)).ready).toBe(true);
   });
 
   it("then holds every later readiness check to the executable path it pinned", async () => {
@@ -120,6 +170,30 @@ describe("a Claude launched through a #! wrapper script", () => {
   it("does not resume on a wrong conversation", async () => {
     const { adapter, binding, set } = seat(script);
     set(rowsWith({ command: `${binary} --permission-mode auto --resume other --name ${name}` }));
+    expect(await adapter.launchHarness(binding, { name, resumeToken: token })).toMatchObject({ ok: false, recovery: "attention_required" });
+  });
+});
+
+// #2341, reported on 0.7.9: the seat's `claude` is a #! launcher that adds --no-chrome and execs the native installer's
+// `claude` symlink, so the pane's shell runs the versioned binary directly, with argv[0] the symlink and OS name claude.
+describe("a Claude a #! launcher exec'd through the native installer's symlink", () => {
+  const launcher = { executable: "/home/user/.openrig/provider-bin/claude-max2/claude", executableIsScript: true };
+  const linked = (args: string): NativeProcessRow[] => [
+    { pid: 100, ppid: 1, pgid: 100, tpgid: 102, executableName: "bash", command: "-bash", startedAt },
+    { pid: 102, ppid: 100, pgid: 102, tpgid: 102, executableName: "claude", startedAt,
+      executablePath: "/home/user/.local/share/claude/versions/2.1.319", command: `${wrapper} --no-chrome ${args}` },
+  ];
+
+  it("resumes ready, recording the process the launch proved", async () => {
+    const { adapter, binding, set } = seat(launcher);
+    set(linked(`--permission-mode auto --resume ${token} --name ${name}`));
+    expect(await adapter.launchHarness(binding, { name, resumeToken: token })).toMatchObject({
+      ok: true, resumeToken: token, launchedProcess: { pid: 102, startedAt } });
+  });
+
+  it("does not resume on a wrong conversation", async () => {
+    const { adapter, binding, set } = seat(launcher);
+    set(linked(`--permission-mode auto --resume other --name ${name}`));
     expect(await adapter.launchHarness(binding, { name, resumeToken: token })).toMatchObject({ ok: false, recovery: "attention_required" });
   });
 });
