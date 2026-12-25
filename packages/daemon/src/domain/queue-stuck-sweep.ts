@@ -430,6 +430,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
      *  because the marker only ever stopped the re-report — it never resolved anything.
      *  Every other finding resolves as soon as the sweep no longer detects its condition. */
     const suppressedTags = new Set<string>();
+    const gracePeriodTags = new Set<string>();
     const ageMinutes = deps.unclaimedAgeMinutes ?? resolveStuckSweepUnclaimedAgeMinutes();
     const resolveOrch =
       deps.resolveOrchestrator ?? ((session: string) => defaultResolveOrchestrator(deps.db, session));
@@ -567,6 +568,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         : ageMinutes;
       const rowCutoff = new Date(now.getTime() - rowAgeThreshold * 60_000).toISOString();
       if (actionableAt > rowCutoff) {
+        gracePeriodTags.add(findingDedupTag("unclaimed-obligation", row.qitemId));
         continue;
       }
       // #514 — an ask already posted to its registered human in the current delivery episode waits on
@@ -795,7 +797,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       // only ever stopped the re-report. Every other finding resolves as soon as the sweep
       // no longer detects its condition — a resumed claim, a verified custody disposition, a
       // notice that has since posted, or a row the ladder never owned.
-      if (suppressedTags.has(dedupTag)) continue;
+      if (suppressedTags.has(dedupTag) || gracePeriodTags.has(dedupTag)) continue;
       await deps.queueRepo.update({
         qitemId: f.qitem_id,
         actorSession: f.source_session,
