@@ -2,6 +2,7 @@ import { currentParkedOwnerNoInputFailure } from "./policies/parked-owner-consum
 import { resolveEscalationOwner, ESCALATION_HOP_TAG, hasConsumedEscalationHop } from "./escalation-owner.js";
 import { BACKLOG_FOLDED_TAG, createRecoveryLookup, findQueueRecovery, freshRecoveryId, isUntouchedGeneratedTitle, recoveryTag } from "./queue-recovery.js";
 export { BACKLOG_FOLDED_TAG };
+import { COMPACTION_LIFECYCLE_POLICY_NAME } from "./policies/compaction-lifecycle.js";
 import { quietHoldCustody } from "./quiet-hold-custody.js";
 import { queueWaitNotice } from "./queue-wait-backoff.js";
 import { isQueueOnlyDeliveryCode } from "./watchdog-history-log.js";
@@ -9,7 +10,6 @@ import { SeatDeliveryGuard, resolveGuardTarget } from "./seat-delivery-guard.js"
 import { lastMeaningfulTransition, pendingSince } from "./queue-waiting.js";
 import { resolvePickupThresholdMinutes } from "./queue-pickup.js";
 import { reconcilePendingTurnFailureNoticesForSeats } from "./turn-failure-notice.js";
-import { COMPACTION_LIFECYCLE_POLICY_NAME } from "./policies/compaction-lifecycle.js";
 // S02 (OPR.0.5.5.2) — STANDING STUCK SWEEP. `queue overdue` and `queue undelivered` are the
 // two halves of "is anything silently stuck" — and they were verbs someone had to remember to
 // run. This module makes the sweep a standing daemon loop's body: both halves swept on a
@@ -1311,6 +1311,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
      *  because the marker only ever stopped the re-report — it never resolved anything.
      *  Other delivery/pickup findings still need source evidence before closure. */
     const suppressedTags = new Set<string>();
+    const gracePeriodTags = new Set<string>();
     const ageMinutes = deps.unclaimedAgeMinutes ?? resolveStuckSweepUnclaimedAgeMinutes();
     const routeNotes = new Map<string, string>();
     const routed = new Set<string>();
@@ -1599,7 +1600,10 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         ? COMPACTION_LIFECYCLE_UNCLAIMED_AGE_MINUTES
         : ageMinutes;
       const rowCutoff = new Date(now.getTime() - rowAgeThreshold * 60_000).toISOString();
-      if (actionableAt > rowCutoff) return null;
+      if (actionableAt > rowCutoff) {
+        if ((row.tags ?? []).includes(COMPACTION_LIFECYCLE_POLICY_NAME)) gracePeriodTags.add(findingDedupTag("unclaimed-obligation", row.qitemId));
+        return null;
+      }
       // #514 — an ask already posted to its registered human in the current delivery episode waits on
       // that human; it is not stuck, and a finding would post the human again. Unposted, failed,
       // legacy and non-human rows keep this net.
@@ -2591,6 +2595,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
           findings.push({ kind: c.kind, qitemId: c.row.qitemId, findingQitemId: created.qitemId, action: "created" });
         };
         const failure = `${c.kind} finding for ${c.row.qitemId} to ${now_.route} not created`;
+        let unknownRigEncountered = false;
         if (!missingRig(now_.route) && !(hasGap.get(c.row.qitemId, gapNote(now_.row.sourceSession, now_.route))
           && !deps.queueRepo.acceptsDestination(now_.route))) {
           try {
@@ -2603,8 +2608,12 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
               recordFailure(failure, err);
               continue;
             }
+            unknownRigEncountered = true;
           }
         }
+        // The sourceAgent fallback only applies when createFinding was attempted and threw unknownRig.
+        // When missingRig pre-skipped the create, there is no failed attempt to report to the source.
+        if (!unknownRigEncountered) continue;
         routeNotes.delete(c.row.qitemId);
         routed.delete(c.row.qitemId);
         const live = freshCandidate(c.kind, c.row.qitemId, c.jobId);
@@ -3613,6 +3622,8 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       // unconfirmed send, a fresh post window, or a larger unclaimed age) do not
       // prove resolution either: delivery/pickup findings need source evidence.
       if (suppressedTags.has(dedupTag)) continue;
+      // RIG-199: compaction-lifecycle rows still in grace period stay open.
+      if (gracePeriodTags.has(dedupTag)) continue;
       // #3635: candidates deferred beyond this pass's row cap stay eligible on the next pass; do not close their open findings.
       if (stuckId && deferredCandidates.has(stuckId)) continue;
       // A permission wait pauses claim recovery; it is not evidence the underlying work moved.
