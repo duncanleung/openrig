@@ -75,11 +75,6 @@ function assertDefault(cmd: string, runtime: string) {
     expect(settings.permissions.allow).toContain("Bash(npm test:*)");
     expect(settings.permissions.allow).not.toContain("Bash(tmux:*)");
     expect(settings.permissions.allow).not.toContain("Bash(node:*)");
-    // Operator-approved seat prompt allow-list (read-only entries).
-    expect(settings.permissions.allow).toContain("Read(**/.env.local.example)");
-    expect(settings.permissions.allow).toContain("Read(**/.env.local.sample)");
-    expect(settings.permissions.allow).toContain("Read(**/RECAP.md)");
-    expect(settings.permissions.allow).toContain("Bash(rig queue list*)");
     expect(settings.permissions.ask).toBeUndefined();
     expect(settings.hooks.PreToolUse).toHaveLength(1);
     expect(settings.hooks.PreToolUse[0].matcher).toBe("Bash");
@@ -213,10 +208,9 @@ describe("team launch permission defaults", () => {
     expect(f.store.apply(f.binding, "codex")).toMatchObject({ teamPermissionDefault: false, launchPosture: "floor" });
   });
   it("explicit native mode and non-interruptive flags are preserved", () => {
-    // RIG-198: --disallowedTools AskUserQuestion always appended for claude-code managed seats
-    expect(operationalLaunchArgs("claude-code", { teamPermissionDefault: true, permissionMode: "plan" } as any)).toEqual(["--disallowedTools", "AskUserQuestion"]);
+    expect(operationalLaunchArgs("claude-code", { teamPermissionDefault: true, permissionMode: "plan" } as any)).toEqual([]);
     const choice = { teamPermissionDefault: true, launchPosture: "full_bypass", nonInterruptive: true } as any;
-    expect(operationalLaunchArgs("claude-code", choice)).toEqual(["--settings", '{"skipDangerousModePermissionPrompt":true}', "--disallowedTools", "AskUserQuestion"]);
+    expect(operationalLaunchArgs("claude-code", choice)).toEqual(["--settings", '{"skipDangerousModePermissionPrompt":true}']);
   });
   // A starter or factory lead writes its team's roster (<workspace.root>/rosters/<rig>.json) with its file tool at first start, as
   // its guidance says. The launch itself adds that rule (teamRosterEditRules, #4806): the roster folder's JSON files, as Claude
@@ -270,5 +264,93 @@ describe("team launch permission defaults", () => {
     expect(hook.decide(command, hook.teamPolicy(command, {}, () => false))).toBeUndefined();
     const bare = `node ${script} draft post`;
     expect(hook.decide(bare, hook.teamPolicy(bare, {}, () => false))).toBeUndefined();
+  });
+
+  // The decisions reader: a team seat reads the person's decisions for its work and cites the one it acts on without a prompt, by the
+  // vendored script's absolute path; never node itself, and nothing for the kernel, whose own list already allows node.
+  it("a team's Claude seats may read and cite decisions with the bundled decisions script, and nothing wider", () => {
+    const home = mkdtempSync(join(tmpdir(), "decisions-allow-"));
+    vi.stubEnv("OPENRIG_HOME", home);
+    vi.stubEnv("OPENRIG_WORKSPACE_ROOT", "/w/space");
+    const plugin = join(home, "plugins", "openrig-core");
+    mkdirSync(join(plugin, ".claude-plugin"), { recursive: true });
+    writeFileSync(join(plugin, ".claude-plugin", "plugin.json"), "{}");
+    const allow = (choice: Record<string, unknown>) => {
+      const args = operationalLaunchArgs("claude-code", { managedCompaction: false, ...choice } as any);
+      return (JSON.parse(args[args.indexOf("--settings") + 1]!) as { permissions: { allow: string[] } }).permissions.allow;
+    };
+    const team = () => allow({ teamPermissionDefault: true, launchPosture: "floor" });
+    const reads = (rules: string[]) => rules.filter((rule) => rule.includes("decisions.mjs"));
+    expect(reads(team())).toEqual([]);   // left out: no script, no rule
+    const script = join(plugin, "skills", "decisions", "scripts", "decisions.mjs");
+    mkdirSync(join(plugin, "skills", "decisions", "scripts"), { recursive: true });
+    writeFileSync(script, "");
+    const expected = [...new Set([script, realpathSync(script)])].flatMap((at) => [`Bash(node ${at})`, `Bash(node ${at} --json)`, `Bash(node ${at} show *)`, `Bash(node ${at} cite *)`]);
+    expect(reads(team())).toEqual(expected);
+    expect(team().filter((rule) => ["Bash(node:*)", "Bash(node *)", "Bash(node)"].includes(rule))).toEqual([]);
+    expect(allow({ kernelAuthority: true }).filter((rule) => expected.includes(rule))).toEqual([]);
+  });
+
+  // A seat in Manual mode (or on any other per-seat mode) leaves the team default, and so its allow list: the decisions reader still runs
+  // on every pickup and before every ask, so its four reads come with every Claude launch, as the restore read grants do. Claude Code
+  // matches a Bash rule against the command's text without expanding `~`, and agents write the plugin path from `~`, so that spelling
+  // is allowed too. Never node itself; nothing added for the kernel (its list allows node) or a launch that skips permissions.
+  it("a Claude seat in Manual mode still reads and cites decisions without a prompt, by the absolute or the ~ path, and nothing wider", () => {
+    const home = mkdtempSync(join(tmpdir(), "decisions-manual-"));
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("OPENRIG_HOME", join(home, ".openrig"));
+    vi.stubEnv("OPENRIG_WORKSPACE_ROOT", "/w/space");
+    const plugin = join(home, ".openrig", "plugins", "openrig-core");
+    mkdirSync(join(plugin, ".claude-plugin"), { recursive: true });
+    writeFileSync(join(plugin, ".claude-plugin", "plugin.json"), "{}");
+    const script = join(plugin, "skills", "decisions", "scripts", "decisions.mjs");
+    mkdirSync(join(plugin, "skills", "decisions", "scripts"), { recursive: true });
+    writeFileSync(script, "");
+    const launch = (choice: Record<string, unknown>) => operationalLaunchArgs("claude-code", { managedCompaction: false, ...choice } as any);
+    const allow = (choice: Record<string, unknown>) => {
+      const args = launch(choice), at = args.indexOf("--settings");
+      return at < 0 ? [] : ((JSON.parse(args[at + 1]!) as { permissions?: { allow?: string[] } }).permissions?.allow ?? []);
+    };
+    const reads = (rules: string[]) => rules.filter((rule) => rule.includes("decisions.mjs"));
+    const tilde = "~/.openrig/plugins/openrig-core/skills/decisions/scripts/decisions.mjs";
+    const forms = (at: string) => [`Bash(node ${at})`, `Bash(node ${at} --json)`, `Bash(node ${at} show *)`, `Bash(node ${at} cite *)`];
+    const expected = [...new Set([script, realpathSync(script)])].flatMap(forms);
+    for (const choice of [{ permissionMode: "manual" }, { permissionMode: "manual", teamPermissionDefault: true, launchPosture: "floor" }, { launchPosture: "floor" }]) {
+      const rules = allow(choice);
+      expect(reads(rules)).toEqual(expect.arrayContaining([...expected, ...forms(tilde)]));
+      expect(reads(rules).every((rule) => [...expected, ...forms(tilde)].includes(rule))).toBe(true);
+      expect(rules.filter((rule) => ["Bash(node:*)", "Bash(node *)", "Bash(node)"].includes(rule))).toEqual([]);
+    }
+    // The team default carries the ~ spelling too, beside the absolute one it already had.
+    expect(reads(allow({ teamPermissionDefault: true, launchPosture: "floor" }))).toEqual(expect.arrayContaining(forms(tilde)));
+    // The kernel's own list and a launch that really skips permissions are as before.
+    expect(allow({ kernelAuthority: true }).filter((rule) => rule.includes("decisions.mjs"))).toEqual([]);
+    expect(launch({ nonInterruptive: true, launchPosture: "full_bypass" }).join(" ")).not.toContain("decisions.mjs");
+    expect(launch({ nonInterruptive: true, launchPosture: "full_bypass", permissionMode: "bypassPermissions" }).join(" ")).not.toContain("decisions.mjs");
+    // An explicit Manual selection beside a retained full_bypass posture (a handover keeps the rig's posture with the mode it
+    // selects) is Manual, as claudePostureFlag and nonInterruptiveArgs judge it: it gets the rules.
+    expect(reads(allow({ nonInterruptive: true, launchPosture: "full_bypass", permissionMode: "manual" }))).toEqual(expect.arrayContaining([...expected, ...forms(tilde)]));
+    // The team hook leaves a `~` command to Claude Code's own rules (it never expands it), which is why the ~ rule is written.
+    const hook = createRequire(import.meta.url)(fileURLToPath(new URL("../assets/claude-team-permissions.cjs", import.meta.url)));
+    const typed = `node ${tilde}`;
+    expect(hook.decide(typed, hook.teamPolicy(typed, {}, () => false))).toBeUndefined();
+  });
+
+  // A vendored path with a space (or `*`, `(`, `)`) would change what an exact-path rule means, so neither the Press's nor the decisions
+  // reader's rules are written for it: the seat is asked instead.
+  it("writes no exact-path script rule for a vendored path that holds a space", () => {
+    const home = mkdtempSync(join(tmpdir(), "script allow "));
+    vi.stubEnv("OPENRIG_HOME", home);
+    vi.stubEnv("OPENRIG_WORKSPACE_ROOT", "/w/space");
+    const plugin = join(home, "plugins", "openrig-core");
+    mkdirSync(join(plugin, ".claude-plugin"), { recursive: true });
+    writeFileSync(join(plugin, ".claude-plugin", "plugin.json"), "{}");
+    for (const [skill, file] of [["digests", "digests.mjs"], ["decisions", "decisions.mjs"]]) {
+      mkdirSync(join(plugin, "skills", skill, "scripts"), { recursive: true });
+      writeFileSync(join(plugin, "skills", skill, "scripts", file), "");
+    }
+    const args = operationalLaunchArgs("claude-code", { managedCompaction: false, teamPermissionDefault: true, launchPosture: "floor" } as any);
+    const rules = (JSON.parse(args[args.indexOf("--settings") + 1]!) as { permissions: { allow: string[] } }).permissions.allow;
+    expect(rules.filter((rule) => rule.includes("digests.mjs") || rule.includes("decisions.mjs"))).toEqual([]);
   });
 });

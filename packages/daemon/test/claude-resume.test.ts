@@ -1,9 +1,10 @@
 import { readFileSync } from "node:fs";
-import { describe, it, expect, vi } from "vitest";
+import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
+import * as windowsFacts from "../src/domain/windows-process-facts.js";
 import { observeClaudePermission } from "../src/domain/permission-drift.js";
 import type { TmuxAdapter, TmuxResult } from "../src/adapters/tmux.js";
 import type { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
@@ -49,6 +50,10 @@ function mockTmux(overrides?: {
 }
 
 describe("ClaudeResumeAdapter", () => {
+  // These exact command assertions describe the default launch; explicit daemon roots have their own launch matrix.
+  beforeEach(() => { vi.stubEnv("OPENRIG_COMPACTION_OUT_ROOT", undefined); });
+  afterEach(() => { vi.unstubAllEnvs(); });
+
   it("resumes an automatic Auto seat with prior defaults when managed support is unavailable", async () => {
     const tmux = mockTmux();
     const adapter = new ClaudeResumeAdapter(tmux, { pollMs: 0, maxWaitMs: 0, sleep: async () => {} });
@@ -154,6 +159,61 @@ describe("ClaudeResumeAdapter", () => {
     expect(prepare).toHaveBeenCalledWith(expect.objectContaining({ continuationConfigDir: launch.configDir }), "auto");
     expect(nativeCommand).toHaveBeenCalledWith(["--settings", "/custom rules/settings.json", "--model", "opus", "--name", "seat@rig", "--effort", "high", "--permission-mode", "auto", "--resume", "same-conversation"], { OPENRIG_RESUME_LAUNCH: "same-conversation" });
     expect(tmux.sendShellCommand).toHaveBeenCalledTimes(1);
+  });
+
+  // The restore's resume of captured arguments carries the model the one continuation rule picks
+  // (resolveContinuationModel), and says which evidence decided it.
+  describe("a continuation from captured arguments carries the model the continuation rule picks", () => {
+    const resumeWith = async (running: string[], model: string | null, keepModel?: string) => {
+      const tmux = mockTmux();
+      tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+      const nativeCommand = vi.fn((_args: string[]) => "retained-launch");
+      const prepare = vi.fn(async () => ({ command: nativeCommand, warnings: [], assertCurrent: () => {} }));
+      const adapter = new ClaudeResumeAdapter(tmux, { claudeManagedLaunch: { prepare } as unknown as ClaudeManagedLaunch });
+      vi.spyOn(adapter as any, "verifyResume").mockResolvedValue({ ok: true });
+      const result = await adapter.resume("seat@rig", "claude_id", "same", "/repo", "auto", model, "auto", "node",
+        ...Array(8).fill(undefined), "/native/claude", undefined, undefined,
+        { args: running, configDir: null, warnings: [], ...(keepModel ? { keepModel } : {}) });
+      return { sent: nativeCommand.mock.calls[0]![0], warnings: (result as { warnings?: string[] }).warnings ?? [] };
+    };
+
+    it("keeps the running --model over a differing saved model", async () => {
+      const { sent, warnings } = await resumeWith(["--model", "opus", "--name", "seat@rig"], "sonnet");
+      expect(sent).toEqual(["--model", "opus", "--name", "seat@rig", "--permission-mode", "auto", "--resume", "same"]);
+      expect(warnings).toContain("The running --model opus is kept; the saved model sonnet isn't applied.");
+    });
+
+    it("carries the saved model when the running launch had no --model", async () => {
+      const { sent, warnings } = await resumeWith(["--name", "seat@rig"], "sonnet");
+      expect(sent).toEqual(["--name", "seat@rig", "--model", "sonnet", "--permission-mode", "auto", "--resume", "same"]);
+      expect(warnings).toContain("Carries the saved model sonnet (the running launch had no --model).");
+    });
+
+    it("carries no --model when the running launch had none and none is saved", async () => {
+      const { sent, warnings } = await resumeWith(["--name", "seat@rig"], null);
+      expect(sent).toEqual(["--name", "seat@rig", "--permission-mode", "auto", "--resume", "same"]);
+      expect(warnings).toContain("No --model is carried: no model is saved, so Claude's own resume choice applies.");
+    });
+
+    it("a model kept for this launch replaces the running --model", async () => {
+      const { sent, warnings } = await resumeWith(["--model=opus", "--name", "seat@rig"], "fable", "fable");
+      expect(sent).toEqual(["--model", "fable", "--name", "seat@rig", "--permission-mode", "auto", "--resume", "same"]);
+      expect(warnings).toContain("Carries the model fable kept for this launch, in place of the running --model opus.");
+    });
+  });
+
+  it("a classic resume that sends its ordinary command carries the saved model and no notes about the captured launch", async () => {
+    // Without the running Claude's executable, the captured arguments aren't what this resume sends.
+    const tmux = mockTmux();
+    const adapter = new ClaudeResumeAdapter(tmux, { maxWaitMs: 1, sleep: async () => {} });
+    vi.spyOn(adapter as any, "verifyResume").mockResolvedValue({ ok: true });
+    const result = await adapter.resume("seat@rig", "claude_id", "same", "/repo", "floor", "sonnet", undefined, "node",
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      { args: ["--model", "opus", "--dangerously-skip-permissions"], warnings: [] });
+    const typed = vi.mocked(tmux.sendText).mock.calls[0]![1];
+    expect(typed).toContain("--model 'sonnet'");
+    expect(typed).not.toContain("opus");
+    expect(((result as { warnings?: string[] }).warnings ?? []).join(" ")).not.toMatch(/running --model|is kept|replaces the running/);
   });
 
   describe("a continuation from captured arguments sends and records the seat's current auto mode block", () => {
@@ -300,8 +360,7 @@ describe("ClaudeResumeAdapter", () => {
       expect(sendText).toHaveBeenCalledOnce();
       expect(sendText.mock.calls[0]![0]).toBe("r99-demo1-lead");
       // OPR.0.4.8.2: restore now carries the launch-posture floor (acceptEdits), same as fresh.
-      // RIG-198: --disallowedTools AskUserQuestion injected by operationalLaunchArg for all managed seats
-      expect(sendText.mock.calls[0]![1]).toBe("OPENRIG_RESUME_LAUNCH='my-session' CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude --permission-mode acceptEdits '--disallowedTools' 'AskUserQuestion' --resume 'my-session'");
+      expect(sendText.mock.calls[0]![1]).toBe("OPENRIG_RESUME_LAUNCH='my-session' CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude --permission-mode acceptEdits --resume 'my-session'");
       expect(sendKeys).toHaveBeenCalledOnce();
       expect(sendKeys.mock.calls[0]![0]).toBe("r99-demo1-lead");
       expect(sendKeys.mock.calls[0]![1]).toEqual(["Enter"]);
@@ -317,7 +376,7 @@ describe("ClaudeResumeAdapter", () => {
       await adapter.resume("r99-demo1-lead", "claude_name", "my-session", "/repo", undefined, "gpt-5.4-cheap");
 
       expect(sendText.mock.calls[0]![1]).toBe(
-        "OPENRIG_RESUME_LAUNCH='my-session' CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude --permission-mode acceptEdits '--disallowedTools' 'AskUserQuestion' --model 'gpt-5.4-cheap' --resume 'my-session'"
+        "OPENRIG_RESUME_LAUNCH='my-session' CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude --permission-mode acceptEdits --model 'gpt-5.4-cheap' --resume 'my-session'"
       );
     });
 
@@ -329,7 +388,7 @@ describe("ClaudeResumeAdapter", () => {
       await adapter.resume("r99-demo1-lead", "claude_name", "my-session", "/repo", undefined, "gpt-5.4-cheap", undefined, undefined, "high");
 
       expect(sendText.mock.calls[0]![1]).toBe(
-        "OPENRIG_RESUME_LAUNCH='my-session' CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude --permission-mode acceptEdits '--disallowedTools' 'AskUserQuestion' --model 'gpt-5.4-cheap' --effort 'high' --resume 'my-session'"
+        "OPENRIG_RESUME_LAUNCH='my-session' CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude --permission-mode acceptEdits --model 'gpt-5.4-cheap' --effort 'high' --resume 'my-session'"
       );
     });
     it("OPR.0.7.0.9: a seat's launch additions reach the restore resume command after its Advisor, before --resume", async () => {
@@ -341,7 +400,7 @@ describe("ClaudeResumeAdapter", () => {
         undefined, undefined, undefined, "opus", { agent: "openrig:reviewer", appendSystemPromptFile: "/seat root/additions/system-prompt.md", pluginDirs: [] });
 
       expect(sendText.mock.calls[0]![1]).toBe(
-        "OPENRIG_RESUME_LAUNCH='my-session' CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude --permission-mode acceptEdits '--disallowedTools' 'AskUserQuestion' --advisor 'opus' --agent 'openrig:reviewer' --append-system-prompt-file '/seat root/additions/system-prompt.md' --resume 'my-session'"
+        "OPENRIG_RESUME_LAUNCH='my-session' CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude --permission-mode acceptEdits --advisor 'opus' --agent 'openrig:reviewer' --append-system-prompt-file '/seat root/additions/system-prompt.md' --resume 'my-session'"
       );
     });
 
@@ -435,7 +494,7 @@ describe("ClaudeResumeAdapter", () => {
 
       await adapter.resume("r99-demo1-lead", "claude_name", "tok; rm -rf /", "/repo");
 
-      expect(sendText.mock.calls[0]![1]).toBe("OPENRIG_RESUME_LAUNCH='tok; rm -rf /' CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude --permission-mode acceptEdits '--disallowedTools' 'AskUserQuestion' --resume 'tok; rm -rf /'");
+      expect(sendText.mock.calls[0]![1]).toBe("OPENRIG_RESUME_LAUNCH='tok; rm -rf /' CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude --permission-mode acceptEdits --resume 'tok; rm -rf /'");
     });
 
     it("sendKeys(Enter) fails after sendText -> C-c sent to clear buffer", async () => {
@@ -822,6 +881,17 @@ describe("ClaudeResumeAdapter", () => {
       expect(result).toEqual({ ok: true, appliedLaunch: CLAUDE_FLOOR_EFFECT });
     });
 
+    it("additional-directory trust returns attention without selecting or dismissing it", async () => {
+      const dialog = readFileSync(new URL("./fixtures/claude-additional-directory-2.1.357.txt", import.meta.url), "utf8")
+        .split("\n").filter(row => !row.startsWith("# ")).join("\n");
+      const tmux = mockTmux({ capturePaneContent: vi.fn(async () => dialog) });
+      const adapter = new ClaudeResumeAdapter(tmux, { pollMs: 0, maxWaitMs: 0, sleep: async () => {} });
+      const result = await adapter.resume("r99-worker", "claude_name", "my-session", "/repo");
+      expect(result).toMatchObject({ ok: false, code: "attention_required", message: expect.stringContaining("working directory") });
+      expect(tmux.sendText).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(tmux.sendKeys).mock.calls.map(call => call[1])).toEqual([["Enter"]]);
+    });
+
     // OPR.0.3.4.5 — regression guard behavior 05: CONSUMER human gate.
     // On a Claude resume-selection menu, the REAL consumer sends ZERO
     // selection keystrokes and returns attention_required. This is
@@ -865,9 +935,7 @@ describe("ClaudeResumeAdapter", () => {
       }
       // Explicitly: only the launch command + Enter were sent.
       expect(sendText).toHaveBeenCalledTimes(1);
-      // RIG-198: --disallowedTools now sits between permission-mode and --resume
-      expect(sendText.mock.calls[0]![1]).toContain("--permission-mode acceptEdits");
-      expect(sendText.mock.calls[0]![1]).toContain("--resume");
+      expect(sendText.mock.calls[0]![1]).toContain("claude --permission-mode acceptEdits --resume");
       expect(sendKeys).toHaveBeenCalledTimes(1);
       expect(sendKeys.mock.calls[0]![1]).toEqual(["Enter"]);
     });
@@ -969,6 +1037,105 @@ describe("ClaudeResumeAdapter", () => {
       // The process the identity check proved is the launch's record of what it started (#1077).
       expect(result).toEqual({ ok: true, appliedLaunch: CLAUDE_FLOOR_EFFECT, launchedProcess: { pid: 1235, startedAt: "Sat Jan  1 12:00:00 2000" } });
     });
+
+    // The resume passes its frozen launch on Windows only (process.platform), so these run as on a Windows host.
+    const onWindows = async (body: () => Promise<void>) => {
+      const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+      Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+      try { await body(); } finally { Object.defineProperty(process, "platform", platform); }
+    };
+    it.each(["other executable", "selected script"])("keeps the frozen launch behind bash (%s)", mode => onWindows(async () => {
+      const script = mode === "selected script" ? "C:\\chosen\\cli.js" : undefined;
+      const executable = script ? "C:\\bin\\node.exe" : "C:\\chosen\\claude.exe";
+      const actual = script ? executable : "C:\\other\\claude.exe";
+      const tmux = mockTmux({ getPanePid: async () => 10, getPaneCommand: async () => "bash",
+        capturePaneContent: async () => script ? "" : "Restored conversation\n❯\n⏵⏵ bypass permissions on" });
+      tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+      const prepare = async () => ({ executable, selectedScript: script, command: () => "launch", assertCurrent: () => {} });
+      const adapter = new ClaudeResumeAdapter(tmux, { maxWaitMs: 0, claudeManagedLaunch: { prepare } as unknown as ClaudeManagedLaunch,
+        listProcesses: () => [
+          { platform: "win32", pid: 10, ppid: 1, command: "bash", startedAt: "2026-01-01T00:00:00Z" },
+          { platform: "win32", pid: 11, ppid: 10, executableName: path.win32.basename(actual), executablePath: actual,
+            command: [actual, script, "--resume", "resume-id"].filter(Boolean).join(" "), startedAt: "2026-01-01T00:00:01Z" },
+        ] });
+      const consoleRead = vi.spyOn(windowsFacts, "readWindowsConsoleProcesses").mockResolvedValue([10, 11]);
+      try {
+        const result = await adapter.resume("seat@rig", "claude_id", "resume-id", "/repo", "floor", undefined, "acceptEdits", "node");
+        expect(result).toMatchObject(script ? { ok: true, launchedProcess: { pid: 11 } } : { ok: false, code: "attention_required" });
+      } finally { consoleRead.mockRestore(); }
+    }));
+
+    // Red when the resume keeps asking a console that took 15 s to fail: its ready-screen check, then its shell check.
+    it("asks a slow failing console once", () => onWindows(async () => {
+      const node = "C:\\bin\\node.exe", script = "C:\\chosen\\cli.js";
+      const tmux = mockTmux({ getPanePid: async () => 10, getPaneCommand: async () => "bash",
+        capturePaneContent: async () => "Restored conversation\n❯\n⏵⏵ bypass permissions on" });
+      tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+      const prepare = async () => ({ executable: node, selectedScript: script, command: () => "launch", assertCurrent: () => {} });
+      const adapter = new ClaudeResumeAdapter(tmux, { maxWaitMs: 0, claudeManagedLaunch: { prepare } as unknown as ClaudeManagedLaunch,
+        listProcesses: () => [
+          { platform: "win32", pid: 10, ppid: 1, command: "bash", startedAt: "2026-01-01T00:00:00Z" },
+          { platform: "win32", pid: 11, ppid: 10, executableName: "node.exe", executablePath: node,
+            command: `${node} ${script} --resume resume-id`, startedAt: "2026-01-01T00:00:01Z" },
+        ] });
+      let clock = Date.now();
+      const now = vi.spyOn(Date, "now").mockImplementation(() => clock);
+      const consoleRead = vi.spyOn(windowsFacts, "readWindowsConsoleProcesses").mockImplementation(async () => { clock += 15_000; return null; });
+      try {
+        const result = await adapter.resume("seat@rig", "claude_id", "resume-id", "/repo", "floor", undefined, "acceptEdits", "node");
+        expect(result).toMatchObject({ ok: false, code: "attention_required" });
+        expect(consoleRead).toHaveBeenCalledTimes(1);
+      } finally { consoleRead.mockRestore(); now.mockRestore(); }
+    }));
+
+    // Red when a console that couldn't be read is taken for another conversation's Claude: the operator then gets the
+    // generic report instead of the sign-in guidance, as for any pane whose Claude can't be identified.
+    it("gives the sign-in guidance when the console can't be read behind a tool label", () => onWindows(async () => {
+      const exe = "C:\\bin\\claude.exe";
+      const screen = fs.readFileSync(new URL("./fixtures/claude-login-resume-2.1.330.txt", import.meta.url), "utf8");
+      const tmux = mockTmux({ getPanePid: async () => 10, getPaneCommand: async () => "git", capturePaneContent: async () => screen });
+      const adapter = new ClaudeResumeAdapter(tmux, { pollMs: 0, maxWaitMs: 0,
+        listProcesses: () => [
+          { platform: "win32", pid: 10, ppid: 1, command: "bash", startedAt: "2026-01-01T00:00:00Z" },
+          { platform: "win32", pid: 11, ppid: 10, executableName: "claude.exe", executablePath: exe,
+            command: `${exe} --permission-mode acceptEdits --resume retained-history --name worker`, startedAt: "2026-01-01T00:00:01Z" },
+        ] });
+      let clock = Date.now();
+      const now = vi.spyOn(Date, "now").mockImplementation(() => clock);
+      const consoleRead = vi.spyOn(windowsFacts, "readWindowsConsoleProcesses").mockImplementation(async () => { clock += 15_000; return null; });
+      try {
+        const result = await adapter.resume("worker", "claude_id", "retained-history", "/repo");
+        expect(result).toMatchObject({ ok: false, code: "attention_required", message: expect.stringMatching(/^The resumed Claude conversation's latest reply is Claude's login refusal /) });
+        expect(consoleRead).toHaveBeenCalled();
+      } finally { consoleRead.mockRestore(); now.mockRestore(); }
+    }));
+
+    // The login refusal's check of the launch's own Claude uses the launch's selected executable and script, as the
+    // resume's other checks do. Red when it doesn't: a Claude the launch didn't start, naming this conversation, gets the
+    // sign-in guidance, and a Node launch's own script is never checked on the pane's console.
+    it.each([
+      ["another executable naming this conversation", "claude", "C:\\chosen\\claude.exe", undefined, "C:\\other\\claude.exe",
+        /^Claude resume could not be verified; launch retained: /, false],
+      ["the launch's own Node and script behind a tool label", "git", "C:\\bin\\node.exe", "C:\\chosen\\cli.js", "C:\\bin\\node.exe",
+        /^The resumed Claude conversation's latest reply is Claude's login refusal /, true],
+    ] as const)("answers a login refusal with %s by the launch's selection", (_case, label, executable, script, actual, message, readsConsole) => onWindows(async () => {
+      const screen = fs.readFileSync(new URL("./fixtures/claude-login-resume-2.1.330.txt", import.meta.url), "utf8");
+      const tmux = mockTmux({ getPanePid: async () => 10, getPaneCommand: async () => label, capturePaneContent: async () => screen });
+      tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+      const prepare = async () => ({ executable, selectedScript: script, command: () => "launch", assertCurrent: () => {} });
+      const adapter = new ClaudeResumeAdapter(tmux, { pollMs: 0, maxWaitMs: 0, claudeManagedLaunch: { prepare } as unknown as ClaudeManagedLaunch,
+        listProcesses: () => [
+          { platform: "win32", pid: 10, ppid: 1, command: "bash", startedAt: "2026-01-01T00:00:00Z" },
+          { platform: "win32", pid: 11, ppid: 10, executableName: path.win32.basename(actual), executablePath: actual,
+            command: [actual, script, "--resume", "resume-id"].filter(Boolean).join(" "), startedAt: "2026-01-01T00:00:01Z" },
+        ] });
+      const consoleRead = vi.spyOn(windowsFacts, "readWindowsConsoleProcesses").mockResolvedValue([10, 11]);
+      try {
+        const result = await adapter.resume("seat@rig", "claude_id", "resume-id", "/repo", "floor", undefined, "acceptEdits", "node");
+        expect(result).toMatchObject({ ok: false, code: "attention_required", message: expect.stringMatching(message) });
+        if (readsConsole) expect(consoleRead).toHaveBeenCalledWith(10);
+      } finally { consoleRead.mockRestore(); }
+    }));
 
     // #2508: a classic resume whose launch subshell didn't exec Claude (an rc alias or function, or a launch whose
     // environment correction fell back) leaves the shell as the pane's label. Before Claude's prompt shows, a proven

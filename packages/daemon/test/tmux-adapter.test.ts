@@ -757,7 +757,6 @@ describe("TmuxAdapter", () => {
       });
       adapter.deliveryGuard = seat as unknown as SeatDeliveryGuard;
       expect(await adapter.sendKeys("dev@rig", ["Enter"]))
-        .toEqual({ ok: false, code: "draft_present", message: "Someone started typing; no input written." });
         .toEqual({ ok: false, code: "draft_present", message: "Someone started typing; no input written.", inputIssued: false });
       expect(checks).toBe(2);
       expect(tmux.cmds().some(cmd => cmd.startsWith("tmux paste-buffer"))).toBe(false);

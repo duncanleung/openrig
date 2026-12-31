@@ -7,8 +7,6 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { WorkflowRuntime } from "../src/domain/workflow-runtime.js";
-import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
-import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const BUILD = `workflow:
@@ -115,7 +113,6 @@ const TWO_OPEN_ONE_GATED = fanOut("two-open-one-gated", [
 describe("dependency graph re-entry through a routed exit", () => {
   let db: ReturnType<typeof createDb>;
   let runtime: WorkflowRuntime;
-  let resolveGate: (qitemId: string) => unknown;
   let queue: QueueRepository;
   let dir: string;
   // Unset means real time. A test sets it to move the workflow clock by hand.
@@ -128,9 +125,6 @@ describe("dependency graph re-entry through a routed exit", () => {
       send: async () => ({ ok: false, reason: "controlled terminal is stopped" }),
     } });
     queue.attachOutbox(new OutboxHandler(db));
-    // RIG-90: a human gate packet must be resolved before the owner closes it.
-    resolveGate = (qitemId) => new MissionControlWriteContract({ db, eventBus: bus, queueRepo: queue, actionLog: new MissionControlActionLog(db) })
-      .act({ verb: "resolve", qitemId, actorSession: "human@host", decision: "approved" });
     clock = undefined;
     runtime = new WorkflowRuntime({ db, eventBus: bus, queueRepo: queue, now: () => clock ?? new Date() });
     dir = mkdtempSync(join(tmpdir(), "dependency-reentry-"));
@@ -258,7 +252,6 @@ describe("dependency graph re-entry through a routed exit", () => {
     expect(claudeAgain.nextStepIds).toEqual(["ship_signoff"]);
     expect(claudeAgain.instance.status).toBe("waiting");
 
-    await resolveGate(packetFor(claudeAgain, "ship_signoff"));
     const shipped = await project(run.id, packetFor(claudeAgain, "ship_signoff"), "done");
     expect(shipped.instance.status).toBe("completed");
     expect(runtime.trailLog.listForInstance(run.id).map((entry) => entry.stepId).reverse()).toEqual([
@@ -272,11 +265,45 @@ describe("dependency graph re-entry through a routed exit", () => {
     const implemented = await project(run.id, run.entry, "handoff");
     await project(run.id, packetFor(implemented, "code_review_codex"), "handoff");
     const reviewed = await project(run.id, packetFor(implemented, "code_review_claude"), "handoff");
-    await resolveGate(packetFor(reviewed, "ship_signoff"));
     const shipped = await project(run.id, packetFor(reviewed, "ship_signoff"), "done");
     expect(shipped.nextStepIds).toEqual([]);
     expect(shipped.instance.status).toBe("completed");
     expect(runtime.trailLog.listForInstance(run.id)).toHaveLength(4);
+  });
+
+  it("moves the frontier to the step a waiting exit routes to, so that step can close", async () => {
+    const run = await start(`workflow:
+  id: waiting-route
+  version: 1
+  entry: {role: owner}
+  roles:
+    owner: {preferred_targets: [owner@rig]}
+  steps:
+    - id: implement
+      actor_role: owner
+      depends_on: []
+      allowed_exits: [handoff]
+    - id: review
+      actor_role: owner
+      depends_on: [implement]
+      allowed_exits: [done, waiting]
+      next_hop: {on: {waiting: chase}}
+    - id: chase
+      actor_role: owner
+      depends_on: [review]
+      allowed_exits: [done]
+`);
+    const implemented = await project(run.id, run.entry, "handoff");
+    const reviewPacket = packetFor(implemented, "review");
+    const routed = await runtime.project({ instanceId: run.id, currentPacketId: reviewPacket,
+      actorSession: "owner@rig", exit: "waiting" });
+    expect(routed.nextStepIds).toEqual(["chase"]);
+    const chasePacket = packetFor(routed, "chase");
+    expect(routed.instance.currentFrontier).toEqual([chasePacket]);
+    expect(routed.instance.status).toBe("active");
+
+    const chased = await project(run.id, chasePacket, "done");
+    expect(chased.instance.status).toBe("completed");
   });
 
   it("opens the gate when the clock steps back in a run with no routed exit", async () => {
