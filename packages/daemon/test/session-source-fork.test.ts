@@ -10,6 +10,7 @@ import { shellQuote } from "../src/adapters/shell-quote.js";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
 import { TerminalAdapter } from "../src/adapters/terminal-adapter.js";
 import { StartupOrchestrator, type StartupInput } from "../src/domain/startup-orchestrator.js";
+import { SessionTransport } from "../src/domain/session-transport.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -273,6 +274,9 @@ function makeBinding(): NodeBinding {
 }
 
 describe("ClaudeCodeAdapter.launchHarness fork branch", () => {
+  beforeEach(() => { vi.stubEnv("OPENRIG_COMPACTION_OUT_ROOT", undefined); });
+  afterEach(() => { vi.unstubAllEnvs(); });
+
   it("builds claude --resume <parent> --fork-session --session-id <new> for forkSource.kind=native_id and returns the NEW id", async () => {
     const tmux = mockTmux();
     const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockClaudeFs(), sessionIdFactory: () => "33333333-3333-4333-8333-333333333333" });
@@ -286,8 +290,7 @@ describe("ClaudeCodeAdapter.launchHarness fork branch", () => {
     const sendText = tmux.sendText as ReturnType<typeof vi.fn>;
     expect(sendText).toHaveBeenCalledWith(
       "r01-impl",
-      // RIG-198: --disallowedTools AskUserQuestion injected between --permission-mode and --resume
-      "CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude --permission-mode acceptEdits '--disallowedTools' 'AskUserQuestion' --resume 'PARENT-TOKEN-ABC' --fork-session --session-id 33333333-3333-4333-8333-333333333333 --name dev-impl@test-rig",
+      "CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude --permission-mode acceptEdits --resume 'PARENT-TOKEN-ABC' --fork-session --session-id 33333333-3333-4333-8333-333333333333 --name dev-impl@test-rig",
     );
     if (result.ok) {
       // The returned token MUST be the fork's own new id, NOT the parent.
@@ -879,10 +882,12 @@ describe("StartupOrchestrator forkSource integration", () => {
   it("resume path (resumeToken set) is unchanged: continuityOutcome=resumed", async () => {
     const s = seed();
     const orch = createOrch();
+    // Its resume notice is an OpenRig notice through the transport (startup-orchestrator.test.ts covers it).
+    const send = vi.spyOn(SessionTransport.prototype, "send").mockResolvedValue({ ok: true, sent: true } as never);
     const result = await orch.startNode(makeInput(s, {
       resumeToken: "stored-token-xyz",
       isRestore: true,
-    }));
+    })).finally(() => send.mockRestore());
     expect(result).toEqual({ ok: true, startupStatus: "ready", continuityOutcome: "resumed" });
     expect(db.prepare("SELECT status, startup_status, resume_type, resume_token, resume_provenance FROM sessions WHERE id = ?").get(s.sessionId)).toEqual({
       status: "running", startup_status: "ready", resume_type: "claude_id",

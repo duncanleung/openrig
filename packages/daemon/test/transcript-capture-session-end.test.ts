@@ -44,8 +44,10 @@ describe("transcript capture stops when a single session ends", () => {
 
   function tmux() {
     const t = setup.tmuxAdapter as unknown as Record<string, ReturnType<typeof vi.fn>>;
-    t.probeSession = vi.fn(async (name: string) =>
-      (await t.hasSession(name)) ? { state: "present" } : { state: "absent" });
+    if (!t.probeSession) {
+      t.probeSession = vi.fn(async (name: string) =>
+        (await t.hasSession(name)) ? { state: "present" } : { state: "absent" });
+    }
     return t;
   }
 
